@@ -1820,6 +1820,48 @@ Think-Id, auf Vulkan kein K-Bias und immer die Head-Norm, auf CUDA kein Bias und
 Head-Norm) - alle scheitern. Review: Claude-Finder und Codex ohne Befund; der Finder vermisste den Test
 für leere Argumente (`{}`), jetzt da.
 
+**Langer Kontext 2f: Kernel für vier Queries in der CPU-Prefill-Attention (2026-11-23).**
+Anlass: Abschluss Inferenz, Punkt 2 (Konzept mit Fable-Review, Backlog B22 2f). Nach 2d und 2b
+hingen die Kacheln an den Zeilen-Kerneln: `InferDotsF32` lud die Schlüsselzeile für jede Query
+neu, `InferAxpyRowsF32` lud und speicherte die Ausgabe für jeden Schlüssel.
+
+- *Änderung (`mormot.ai.infer.kernels`):* `InferDotsF32x4` und `InferAxpyRowsF32x4` (NEON als
+  `.long`, AVX2) für genau vier Queries über eine Zeigertabelle `TInferRowsF32x4` (Quelle und
+  Ziel je Query, beliebige Abstände). Je Query dieselben Akkumulatoren, Lanes, FMA-Operanden und
+  Reduktionen wie der Einzel-Kernel - dieselben Bits; jeder Schlüssel- bzw. Wertebrocken wird
+  einmal für die vier geladen, die Ausgabe der Wertesumme bleibt über die ganze Kachel in
+  Registern (je Lane dieselben FMAs in Schlüsselreihenfolge). Die Einzel-Kernel bleiben
+  unverändert und sind das Orakel (ein Umbau auf „Brocken außen“ hätte sie laut Fable an die
+  FMA-Latenz gebunden).
+- *Einsatz (`PrefillItem`):* Scores je Kachel in Gruppen von vier Queries mit gleichem
+  Schlüsselausschnitt (auch Zeilen mit Fenster, je Query der eigene Score-Versatz), Werte in
+  Gruppen mit gleichem Kachelanfang: vier zugleich über die kleinste Schlüsselzahl, der Rest
+  jeder Query als Fortsetzung im eigenen Teilpuffer (Reihenfolge der Schlüssel bleibt). Kleinere
+  Gruppen nehmen die Einzel-Kernel. Die Gruppierung hängt nur von der Form ab. Grenze: bei
+  Zeilen mit Fenster beginnt die Kachel jeder Zeile woanders, die Werte laufen dort einzeln
+  (die kanonische Summe ab dem ersten Schlüssel der Zeile verlangt es) - Gemmas
+  Fenster-Schichten gewinnen nur bei den Scores.
+- *Kernel allein (ein Thread, d = 128, 128 Schlüssel, Zeilen 4 KB auseinander):* Scores i9
+  64 → 109, M5 Pro 26-44 → 70, Snapdragon X 19 → 33 GFLOP/s; Werte 57 → 138, 33 → 105,
+  15 → 67 GFLOP/s - ohne das Umpacken der Wertekachel, das Fable als Option nannte.
+- *Ende zu Ende (`llm-bench`, Qwen3-0.6B Q8_0 CPU, zweimal im Wechsel, alt → neu):* i9-14900K
+  Prefill 1,34 → 1,24 / 8,26 → 6,80 / 25,4 → 20,0 s bei 1.000 / 4.000 / 8.000 Tokens; M5 Pro
+  1,06 → 0,86 / 35,0 → 22,2 s bei 1.000 / 8.000. Decode unverändert (der Decode-Pfad nutzt die
+  Kernel nicht; erst nach Messung).
+- *Tests:* `RowsF32x4MatchSingle` - beide Kernel gegen vier Einzelaufrufe Bit für Bit, Kopf 16
+  bis 512, 0 bis 300 Schlüssel, Zeilen mit und ohne Polster (4 KB), Queries und Ausgaben an
+  unregelmäßigen Stellen, Ausgaben mit Startwerten (Fortsetzung), Wächter dahinter; die x4-Kernel
+  sind genau dann da, wenn die Einzel-Kernel da sind. `PrefillAttentionMatchesRows` mit zwei
+  neuen Fällen (Fenster beginnt mitten im Block; 16 Köpfe über 2 KV-Köpfe mit Sinks) - Kachel-Pfad
+  gegen Zeilen weiter bitgleich.
+- *Gegenprobe (Snapdragon X):* Score-Ziel aller Queries mit dem Versatz der ersten (4 / 1.021),
+  nur der erste Teilpuffer genullt (13), Fortsetzung über die kleinste Schlüsselzahl hinaus
+  weggelassen (13); echt 0.
+- *Review:* Fable zum Konzept (umgesetzt: Zeigertabelle statt eines Abstands, kein Umbau des
+  Einzel-Axpy, erst Kernel-Messung, Puffer + 3 d, Testfall mit Fenster im Block) und zum Code
+  (ohne Fehler; umgesetzt: Kommentar, Dispatch-Prüfung im Test; dokumentiert: Fenster-Grenze).
+- *Läufe:* RTX (i9-14900K, Windows x64) FPC 0/19.005, Delphi 13 0/19.005, Delphi 7 0/7.260; Mac M5 Pro Fast 0/1.019; Snapdragon X Fast 0/1.023, Qwen3 0/4.296, GGUF 0/277, Qwen35 0/1.950, LlmNative 0/299.
+
 **Langer Kontext 2b mit B21: vektorisiertes Exp im Fast-Backend (2026-11-23).** Anlass:
 Abschluss Inferenz, Punkt 2 (Konzept mit zwei Codex-Runden, Backlog B22 2b und B21). Vor 2f
 gezogen, weil eine Sonde zeigte, wo die Zeit des Kachel-Pfads aus 2d liegt.

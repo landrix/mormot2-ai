@@ -2674,13 +2674,104 @@ const
 // row and head, then the values in the tiles of each row, counted from its
 // first key, every partial sum from 0 and added in order - the same bits as
 // CausalRows; the limits of a row are counts, never masks
+// - queries sharing a key slice (scores) or a tile start (values) go four at
+// a time through InferDotsF32x4 / InferAxpyRowsF32x4 (backlog B22 2f): the bits
+// of the single kernels, the tile read once for the four; the grouping depends
+// on the shape only, never on the threads
 
 procedure TInferCpuFastBackend.PrefillItem(aItem, aWorker: integer);
 var
   b, rest, g, gs, h0, h1, nh, r0, r1, r, h, d, kvw, qw, lo, hi, a, e, x, y,
-    first, total, t, n: PtrInt;
+    first, total, t, n, cnt, px, py: PtrInt;
   any: boolean;
-  s, part, outp: PSingleArray;
+  s: PSingleArray;
+  // the pending queries of a group: row, head, first key of the row, score row
+  // and key count
+  pr, ph, pf, ps, pn: array[0..3] of PtrInt;
+  parts: array[0..3] of PSingleArray;
+  rows: TInferRowsF32x4;
+
+  // the scores of the pending queries over the keys [px, py): four at once
+  // with InferDotsF32x4 (the same bits), fewer one by one
+  procedure FlushDots;
+  var
+    i: PtrInt;
+  begin
+    if (cnt = 4) and Assigned(InferDotsF32x4) then
+    begin
+      for i := 0 to 3 do
+      begin
+        rows.Src[i] := @fCausal.Q^[pr[i] * qw + ph[i] * d];
+        rows.Dst[i] := @s^[ps[i] * fPreStride + px - pf[i]];
+      end;
+      InferDotsF32x4(@rows, @fCausal.Keys^[px * kvw + g * d], kvw * SizeOf(single),
+        py - px, d);
+    end
+    else
+      for i := 0 to cnt - 1 do
+        InferDotsF32(@fCausal.Q^[pr[i] * qw + ph[i] * d], @fCausal.Keys^[px * kvw + g * d],
+          kvw * SizeOf(single), py - px, d, @s^[ps[i] * fPreStride + px - pf[i]]);
+    cnt := 0;
+  end;
+
+  // the values of tile t of the pending queries, all starting at key px: each
+  // partial sum from 0 - four at once over the smallest count, the rest of a
+  // query continuing in its own part (keys in order: the same bits) - then
+  // added to the outputs
+  procedure FlushValues;
+  var
+    i, m: PtrInt;
+    outp: PSingleArray;
+  begin
+    for i := 0 to cnt - 1 do
+      FillCharFast(parts[i]^, d * SizeOf(single), 0);
+    m := 0;
+    if (cnt = 4) and Assigned(InferAxpyRowsF32x4) then
+    begin
+      m := pn[0];
+      for i := 0 to 3 do
+      begin
+        if pn[i] < m then
+          m := pn[i];
+        rows.Src[i] := @s^[ps[i] * fPreStride + px - pf[i]];
+        rows.Dst[i] := pointer(parts[i]);
+      end;
+      InferAxpyRowsF32x4(@rows, @fCausal.Values^[px * kvw + g * d],
+        kvw * SizeOf(single), m, d);
+    end;
+    for i := 0 to cnt - 1 do
+    begin
+      if pn[i] > m then
+        InferAxpyRowsF32(@s^[ps[i] * fPreStride + px + m - pf[i]],
+          @fCausal.Values^[(px + m) * kvw + g * d], kvw * SizeOf(single), pn[i] - m,
+          d, parts[i]);
+      outp := @fCausal.Y^[pr[i] * qw + ph[i] * d];
+      AddPart(outp, parts[i], d);
+    end;
+    cnt := 0;
+  end;
+
+  // one more query of the current group: flushed first when it does not share
+  // the group's keys, flushed after it when the group is full
+  procedure Push(aRow, aHead, aFirst, aKey, aEnd: PtrInt; aFlush: boolean);
+  begin
+    if (cnt > 0) and ((aKey <> px) or (aEnd <> py)) then
+      if aFlush then
+        FlushDots
+      else
+        FlushValues;
+    if cnt = 0 then
+    begin
+      px := aKey;
+      py := aEnd;
+    end;
+    pr[cnt] := aRow;
+    ph[cnt] := aHead;
+    pf[cnt] := aFirst;
+    ps[cnt] := (aRow - r0) * nh + aHead - h0;
+    inc(cnt);
+  end;
+
 begin
   // item = (block * KvHeads + KV head) * subgroups + subgroup; blocks counted
   // from the last rows: the first items see the most keys, the short block of
@@ -2700,8 +2791,13 @@ begin
   kvw := fCausal.KvHeads * d;
   qw := fCausal.Heads * d;
   s := pointer(fPreScratch[aWorker]); // [(r - r0) * nh + h - h0, fPreStride]
-  part := @s^[PREFILL_ROWS * fPreHeads * fPreStride];
-  // the scores: the keys of the block in tiles, each row its own slice
+  for t := 0 to 3 do
+    parts[t] := @s^[PREFILL_ROWS * fPreHeads * fPreStride + t * d];
+  cnt := 0;
+  px := 0;
+  py := 0;
+  // the scores: the keys of the block in tiles, each row its own slice; the
+  // queries sharing a slice in groups of four
   CausalRange(fCausal, r0, lo, total);
   CausalRange(fCausal, r1 - 1, first, hi);
   a := lo;
@@ -2715,10 +2811,14 @@ begin
       y := MinPtrInt(e, total);
       if x < y then // no pointer into keys a row does not see
         for h := h0 to h1 - 1 do
-          InferDotsF32(@fCausal.Q^[r * qw + h * d], @fCausal.Keys^[x * kvw + g * d],
-            kvw * SizeOf(single), y - x, d,
-            @s^[((r - r0) * nh + h - h0) * fPreStride + x - first]);
+        begin
+          Push(r, h, first, x, y, true);
+          if cnt = 4 then
+            FlushDots;
+        end;
     end;
+    if cnt > 0 then
+      FlushDots;
     a := e;
   end;
   for r := r0 to r1 - 1 do
@@ -2731,7 +2831,8 @@ begin
       FillCharFast(fCausal.Y^[r * qw + h * d], d * SizeOf(single), 0);
     end;
   end;
-  // the values: tile t of every row from its first key, as in CausalRows
+  // the values: tile t of every row from its first key, as in CausalRows; the
+  // queries starting at the same key in groups of four
   t := 0;
   repeat
     any := false;
@@ -2745,13 +2846,14 @@ begin
       n := MinPtrInt(CAUSAL_TILE, total - a);
       for h := h0 to h1 - 1 do
       begin
-        FillCharFast(part^, d * SizeOf(single), 0);
-        InferAxpyRowsF32(@s^[((r - r0) * nh + h - h0) * fPreStride + a - first],
-          @fCausal.Values^[a * kvw + g * d], kvw * SizeOf(single), n, d, part);
-        outp := @fCausal.Y^[r * qw + h * d];
-        AddPart(outp, part, d);
+        Push(r, h, first, a, a, false);
+        pn[cnt - 1] := n;
+        if cnt = 4 then
+          FlushValues;
       end;
     end;
+    if cnt > 0 then
+      FlushValues;
     inc(t);
   until not any;
 end;
@@ -2893,11 +2995,11 @@ begin
       gs := aHeads div aKvHeads;
       fPreHeads := MinPtrInt(gs, MaxPtrInt(1, PREFILL_QUERIES div PREFILL_ROWS));
       fPreSubs := (gs + fPreHeads - 1) div fPreHeads;
-      // scores of one item, then one partial sum: overwritten before read,
+      // scores of one item, then four partial sums: overwritten before read,
       // grown without copying, one buffer per worker index - a single item
       // runs on this thread, with one buffer only
       items := (aRows + PREFILL_ROWS - 1) div PREFILL_ROWS * aKvHeads * fPreSubs;
-      need := PREFILL_ROWS * fPreHeads * fPreStride + aHeadDim;
+      need := PREFILL_ROWS * fPreHeads * fPreStride + 4 * aHeadDim; // + 4 parts
       workers := 1;
       if (fPool <> nil) and (items > 1) then
         workers := fPool.Workers + 1;

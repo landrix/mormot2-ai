@@ -106,6 +106,10 @@ type
     // length, nothing written past the end; SwiGLU without overflow; the
     // softmax maximum shared by the scores and the sink
     procedure VecExpKernels;
+    /// InferDotsF32x4 / InferAxpyRowsF32x4: the bits of four single calls, for
+    // head dims 16 .. 512, 0 .. 300 keys, row strides with and without padding,
+    // queries and outputs at irregular places; nothing written outside
+    procedure RowsF32x4MatchSingle;
     /// the gated delta rule (Qwen3.5): exact on all cores = the reference bit
     // for bit (output and state), the reference against the definition, the
     // float kernel within tolerance - shared key heads, rows wider than their
@@ -1506,7 +1510,7 @@ const
   // two cases stay on the row path (216 keys on the last row, 15 rows); then
   // the key limit exactly: 255 and 256 keys on the last row, and a window of
   // 255 over many keys (the limit counts the keys a row sees)
-  CASES: array[0..14, 0..7] of integer = (
+  CASES: array[0..16, 0..7] of integer = (
     (250, 17, 4, 2, 64, 0, 0, 1), (0, 300, 16, 8, 128, 0, 0, 1),
     (300, 40, 6, 2, 64, 0, 1, 1), (700, 37, 8, 2, 128, 300, 1, 1),
     (500, 20, 8, 1, 64, 257, 0, 1), (300, 16, 2, 1, 272, 0, 0, 1),
@@ -1514,7 +1518,10 @@ const
     (255, 16, 4, 2, 64, 0, 0, 1), (600, 33, 4, 1, 512, 0, 1, 1),
     (200, 16, 4, 2, 64, 0, 0, 0), (500, 15, 4, 2, 64, 0, 0, 0),
     (239, 16, 4, 2, 64, 0, 0, 0), (240, 16, 4, 2, 64, 0, 0, 1),
-    (1000, 16, 4, 2, 64, 255, 0, 0));
+    (1000, 16, 4, 2, 64, 255, 0, 0),
+    // 2f: a window starting inside the block (rows' first keys differ, groups
+    // of four with their own score offsets), 16 heads over 2 KV heads
+    (290, 40, 8, 2, 64, 300, 0, 1), (600, 48, 16, 2, 128, 333, 1, 1));
 var
   i, rows, past, heads, kvh, d, win, total, unseen, n, qw: PtrInt;
   runs: Int64;
@@ -2323,6 +2330,70 @@ begin
     if out1[j] <> (j + 1) * 0.5 then
       ok := false;
   CheckUtf8(ok, 'softmax max of score and sink: % (want 0.5)', [out1[0]]);
+end;
+
+procedure TTestInferFast.RowsF32x4MatchSingle;
+const
+  DIMS: array[0..4] of integer = (16, 32, 128, 272, 512);
+  KEYS: array[0..4] of integer = (0, 1, 7, 128, 300);
+var
+  di, ki, pad, i, d, n, stride, qoff: PtrInt;
+  kv, qs, out1, out2, ys1, ys2: TSingleDynArray;
+  rows: TInferRowsF32x4;
+  ok: boolean;
+begin
+  // the four-query kernels come with the single ones, on the same CPUs
+  Check(Assigned(InferDotsF32x4) = Assigned(InferDotsF32), 'dots x4 dispatched');
+  Check(Assigned(InferAxpyRowsF32x4) = Assigned(InferAxpyRowsF32), 'axpy x4 dispatched');
+  if not Assigned(InferDotsF32x4) or not Assigned(InferAxpyRowsF32x4) then
+  begin
+    AddConsole('no four-query attention kernels on this CPU');
+    exit;
+  end;
+  for di := 0 to high(DIMS) do
+    for ki := 0 to high(KEYS) do
+      for pad := 0 to 1 do
+      begin
+        d := DIMS[di];
+        n := KEYS[ki];
+        stride := d + pad * 1008; // 1024 singles = 4 KB rows (Qwen3: 8 KV heads of 128)
+        Fill(kv, (n + 1) * stride, 3000 + di * 10 + ki, 2);
+        // the four queries at irregular offsets (as rows and heads of a block)
+        Fill(qs, 4 * d + 3 * 48, 3100 + di * 10 + ki, 2);
+        SetLength(out1, 4 * (n + 8));
+        SetLength(out2, 4 * (n + 8));
+        for i := 0 to high(out2) do
+        begin
+          out1[i] := 777;
+          out2[i] := 777;
+        end;
+        for i := 0 to 3 do
+        begin
+          qoff := i * (d + 48);
+          InferDotsF32(@qs[qoff], pointer(kv), stride * SizeOf(single), n, d,
+            @out1[i * (n + 8) + i]);
+          rows.Src[i] := @qs[qoff];
+          rows.Dst[i] := @out2[i * (n + 8) + i];
+        end;
+        InferDotsF32x4(@rows, pointer(kv), stride * SizeOf(single), n, d);
+        CheckUtf8(SameBits(pointer(out1), pointer(out2), length(out1)),
+          'dots x4: dim %, % keys, stride %', [d, n, stride]);
+        // the weighted values: outputs start from non-zero values (a
+        // continuation), each at its own place
+        Fill(ys1, 4 * (d + 32), 3200 + di * 10 + ki, 1);
+        ys2 := copy(ys1);
+        Fill(out1, 4 * (n + 3), 3300 + di * 10 + ki, 1);
+        for i := 0 to 3 do
+        begin
+          InferAxpyRowsF32(@out1[i * (n + 3)], pointer(kv), stride * SizeOf(single),
+            n, d, @ys1[i * (d + 32) + 16]);
+          rows.Src[i] := @out1[i * (n + 3)];
+          rows.Dst[i] := @ys2[i * (d + 32) + 16];
+        end;
+        InferAxpyRowsF32x4(@rows, pointer(kv), stride * SizeOf(single), n, d);
+        ok := SameBits(pointer(ys1), pointer(ys2), length(ys1));
+        CheckUtf8(ok, 'axpy x4: dim %, % keys, stride %', [d, n, stride]);
+      end;
 end;
 
 procedure TTestInferFast.DeltaRuleMatchesReference;

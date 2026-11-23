@@ -58,6 +58,17 @@ type
   /// quantize aBlocks blocks of 32 singles (see InferQ8QuantizeRow)
   TInferQ8QuantizeRow = function(x: PSingle; aBlocks: PtrInt;
     y: PInferBlockQ8_0): PtrInt;
+  /// the pointers of four queries for TInferRowsF32x4: Src = the query rows
+  // (InferDotsF32x4) or the weights (InferAxpyRowsF32x4), Dst = the score rows
+  // or the output rows - one per query, any spacing
+  TInferRowsF32x4 = record
+    Src: array[0..3] of PSingle;
+    Dst: array[0..3] of PSingle;
+  end;
+  PInferRowsF32x4 = ^TInferRowsF32x4;
+  /// the four-query attention kernels of the fast backend (see InferDotsF32x4)
+  TInferRowsF32x4Kernel = procedure(aPtr: PInferRowsF32x4; a: PSingle; aStride,
+    aKeys, aDim: PtrInt);
   /// the float row kernels of the fast backend's attention (see InferDotsF32)
   TInferDotsF32 = procedure(a, b: PSingle; aStride, aCount, aDim: PtrInt;
     aOut: PSingleArray);
@@ -122,6 +133,14 @@ var
   /// float weighted value sum of the fast backend, nil without a kernel:
   // y += sum over j of p[j] * (v + j * aStride bytes), aDim a multiple of 16
   InferAxpyRowsF32: TInferDotsF32;
+  /// four InferDotsF32 at once, nil without a kernel: Dst[i][j] := Src[i] . (a +
+  // j * aStride bytes) over aDim for the four queries i, every score with the
+  // bits of the single call; the keys are read once for the four (backlog B22 2f)
+  InferDotsF32x4: TInferRowsF32x4Kernel;
+  /// four InferAxpyRowsF32 at once, nil without a kernel: Dst[i] += sum over j
+  // of Src[i][j] * (a + j * aStride bytes), the bits of the single call; the
+  // value rows are read once for the four and the outputs stay in registers
+  InferAxpyRowsF32x4: TInferRowsF32x4Kernel;
   /// the float gated delta rule of the fast backend, nil without a kernel
   // (see TInferDeltaRowsF32)
   InferDeltaRowsF32: TInferDeltaRowsF32;
@@ -1641,6 +1660,150 @@ asm
   subs x2, x2, #1
   b.ne .Lq6kp_2
 .Lq6kp_0:
+end;
+
+/// TInferDotsF32x4 on NEON: four queries against the same keys - per query the
+// accumulators, lanes, FMA order and reduction of DotsF32Neon, so every score
+// has the bits of a DotsF32Neon call; each key chunk is loaded once for all four
+procedure DotsF32x4Neon(aPtr: PInferRowsF32x4; k: PSingle; aStride, aKeys,
+  aDim: PtrInt); assembler; nostackframe;
+asm
+  // x0 = aPtr (Src = the queries, Dst = the outputs), x1 = k, x2 = aStride,
+  // x3 = aKeys, x4 = aDim; v0..v7 and v16..v23 the accumulators of the four
+  // queries, v24..v27 the key chunk, v28..v31 the query chunk
+  .long 0xa942380d // ldp x13, x14, [x0, #32]
+  .long 0xa943400f // ldp x15, x16, [x0, #48]
+  cbz x3, .Ldonedots4
+.Lkeydots4:
+  .long 0xa9402809 // ldp x9, x10, [x0]
+  .long 0xa941300b // ldp x11, x12, [x0, #16]
+  mov x6, x1
+  mov x8, x4
+  .long 0x4f000400 // movi v0.4s, #0
+  .long 0x4f000401 // movi v1.4s, #0
+  .long 0x4f000402 // movi v2.4s, #0
+  .long 0x4f000403 // movi v3.4s, #0
+  .long 0x4f000404 // movi v4.4s, #0
+  .long 0x4f000405 // movi v5.4s, #0
+  .long 0x4f000406 // movi v6.4s, #0
+  .long 0x4f000407 // movi v7.4s, #0
+  .long 0x4f000410 // movi v16.4s, #0
+  .long 0x4f000411 // movi v17.4s, #0
+  .long 0x4f000412 // movi v18.4s, #0
+  .long 0x4f000413 // movi v19.4s, #0
+  .long 0x4f000414 // movi v20.4s, #0
+  .long 0x4f000415 // movi v21.4s, #0
+  .long 0x4f000416 // movi v22.4s, #0
+  .long 0x4f000417 // movi v23.4s, #0
+.Ldimdots4:
+  .long 0x4cdf28d8 // ld1 {v24.4s-v27.4s}, [x6], #64
+  .long 0x4cdf293c // ld1 {v28.4s-v31.4s}, [x9], #64
+  .long 0x4e38cf80 // fmla v0.4s, v28.4s, v24.4s
+  .long 0x4e39cfa1 // fmla v1.4s, v29.4s, v25.4s
+  .long 0x4e3acfc2 // fmla v2.4s, v30.4s, v26.4s
+  .long 0x4e3bcfe3 // fmla v3.4s, v31.4s, v27.4s
+  .long 0x4cdf295c // ld1 {v28.4s-v31.4s}, [x10], #64
+  .long 0x4e38cf84 // fmla v4.4s, v28.4s, v24.4s
+  .long 0x4e39cfa5 // fmla v5.4s, v29.4s, v25.4s
+  .long 0x4e3acfc6 // fmla v6.4s, v30.4s, v26.4s
+  .long 0x4e3bcfe7 // fmla v7.4s, v31.4s, v27.4s
+  .long 0x4cdf297c // ld1 {v28.4s-v31.4s}, [x11], #64
+  .long 0x4e38cf90 // fmla v16.4s, v28.4s, v24.4s
+  .long 0x4e39cfb1 // fmla v17.4s, v29.4s, v25.4s
+  .long 0x4e3acfd2 // fmla v18.4s, v30.4s, v26.4s
+  .long 0x4e3bcff3 // fmla v19.4s, v31.4s, v27.4s
+  .long 0x4cdf299c // ld1 {v28.4s-v31.4s}, [x12], #64
+  .long 0x4e38cf94 // fmla v20.4s, v28.4s, v24.4s
+  .long 0x4e39cfb5 // fmla v21.4s, v29.4s, v25.4s
+  .long 0x4e3acfd6 // fmla v22.4s, v30.4s, v26.4s
+  .long 0x4e3bcff7 // fmla v23.4s, v31.4s, v27.4s
+  subs x8, x8, #16
+  b.ne .Ldimdots4
+  .long 0x4e21d400 // fadd v0.4s, v0.4s, v1.4s
+  .long 0x4e23d442 // fadd v2.4s, v2.4s, v3.4s
+  .long 0x4e22d400 // fadd v0.4s, v0.4s, v2.4s
+  .long 0x6e20d400 // faddp v0.4s, v0.4s, v0.4s
+  .long 0x7e30d800 // faddp s0, v0.2s
+  .long 0xbc0045a0 // str s0, [x13], #4
+  .long 0x4e25d484 // fadd v4.4s, v4.4s, v5.4s
+  .long 0x4e27d4c6 // fadd v6.4s, v6.4s, v7.4s
+  .long 0x4e26d484 // fadd v4.4s, v4.4s, v6.4s
+  .long 0x6e24d484 // faddp v4.4s, v4.4s, v4.4s
+  .long 0x7e30d884 // faddp s4, v4.2s
+  .long 0xbc0045c4 // str s4, [x14], #4
+  .long 0x4e31d610 // fadd v16.4s, v16.4s, v17.4s
+  .long 0x4e33d652 // fadd v18.4s, v18.4s, v19.4s
+  .long 0x4e32d610 // fadd v16.4s, v16.4s, v18.4s
+  .long 0x6e30d610 // faddp v16.4s, v16.4s, v16.4s
+  .long 0x7e30da10 // faddp s16, v16.2s
+  .long 0xbc0045f0 // str s16, [x15], #4
+  .long 0x4e35d694 // fadd v20.4s, v20.4s, v21.4s
+  .long 0x4e37d6d6 // fadd v22.4s, v22.4s, v23.4s
+  .long 0x4e36d694 // fadd v20.4s, v20.4s, v22.4s
+  .long 0x6e34d694 // faddp v20.4s, v20.4s, v20.4s
+  .long 0x7e30da94 // faddp s20, v20.2s
+  .long 0xbc004614 // str s20, [x16], #4
+  add x1, x1, x2
+  subs x3, x3, #1
+  b.ne .Lkeydots4
+.Ldonedots4:
+end;
+
+/// TInferAxpyRowsF32x4 on NEON: four outputs over the same value rows, chunk
+// by chunk of 16 values - the chunk of every output stays in registers over all
+// the keys (per lane the FMAs of AxpyRowsF32Neon in key order: the same bits),
+// each value chunk loaded once for the four
+procedure AxpyRowsF32x4Neon(aPtr: PInferRowsF32x4; v: PSingle; aStride, aKeys,
+  aDim: PtrInt); assembler; nostackframe;
+asm
+  // x0 = aPtr (Src = the weights p, Dst = the outputs y), x1 = v,
+  // x2 = aStride, x3 = aKeys, x4 = aDim; x7 = the value chunk of key 0
+  .long 0xa942380d // ldp x13, x14, [x0, #32]
+  .long 0xa943400f // ldp x15, x16, [x0, #48]
+  mov x7, x1
+.Lchunkaxpy4:
+  .long 0x4c4029a0 // ld1 {v0.4s-v3.4s}, [x13]
+  .long 0x4c4029c4 // ld1 {v4.4s-v7.4s}, [x14]
+  .long 0x4c4029f0 // ld1 {v16.4s-v19.4s}, [x15]
+  .long 0x4c402a14 // ld1 {v20.4s-v23.4s}, [x16]
+  .long 0xa9402809 // ldp x9, x10, [x0]
+  .long 0xa941300b // ldp x11, x12, [x0, #16]
+  mov x6, x7
+  mov x8, x3
+  cbz x8, .Lstoreaxpy4
+.Lkeyaxpy4:
+  .long 0x4c4028d8 // ld1 {v24.4s-v27.4s}, [x6]
+  add x6, x6, x2
+  .long 0x4ddfc93c // ld1r {v28.4s}, [x9], #4
+  .long 0x4ddfc95d // ld1r {v29.4s}, [x10], #4
+  .long 0x4ddfc97e // ld1r {v30.4s}, [x11], #4
+  .long 0x4ddfc99f // ld1r {v31.4s}, [x12], #4
+  .long 0x4e3ccf00 // fmla v0.4s, v24.4s, v28.4s
+  .long 0x4e3ccf21 // fmla v1.4s, v25.4s, v28.4s
+  .long 0x4e3ccf42 // fmla v2.4s, v26.4s, v28.4s
+  .long 0x4e3ccf63 // fmla v3.4s, v27.4s, v28.4s
+  .long 0x4e3dcf04 // fmla v4.4s, v24.4s, v29.4s
+  .long 0x4e3dcf25 // fmla v5.4s, v25.4s, v29.4s
+  .long 0x4e3dcf46 // fmla v6.4s, v26.4s, v29.4s
+  .long 0x4e3dcf67 // fmla v7.4s, v27.4s, v29.4s
+  .long 0x4e3ecf10 // fmla v16.4s, v24.4s, v30.4s
+  .long 0x4e3ecf31 // fmla v17.4s, v25.4s, v30.4s
+  .long 0x4e3ecf52 // fmla v18.4s, v26.4s, v30.4s
+  .long 0x4e3ecf73 // fmla v19.4s, v27.4s, v30.4s
+  .long 0x4e3fcf14 // fmla v20.4s, v24.4s, v31.4s
+  .long 0x4e3fcf35 // fmla v21.4s, v25.4s, v31.4s
+  .long 0x4e3fcf56 // fmla v22.4s, v26.4s, v31.4s
+  .long 0x4e3fcf77 // fmla v23.4s, v27.4s, v31.4s
+  subs x8, x8, #1
+  b.ne .Lkeyaxpy4
+.Lstoreaxpy4:
+  .long 0x4c9f29a0 // st1 {v0.4s-v3.4s}, [x13], #64
+  .long 0x4c9f29c4 // st1 {v4.4s-v7.4s}, [x14], #64
+  .long 0x4c9f29f0 // st1 {v16.4s-v19.4s}, [x15], #64
+  .long 0x4c9f2a14 // st1 {v20.4s-v23.4s}, [x16], #64
+  add x7, x7, #64
+  subs x4, x4, #16
+  b.ne .Lchunkaxpy4
 end;
 
 // the vector exponential of the fast backend (backlog B21 / B22 2b), ported from
@@ -3623,6 +3786,264 @@ begin
   Q6KSums2Avx2Asm(args);
 end;
 
+/// DotsF32x4Avx2 body: A = aPtr, k, aStride, aKeys, aDim - four queries against
+// the same keys, per query the accumulators, FMA order and reduction of
+// DotsF32Avx2Asm (two ymm, q times k), so every score has its bits; each key
+// chunk is loaded once for all four
+procedure DotsF32x4Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     qword ptr [r11 + 64], rbx
+        mov     qword ptr [r11 + 72], rsi
+        mov     qword ptr [r11 + 80], rdi
+        mov     qword ptr [r11 + 88], r12
+        mov     qword ptr [r11 + 96], r13
+        mov     qword ptr [r11 + 104], r14
+        mov     qword ptr [r11 + 112], r15
+        {$ifdef ABIWINX64}
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        vmovups oword ptr [r11 + 160], xmm8
+        vmovups oword ptr [r11 + 176], xmm9
+        vmovups oword ptr [r11 + 192], xmm10
+        vmovups oword ptr [r11 + 208], xmm11
+        {$endif ABIWINX64}
+        // rax = aPtr, r9 = k, r10 = aStride, rcx = aKeys, rdx = aDim in bytes,
+        // r12 .. r15 = the queries, rsi = the key index, rbx = the byte offset
+        mov     rax, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     r10, qword ptr [r11 + 16]
+        mov     rcx, qword ptr [r11 + 24]
+        mov     rdx, qword ptr [r11 + 32]
+        shl     rdx, 2
+        mov     r12, qword ptr [rax]
+        mov     r13, qword ptr [rax + 8]
+        mov     r14, qword ptr [rax + 16]
+        mov     r15, qword ptr [rax + 24]
+        xor     rsi, rsi
+        test    rcx, rcx
+        jz      @done
+        test    rdx, rdx
+        jz      @done
+@key:   vxorps  ymm0, ymm0, ymm0
+        vxorps  ymm1, ymm1, ymm1
+        vxorps  ymm2, ymm2, ymm2
+        vxorps  ymm3, ymm3, ymm3
+        vxorps  ymm4, ymm4, ymm4
+        vxorps  ymm5, ymm5, ymm5
+        vxorps  ymm6, ymm6, ymm6
+        vxorps  ymm7, ymm7, ymm7
+        xor     rbx, rbx
+@dim:   vmovups ymm8, yword ptr [r9 + rbx]
+        vmovups ymm9, yword ptr [r9 + rbx + 32]
+        vmovups ymm10, yword ptr [r12 + rbx]
+        vmovups ymm11, yword ptr [r12 + rbx + 32]
+        vfmadd231ps ymm0, ymm10, ymm8
+        vfmadd231ps ymm1, ymm11, ymm9
+        vmovups ymm10, yword ptr [r13 + rbx]
+        vmovups ymm11, yword ptr [r13 + rbx + 32]
+        vfmadd231ps ymm2, ymm10, ymm8
+        vfmadd231ps ymm3, ymm11, ymm9
+        vmovups ymm10, yword ptr [r14 + rbx]
+        vmovups ymm11, yword ptr [r14 + rbx + 32]
+        vfmadd231ps ymm4, ymm10, ymm8
+        vfmadd231ps ymm5, ymm11, ymm9
+        vmovups ymm10, yword ptr [r15 + rbx]
+        vmovups ymm11, yword ptr [r15 + rbx + 32]
+        vfmadd231ps ymm6, ymm10, ymm8
+        vfmadd231ps ymm7, ymm11, ymm9
+        add     rbx, 64
+        cmp     rbx, rdx
+        jne     @dim
+        vaddps  ymm0, ymm0, ymm1
+        vextractf128 xmm1, ymm0, 1
+        vaddps  xmm0, xmm0, xmm1
+        vhaddps xmm0, xmm0, xmm0
+        vhaddps xmm0, xmm0, xmm0
+        mov     rdi, qword ptr [rax + 32]
+        vmovss  dword ptr [rdi + rsi * 4], xmm0
+        vaddps  ymm2, ymm2, ymm3
+        vextractf128 xmm3, ymm2, 1
+        vaddps  xmm2, xmm2, xmm3
+        vhaddps xmm2, xmm2, xmm2
+        vhaddps xmm2, xmm2, xmm2
+        mov     rdi, qword ptr [rax + 40]
+        vmovss  dword ptr [rdi + rsi * 4], xmm2
+        vaddps  ymm4, ymm4, ymm5
+        vextractf128 xmm5, ymm4, 1
+        vaddps  xmm4, xmm4, xmm5
+        vhaddps xmm4, xmm4, xmm4
+        vhaddps xmm4, xmm4, xmm4
+        mov     rdi, qword ptr [rax + 48]
+        vmovss  dword ptr [rdi + rsi * 4], xmm4
+        vaddps  ymm6, ymm6, ymm7
+        vextractf128 xmm7, ymm6, 1
+        vaddps  xmm6, xmm6, xmm7
+        vhaddps xmm6, xmm6, xmm6
+        vhaddps xmm6, xmm6, xmm6
+        mov     rdi, qword ptr [rax + 56]
+        vmovss  dword ptr [rdi + rsi * 4], xmm6
+        add     r9, r10
+        add     rsi, 1
+        cmp     rsi, rcx
+        jne     @key
+@done:  vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        movups  xmm8, oword ptr [r11 + 160]
+        movups  xmm9, oword ptr [r11 + 176]
+        movups  xmm10, oword ptr [r11 + 192]
+        movups  xmm11, oword ptr [r11 + 208]
+        {$endif ABIWINX64}
+        mov     rbx, qword ptr [r11 + 64]
+        mov     rsi, qword ptr [r11 + 72]
+        mov     rdi, qword ptr [r11 + 80]
+        mov     r12, qword ptr [r11 + 88]
+        mov     r13, qword ptr [r11 + 96]
+        mov     r14, qword ptr [r11 + 104]
+        mov     r15, qword ptr [r11 + 112]
+end;
+
+procedure DotsF32x4Avx2(aPtr: PInferRowsF32x4; k: PSingle; aStride, aKeys,
+  aDim: PtrInt);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(aPtr);
+  args.A[1] := PtrInt(k);
+  args.A[2] := aStride;
+  args.A[3] := aKeys;
+  args.A[4] := aDim;
+  DotsF32x4Avx2Asm(args);
+end;
+
+/// AxpyRowsF32x4Avx2 body: A = aPtr, v, aStride, aKeys, aDim - four outputs
+// over the same value rows, 16 values at a time: the chunk of every output in
+// two ymm over all the keys (per lane the FMAs of AxpyRowsF32Avx2Asm in key
+// order, p times v: the same bits), each value chunk loaded once for the four
+procedure AxpyRowsF32x4Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     qword ptr [r11 + 64], rbx
+        mov     qword ptr [r11 + 72], rsi
+        mov     qword ptr [r11 + 80], rdi
+        mov     qword ptr [r11 + 88], r12
+        mov     qword ptr [r11 + 96], r13
+        mov     qword ptr [r11 + 104], r14
+        mov     qword ptr [r11 + 112], r15
+        {$ifdef ABIWINX64}
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        vmovups oword ptr [r11 + 160], xmm8
+        vmovups oword ptr [r11 + 176], xmm9
+        vmovups oword ptr [r11 + 192], xmm10
+        vmovups oword ptr [r11 + 208], xmm11
+        {$endif ABIWINX64}
+        // rax = aPtr, r9 = v, r10 = aStride, rcx = aKeys, rdx = aDim in bytes,
+        // r12 .. r15 = the weights, rbx = the chunk offset, r8 = the value
+        // chunk of the current key, rsi = the key index
+        mov     rax, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     r10, qword ptr [r11 + 16]
+        mov     rcx, qword ptr [r11 + 24]
+        mov     rdx, qword ptr [r11 + 32]
+        shl     rdx, 2
+        mov     r12, qword ptr [rax]
+        mov     r13, qword ptr [rax + 8]
+        mov     r14, qword ptr [rax + 16]
+        mov     r15, qword ptr [rax + 24]
+        xor     rbx, rbx
+        test    rdx, rdx
+        jz      @done
+@chunk: mov     rdi, qword ptr [rax + 32]
+        vmovups ymm0, yword ptr [rdi + rbx]
+        vmovups ymm1, yword ptr [rdi + rbx + 32]
+        mov     rdi, qword ptr [rax + 40]
+        vmovups ymm2, yword ptr [rdi + rbx]
+        vmovups ymm3, yword ptr [rdi + rbx + 32]
+        mov     rdi, qword ptr [rax + 48]
+        vmovups ymm4, yword ptr [rdi + rbx]
+        vmovups ymm5, yword ptr [rdi + rbx + 32]
+        mov     rdi, qword ptr [rax + 56]
+        vmovups ymm6, yword ptr [rdi + rbx]
+        vmovups ymm7, yword ptr [rdi + rbx + 32]
+        lea     r8, [r9 + rbx]
+        xor     rsi, rsi
+        test    rcx, rcx
+        jz      @store
+@key:   vmovups ymm8, yword ptr [r8]
+        vmovups ymm9, yword ptr [r8 + 32]
+        vbroadcastss ymm10, dword ptr [r12 + rsi * 4]
+        vfmadd231ps ymm0, ymm10, ymm8
+        vfmadd231ps ymm1, ymm10, ymm9
+        vbroadcastss ymm11, dword ptr [r13 + rsi * 4]
+        vfmadd231ps ymm2, ymm11, ymm8
+        vfmadd231ps ymm3, ymm11, ymm9
+        vbroadcastss ymm10, dword ptr [r14 + rsi * 4]
+        vfmadd231ps ymm4, ymm10, ymm8
+        vfmadd231ps ymm5, ymm10, ymm9
+        vbroadcastss ymm11, dword ptr [r15 + rsi * 4]
+        vfmadd231ps ymm6, ymm11, ymm8
+        vfmadd231ps ymm7, ymm11, ymm9
+        add     r8, r10
+        add     rsi, 1
+        cmp     rsi, rcx
+        jne     @key
+@store: mov     rdi, qword ptr [rax + 32]
+        vmovups yword ptr [rdi + rbx], ymm0
+        vmovups yword ptr [rdi + rbx + 32], ymm1
+        mov     rdi, qword ptr [rax + 40]
+        vmovups yword ptr [rdi + rbx], ymm2
+        vmovups yword ptr [rdi + rbx + 32], ymm3
+        mov     rdi, qword ptr [rax + 48]
+        vmovups yword ptr [rdi + rbx], ymm4
+        vmovups yword ptr [rdi + rbx + 32], ymm5
+        mov     rdi, qword ptr [rax + 56]
+        vmovups yword ptr [rdi + rbx], ymm6
+        vmovups yword ptr [rdi + rbx + 32], ymm7
+        add     rbx, 64
+        cmp     rbx, rdx
+        jne     @chunk
+@done:  vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        movups  xmm8, oword ptr [r11 + 160]
+        movups  xmm9, oword ptr [r11 + 176]
+        movups  xmm10, oword ptr [r11 + 192]
+        movups  xmm11, oword ptr [r11 + 208]
+        {$endif ABIWINX64}
+        mov     rbx, qword ptr [r11 + 64]
+        mov     rsi, qword ptr [r11 + 72]
+        mov     rdi, qword ptr [r11 + 80]
+        mov     r12, qword ptr [r11 + 88]
+        mov     r13, qword ptr [r11 + 96]
+        mov     r14, qword ptr [r11 + 104]
+        mov     r15, qword ptr [r11 + 112]
+end;
+
+procedure AxpyRowsF32x4Avx2(aPtr: PInferRowsF32x4; v: PSingle; aStride, aKeys,
+  aDim: PtrInt);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(aPtr);
+  args.A[1] := PtrInt(v);
+  args.A[2] := aStride;
+  args.A[3] := aKeys;
+  args.A[4] := aDim;
+  AxpyRowsF32x4Avx2Asm(args);
+end;
+
 // the vector exponential of the fast backend (backlog B21 / B22 2b), ported from
 // ggml_v_expf of llama.cpp f5e6915c28f10330885fcb9243a93ae98d3115ab
 // (ggml/src/ggml-cpu/vec.h, MIT, "adapted from arm limited optimized routine"),
@@ -4081,6 +4502,8 @@ begin
   // plain NEON (every aarch64 CPU): the float attention kernels
   InferDotsF32 := TInferDotsF32(@DotsF32Neon);
   InferAxpyRowsF32 := TInferDotsF32(@AxpyRowsF32Neon);
+  InferDotsF32x4 := TInferRowsF32x4Kernel(@DotsF32x4Neon);
+  InferAxpyRowsF32x4 := TInferRowsF32x4Kernel(@AxpyRowsF32x4Neon);
   InferDeltaRowsF32 := TInferDeltaRowsF32(@DeltaRowsF32Neon);
   InferQ8QuantizeRow := TInferQ8QuantizeRow(@Q8QuantizeRowNeon);
   InferQ4Unpack := TInferQ4Unpack(@Q4UnpackNeon);
@@ -4116,6 +4539,8 @@ begin
   begin
     InferDotsF32 := DotsF32Avx2;
     InferAxpyRowsF32 := AxpyRowsF32Avx2;
+    InferDotsF32x4 := DotsF32x4Avx2;
+    InferAxpyRowsF32x4 := AxpyRowsF32x4Avx2;
     InferDeltaRowsF32 := DeltaRowsF32Avx2;
     InferQ8QuantizeRow := Q8QuantizeRowAvx2;
     InferQ8BlockDots := Q8BlockDotsAvx2;

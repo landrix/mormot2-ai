@@ -9,6 +9,14 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-11
 
+- **2026-11-23 - B22 (long context) 2f: four-query kernels in the CPU prefill attention.**
+  `InferDotsF32x4` and `InferAxpyRowsF32x4` (NEON and AVX2) take four queries through a pointer
+  table: each key or value chunk is loaded once for the four, the outputs of the value sum stay
+  in registers over the tile - per query the bits of the single kernels, which stay unchanged
+  as the oracle. `PrefillItem` groups queries sharing a key slice (scores) or a tile start
+  (values; rows inside a sliding window cannot share it). Qwen3-0.6B Q8_0 CPU prefill of 8,000
+  tokens: i9-14900K 25.4 -> 20.0 s, M5 Pro 35.0 -> 22.2 s.
+  Runs: RTX (i9-14900K) FPC 0/19,005, Delphi 13 0/19,005, Delphi 7 0/7,260; Mac M5 Pro Fast 0/1,019; Snapdragon X Fast 0/1,023, Qwen3 0/4,296, GGUF 0/277, Qwen35 0/1,950, LlmNative 0/299.
 - **2026-11-23 - B22 (long context) 2b with B21: vectorised Exp in the fast backend.** A probe
   of the tiled prefill showed the softmax at 65 % of the attention CPU time on the i9-14900K
   (System.Exp in double, ~40 ns per value). New NEON and AVX2 kernels `InferExpSumF32` and

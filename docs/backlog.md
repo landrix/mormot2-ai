@@ -29,23 +29,16 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
-Erledigt: 2a, CPU-Decode-Attention in Kacheln, 2d, CPU-Prefill-Attention in Kacheln, und 2b,
-vektorisiertes Exp mit B21 (`CHANGELOG.md`, Berichte „Langer Kontext 2a“, „2d“ und „2b“ in
-`native-inference.md` mit allen Messungen). Prefill 8.000 Tokens auf der CPU nach 2b: i9
-25,3 s, M5 Pro 36,2 s (vor 2d 82 / 86 s); Decode bei 8.000 Tokens Kontext i9 25,1 Tokens/s.
+Erledigt: 2a, CPU-Decode-Attention in Kacheln, 2d, CPU-Prefill-Attention in Kacheln, 2b,
+vektorisiertes Exp mit B21, und 2f, Kernel für vier Queries (`CHANGELOG.md`, Berichte „Langer
+Kontext 2a“, „2d“, „2b“ und „2f“ in `native-inference.md` mit allen Messungen). Prefill 8.000
+Tokens auf der CPU nach 2f: i9 20,0 s, M5 Pro 22,2 s (vor 2d 82 / 86 s); Decode bei 8.000
+Tokens Kontext i9 25,1 Tokens/s.
 Ausgangsmessung (RTX-Rechner, Qwen3-0.6B Q8_0): CPU-Decode bei 8.000 Tokens Kontext nach 2a
 20,9 Tokens/s (Attention rund 76 %), M5 Pro 44;
 Prefill 8.000 Tokens auf der CPU 80 s (Attention 89 %); GPUs bei rund 60 % der Bandbreite
 (CUDA 188 Tokens/s bei 32.000). Offene Schnitte in dieser Reihenfolge:
 
-- *2f - Mehr-Query-Kernel für die Prefill-Attention:* die Zeilen-Kernel laden die
-  Schlüssel- und Wertezeile für jede Query neu in die Register, `AxpyRowsF32` lädt und
-  speichert die Ausgabe je Schlüssel. Sonde vom 2026-11-23 (CPU-Zeit des Kachel-Pfads, 8.000
-  Tokens, vor 2b): M5 Pro Skalarprodukte 39 %, Softmax 13 %, Werte 48 %; i9 17 / 65 / 18 % -
-  nach 2b ist auf beiden der Kernel-Anteil der Hebel. Ein Kernel „Dots für 2-4 Queries je
-  Schlüssel“ und „Axpy für 2-4 Ausgaben je Wertezeile, die Ausgabe über die Kachel in
-  Registern“ (NEON und AVX2), je Query in derselben Lane-Reihenfolge wie `InferDotsF32` /
-  `InferAxpyRowsF32` - also bitgleich.
 - *2c - F16-KV-Cache auf der CPU:* halbiert Speicher und Lesemenge; berührt `Slide`, das
   Anhängen, `Grow`, `CachedRows` und die Kerne (F16C im AVX2-Dispatch schon geprüft, NEON
   `fcvtl`); Vorgabe aus, `Exact` immer F32, Umstellung nur mit Messung.
@@ -54,7 +47,8 @@ Prefill 8.000 Tokens auf der CPU 80 s (Attention 89 %); GPUs bei rund 60 % der B
   `SPLIT_GROUPS` sondieren (Attention plus Merge), dann ein Kernel „ein Warp je
   Schlüsselzeile“; Vulkan auf NVIDIA `attention.comp` gegen `attndec.comp` bei langem
   Kontext. M5 Pro (MoltenVK) liest bei 32.000 rund 230 GB/s - dort kein Auftrag.
-- *Nur nach Messung:* Split-K auf der CPU (feste Grenzen, nicht nach Threadzahl), TLB-Last
+- *Nur nach Messung:* die x4-Kernel auch im Decode (2a-Items: bis zu 4 Zeilen mal die Köpfe
+  eines KV-Kopfs), die Wertekachel transponiert umpacken (Fable-Vorschlag zu 2f), Split-K auf der CPU (feste Grenzen, nicht nach Threadzahl), TLB-Last
   ab 8.000 Schlüsseln auf dem i9 (Leserate fällt auf rund 40 GB/s; große Seiten oder ein
   Cache-Layout je KV-Kopf), `fBusy`: ein zweiter gleichzeitiger Kontext rechnet die Attention
   seriell (für das Gateway relevant).
