@@ -94,6 +94,9 @@ type
     // 1 .. 16, head sizes 32 .. 512, windows with NaN before them, rows with
     // and without a window and with other tile counts in one call, sinks
     procedure DecodeAttentionMatchesChunk;
+    /// the tiled prefill path of CausalAttention: bit-identical to the rows
+    // one after the other (TiledAttention off)
+    procedure PrefillAttentionMatchesRows;
     /// RmsNorm, SwiGlu and Rope: every mode bit-identical to the reference
     // (rows or slices over the pool), the reference against the definition
     procedure DecoderNormAndSwiGlu;
@@ -1461,8 +1464,15 @@ begin
     end;
     SetLength(yc, CHUNK * qw);
     runs := fFast.DecodeRuns;
-    fFast.CausalAttention(pointer(q), CHUNK, heads, d, pointer(keys),
-      pointer(values), past, kvh, pointer(yc), win, ps);
+    // the chunk rows one after the other: an oracle independent of the tiled
+    // prefill path (PrefillAttentionMatchesRows checks that one)
+    fFast.TiledAttention := false;
+    try
+      fFast.CausalAttention(pointer(q), CHUNK, heads, d, pointer(keys),
+        pointer(values), past, kvh, pointer(yc), win, ps);
+    finally
+      fFast.TiledAttention := true;
+    end;
     CheckUtf8(fFast.DecodeRuns = runs, 'the chunk takes the row path, case %', [i]);
     for rows := 1 to CHUNK - 1 do
     begin
@@ -1477,6 +1487,83 @@ begin
       CheckUtf8(fFast.DecodeRuns = runs + 1, 'decode path taken, case %, % rows',
         [i, rows]);
     end;
+  end;
+end;
+
+procedure TTestInferFast.PrefillAttentionMatchesRows;
+const
+  // past keys, rows, heads, KV heads, head size, window, sinks, tiled
+  // - 250 + 17: the blocks are cut from the last row, row 0 alone sees 251
+  // keys; 0 + 300: the first rows see fewer keys than a tile; 6 over 2 KV
+  // heads: subgroups of 2 and 1 heads; windows of 300 and 257 shift the tiles
+  // of the rows of a block; 255 + 16: one block, exactly PREFILL_ROWS; the last
+  // two cases stay on the row path (216 keys on the last row, 15 rows); then
+  // the key limit exactly: 255 and 256 keys on the last row, and a window of
+  // 255 over many keys (the limit counts the keys a row sees)
+  CASES: array[0..14, 0..7] of integer = (
+    (250, 17, 4, 2, 64, 0, 0, 1), (0, 300, 16, 8, 128, 0, 0, 1),
+    (300, 40, 6, 2, 64, 0, 1, 1), (700, 37, 8, 2, 128, 300, 1, 1),
+    (500, 20, 8, 1, 64, 257, 0, 1), (300, 16, 2, 1, 272, 0, 0, 1),
+    (0, 270, 32, 2, 32, 0, 0, 1), (1000, 50, 16, 16, 128, 0, 0, 1),
+    (255, 16, 4, 2, 64, 0, 0, 1), (600, 33, 4, 1, 512, 0, 1, 1),
+    (200, 16, 4, 2, 64, 0, 0, 0), (500, 15, 4, 2, 64, 0, 0, 0),
+    (239, 16, 4, 2, 64, 0, 0, 0), (240, 16, 4, 2, 64, 0, 0, 1),
+    (1000, 16, 4, 2, 64, 255, 0, 0));
+var
+  i, rows, past, heads, kvh, d, win, total, unseen, n, qw: PtrInt;
+  runs: Int64;
+  q, keys, values, sinks, yr, yt: TSingleDynArray;
+  ps: PSingleArray;
+begin
+  if not Assigned(InferDotsF32) then
+    exit; // no float kernel: both paths are the reference
+  for i := 0 to high(CASES) do
+  begin
+    past := CASES[i, 0];
+    rows := CASES[i, 1];
+    heads := CASES[i, 2];
+    kvh := CASES[i, 3];
+    d := CASES[i, 4];
+    win := CASES[i, 5];
+    qw := heads * d;
+    total := past + rows;
+    Fill(q, rows * qw, 4000 + i, 2);
+    Fill(keys, total * kvh * d, 4100 + i, 2);
+    Fill(values, total * kvh * d, 4200 + i, 2);
+    ps := nil;
+    if CASES[i, 6] <> 0 then
+    begin
+      Fill(sinks, heads, 4300 + i, 3);
+      ps := pointer(sinks);
+    end;
+    if (win > 0) and (past + 1 > win) then
+    begin
+      // the keys no row sees: NaN (a sliding cache has dropped them)
+      unseen := (past + 1 - win) * kvh * d;
+      for n := 0 to unseen - 1 do
+      begin
+        PCardinal(@keys[n])^ := $7fc00000;
+        PCardinal(@values[n])^ := $7fc00000;
+      end;
+    end;
+    SetLength(yr, rows * qw);
+    SetLength(yt, rows * qw);
+    runs := fFast.PrefillRuns;
+    fFast.TiledAttention := false;
+    try
+      fFast.CausalAttention(pointer(q), rows, heads, d, pointer(keys),
+        pointer(values), past, kvh, pointer(yr), win, ps);
+    finally
+      fFast.TiledAttention := true;
+    end;
+    CheckUtf8(fFast.PrefillRuns = runs, 'switched off, case %', [i]);
+    fFast.CausalAttention(pointer(q), rows, heads, d, pointer(keys),
+      pointer(values), past, kvh, pointer(yt), win, ps);
+    // the path under test ran (a busy pool falls back to the rows)
+    CheckUtf8(fFast.PrefillRuns = runs + CASES[i, 7], 'tiled path taken = %, case %',
+      [CASES[i, 7], i]);
+    CheckUtf8(SameBits(pointer(yt), pointer(yr), rows * qw),
+      'tiled prefill = rows, case %', [i]);
   end;
 end;
 

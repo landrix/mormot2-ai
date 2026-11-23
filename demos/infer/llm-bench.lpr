@@ -14,6 +14,8 @@
 //     backlog B3); otherwise TInferCpuFastBackend in its float mode
 //   - LAI_KV_F32=1: vulkan and cuda keep the KV cache in floats instead of
 //     half floats (TQwen3Vulkan.KvF16, TQwen3Cuda.KvF16)
+//   - LAI_ATTN_ROWS=1: the CPU attention without the tiled prefill path
+//     (TInferCpuFastBackend.TiledAttention false), for A/B measurements
 //   - LAI_ROUTE_HOST=1: a model with experts chooses them on the host in
 //     every decode step too (RouteOnDevice false), for comparison
 //   e.g.   llm-bench vendor/models/qwen3-0.6b 200 32
@@ -363,6 +365,8 @@ begin
       threads := Utf8ToInteger(mode, 0);
     inner := TInferCpuFastBackend.Create(threads);
     TInferCpuFastBackend(inner).Exact := mode = 'exact';
+    TInferCpuFastBackend(inner).TiledAttention :=
+      GetEnvironmentVariable('LAI_ATTN_ROWS') <> '1';
   end;
   weights := idtQ8_0;
   if (ParamCount >= 5) and (ParamStr(5) = 'q4') then
@@ -377,9 +381,10 @@ begin
   model := nil;
   try
     if inner is TInferCpuFastBackend then
-      ConsoleWrite('backend: fast, % threads, Q8_0 kernel %, exact %',
-        [TInferCpuFastBackend(inner).Threads, InferQ8KernelName,
-         TInferCpuFastBackend(inner).Exact])
+      ConsoleWrite('backend: fast, % threads, Q8_0 kernel %, exact %, ' +
+        'tiled attention %', [TInferCpuFastBackend(inner).Threads,
+         InferQ8KernelName, TInferCpuFastBackend(inner).Exact,
+         TInferCpuFastBackend(inner).TiledAttention])
     else
       ConsoleWrite('backend: scalar reference');
     QueryPerformanceMicroSeconds(t0);

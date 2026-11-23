@@ -1820,6 +1820,49 @@ Think-Id, auf Vulkan kein K-Bias und immer die Head-Norm, auf CUDA kein Bias und
 Head-Norm) - alle scheitern. Review: Claude-Finder und Codex ohne Befund; der Finder vermisste den Test
 für leere Argumente (`{}`), jetzt da.
 
+**Langer Kontext 2d: CPU-Prefill-Attention in Kacheln (2026-11-23).** Anlass: Abschluss
+Inferenz, Punkt 2 (Konzept mit Codex-Review, Backlog B22).
+
+- *Befund vorher (RTX-Rechner, Qwen3-0.6B Q8_0, `llm-bench`):* CPU-Prefill von 8.000 Tokens
+  82 s, Attention 90 %. Der Pfad rechnete je Aufgabe 8 Zeilen eines Q-Kopfs mit `CausalRows`,
+  Zeile für Zeile: jede Zeile las K und V aller ihrer Schlüssel (bei 8.000 Schlüsseln 8 MB je
+  KV-Kopf, nichts blieb im L2), die zwei Q-Köpfe einer GQA-Gruppe in getrennten Aufgaben.
+- *Änderung (`mormot.ai.infer.backend.cpu`):* ein Kachel-Pfad in
+  `TInferCpuFastBackend.CausalAttention` ab 16 Zeilen und 256 Schlüsseln der letzten Zeile.
+  Eine Aufgabe ist ein Block von 16 Zeilen mal die Q-Köpfe eines KV-Kopfs (höchstens 32
+  Queries, bei mehr Köpfen je Gruppe in Teilgruppen): die Schlüssel des Blocks in Kacheln von
+  128, jede Kachel einmal aus dem Speicher für alle Queries (`InferDotsF32` je Zeile auf ihrem
+  Ausschnitt), `CausalSoftmaxF32` je Zeile und Kopf, die Werte in den Kacheln jeder Zeile ab
+  ihrem ersten Schlüssel, jede Teilsumme von 0 an, in Reihenfolge addiert - dieselben Bits wie
+  `CausalRows`. Grenzen je Zeile über Zählungen, kein Zeiger in einen leeren Bereich. Blöcke
+  von der letzten Zeile an gezählt (die Aufgaben mit den meisten Schlüsseln zuerst, der kurze
+  Block der ersten Zeilen zuletzt). Puffer je Worker-Index (`RunWorkers`), ohne Kopie
+  gewachsen; ein einzelnes Item rechnet der aufrufende Thread mit einem Puffer.
+  `TiledAttention` (Vorgabe an) schaltet den Pfad für Tests und A/B ab, `PrefillRuns` zählt
+  ihn; `llm-bench` mit `LAI_ATTN_ROWS=1` misst den alten Pfad.
+- *Ende zu Ende (`llm-bench`, Prefill, zweimal im Wechsel, Zeilen → Kacheln):* i9-14900K
+  1,75 → 1,68 / 16,8 → 13,5 / 82,0 → 45,7 s bei 1.000 / 4.000 / 8.000 Tokens (Attention bei
+  8.000 73,6 → 37,3 s); M5 Pro 1,17 → 1,11 / 18,0 → 11,5 / 85,7 → 42,6 s. Ziel des Konzepts
+  (wenige Sekunden Attention) nicht erreicht: der Pfad ist jetzt rechengebunden. Bei 8.000
+  Tokens sind es über 28 Schichten rund 7,3 TFLOP für Scores und Werte; 36 s Attention auf dem
+  M5 Pro sind rund 200 GFLOP/s. Die Zeilen-Kernel laden die Schlüsselzeile je Query neu in die
+  Register; auf dem i9 kommen rund 14 Milliarden `Exp` der Softmax dazu. Folgeschnitte im
+  Backlog: Mehr-Query-Kernel (2f) und 2b.
+- *Tests:* `PrefillAttentionMatchesRows` vergleicht den Kachel-Pfad Bit für Bit mit den Zeilen
+  (`TiledAttention` aus) in 15 Fällen: Blöcke mit Rest (17 Zeilen), erste Zeilen unter einer
+  Kachel, Teilgruppen von 2 und 1 Köpfen, GQA 1 bis 16, Kopfdimension 32 bis 512, Fenster 300
+  und 257 mit NaN davor, Sinks, ein Block von genau 16 Zeilen, ein einzelnes Item; die Grenzen
+  genau (15 Zeilen, 255 / 256 Schlüssel, Fenster 255 über 1.000 Schlüssel). `PrefillRuns`
+  belegt, welcher Pfad lief. `DecodeAttentionMatchesChunk` rechnet sein Chunk-Orakel jetzt mit
+  abgeschaltetem Kachel-Pfad, damit beide neuen Pfade nicht gegeneinander prüfen.
+- *Gegenprobe:* Werte direkt in die Ausgabe summiert statt über Teilsummen (10 / 36 - alle
+  Kachel-Fälle), Schwelle `> 256` statt `>= 256` (1 / 798); echt 0.
+- *Review:* Codex zum Konzept (umgesetzt: kein Zeiger für leere Bereiche, Blöcke von hinten,
+  ungerade GQA, Orakel des Decode-Tests unabhängig, Schätzung über alle Schichten) und zum
+  Code (umgesetzt: Puffer nur für einen Thread bei einem Item, Schwellen-Tests); Claude-Finder
+  ohne Befund außer einem Kommentar.
+- *Läufe:* RTX (i9-14900K, Windows x64) FPC 0/18.780, Delphi 13 0/18.780, Delphi 7 0/7.244; Mac M5 Pro Fast 0/796; Snapdragon X Fast 0/798, Qwen3 0/4.296, GGUF 0/277, Qwen35 0/1.950, LlmNative 0/299.
+
 **Langer Kontext 2a: CPU-Decode-Attention in Kacheln (2026-11-19).** Anlass: Abschluss
 Inferenz, Punkt 2 (Konzept mit Review von Codex und Fable, Reihenfolge im Backlog unter B22).
 

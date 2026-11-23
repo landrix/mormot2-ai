@@ -247,11 +247,19 @@ type
     fDecScores, fDecParts: TSingleDynArray;
     fDecStride: PtrInt;
     fDecodeRuns: Int64;
+    // the tiled prefill path of CausalAttention: a scratch buffer per worker
+    // index (scores of one item, then one partial sum), the heads per item and
+    // the subgroups per KV head, the scores per (row, head) of an item
+    fPreScratch: array of TSingleDynArray;
+    fPreHeads, fPreSubs, fPreStride: PtrInt;
+    fPrefillRuns: Int64;
+    fTiled: boolean;
     procedure CausalItem(aItem: integer);
     procedure DecodeScoreItem(aItem: integer);
     procedure DecodeSoftmaxItem(aItem: integer);
     procedure DecodeValueItem(aItem: integer);
     procedure DecodeSumItem(aItem: integer);
+    procedure PrefillItem(aItem, aWorker: integer);
     procedure DeltaItem(aItem: integer);
     procedure LinearTile(aItem: integer);
     procedure QuantizeRow(aItem: integer);
@@ -310,6 +318,16 @@ type
     // many keys, in parallel passes over key tiles) - for tests and profiles
     property DecodeRuns: Int64
       read fDecodeRuns;
+    /// how many CausalAttention calls took the tiled prefill path (blocks of
+    // rows times the query heads of a KV head against tiles of keys) - for
+    // tests and profiles
+    property PrefillRuns: Int64
+      read fPrefillRuns;
+    /// true (default): many rows over many keys take the tiled prefill path;
+    // false: one row of one head after the other (CausalRows) - the same bits,
+    // the switch is for tests and A/B measurements
+    property TiledAttention: boolean
+      read fTiled write fTiled;
   end;
 
 
@@ -1990,6 +2008,7 @@ begin
   if aThreads < 1 then
     aThreads := 1;
   fThreads := aThreads;
+  fTiled := true;
   if fThreads > 1 then
     // the calling thread computes too: the pool holds one thread less
     fPool := TInferThreadPool.Create(fThreads - 1);
@@ -2622,6 +2641,106 @@ begin
     aFirst := aTotal - aJob.Window;
 end;
 
+const
+  /// the tiled prefill path takes blocks of this many rows
+  PREFILL_ROWS = 16;
+  /// and at most this many queries (rows x heads of one KV head) per item: its
+  // scores stay in one buffer, the key and value tiles in L1/L2 for all of them
+  PREFILL_QUERIES = 32;
+  /// CausalAttention takes the tiled prefill path from this many rows on
+  PREFILL_MIN_ROWS = 16;
+  /// and from this many keys of its last row on
+  PREFILL_KEYS = 256;
+
+// the tiled prefill path: the canonical float arithmetic of CausalRows, an
+// item being a block of rows times some query heads of one KV head - the keys
+// of the block are read in tiles of CAUSAL_TILE, each tile once for all its
+// queries (InferDotsF32 computes each score on its own), CausalSoftmaxF32 per
+// row and head, then the values in the tiles of each row, counted from its
+// first key, every partial sum from 0 and added in order - the same bits as
+// CausalRows; the limits of a row are counts, never masks
+
+procedure TInferCpuFastBackend.PrefillItem(aItem, aWorker: integer);
+var
+  b, rest, g, gs, h0, h1, nh, r0, r1, r, h, d, kvw, qw, lo, hi, a, e, x, y,
+    first, total, t, n: PtrInt;
+  any: boolean;
+  s, part, outp: PSingleArray;
+begin
+  // item = (block * KvHeads + KV head) * subgroups + subgroup; blocks counted
+  // from the last rows: the first items see the most keys, the short block of
+  // the first rows comes last
+  b := aItem div (fCausal.KvHeads * fPreSubs);
+  rest := aItem mod (fCausal.KvHeads * fPreSubs);
+  g := rest div fPreSubs;
+  gs := fCausal.Heads div fCausal.KvHeads;
+  h0 := g * gs + (rest mod fPreSubs) * fPreHeads;
+  h1 := MinPtrInt(h0 + fPreHeads, g * gs + gs);
+  nh := h1 - h0;
+  r1 := fCausal.Rows - b * PREFILL_ROWS;
+  r0 := r1 - PREFILL_ROWS;
+  if r0 < 0 then
+    r0 := 0;
+  d := fCausal.HeadDim;
+  kvw := fCausal.KvHeads * d;
+  qw := fCausal.Heads * d;
+  s := pointer(fPreScratch[aWorker]); // [(r - r0) * nh + h - h0, fPreStride]
+  part := @s^[PREFILL_ROWS * fPreHeads * fPreStride];
+  // the scores: the keys of the block in tiles, each row its own slice
+  CausalRange(fCausal, r0, lo, total);
+  CausalRange(fCausal, r1 - 1, first, hi);
+  a := lo;
+  while a < hi do
+  begin
+    e := MinPtrInt(a + CAUSAL_TILE, hi);
+    for r := r0 to r1 - 1 do
+    begin
+      CausalRange(fCausal, r, first, total);
+      x := MaxPtrInt(a, first);
+      y := MinPtrInt(e, total);
+      if x < y then // no pointer into keys a row does not see
+        for h := h0 to h1 - 1 do
+          InferDotsF32(@fCausal.Q^[r * qw + h * d], @fCausal.Keys^[x * kvw + g * d],
+            kvw * SizeOf(single), y - x, d,
+            @s^[((r - r0) * nh + h - h0) * fPreStride + x - first]);
+    end;
+    a := e;
+  end;
+  for r := r0 to r1 - 1 do
+  begin
+    CausalRange(fCausal, r, first, total);
+    for h := h0 to h1 - 1 do
+    begin
+      CausalSoftmaxF32(fCausal, h, @s^[((r - r0) * nh + h - h0) * fPreStride],
+        total - first);
+      FillCharFast(fCausal.Y^[r * qw + h * d], d * SizeOf(single), 0);
+    end;
+  end;
+  // the values: tile t of every row from its first key, as in CausalRows
+  t := 0;
+  repeat
+    any := false;
+    for r := r0 to r1 - 1 do
+    begin
+      CausalRange(fCausal, r, first, total);
+      a := first + t * CAUSAL_TILE;
+      if a >= total then
+        continue;
+      any := true;
+      n := MinPtrInt(CAUSAL_TILE, total - a);
+      for h := h0 to h1 - 1 do
+      begin
+        FillCharFast(part^, d * SizeOf(single), 0);
+        InferAxpyRowsF32(@s^[((r - r0) * nh + h - h0) * fPreStride + a - first],
+          @fCausal.Values^[a * kvw + g * d], kvw * SizeOf(single), n, d, part);
+        outp := @fCausal.Y^[r * qw + h * d];
+        AddPart(outp, part, d);
+      end;
+    end;
+    inc(t);
+  until not any;
+end;
+
 // the decode path: the canonical float arithmetic of CausalRows in four
 // parallel passes over tiles of CAUSAL_TILE keys - an item reads the key or
 // value rows of its tile for all KV heads (whole cache rows, in order: one
@@ -2711,7 +2830,7 @@ procedure TInferCpuFastBackend.CausalAttention(q: PSingleArray; aRows, aHeads,
   y: PSingleArray; aWindow: PtrInt; aSinks: PSingleArray; aScale: double);
 var
   job: TInferCausalJob;
-  h, first, total, tiles, need: PtrInt;
+  h, first, total, tiles, need, gs, workers, items: PtrInt;
 begin
   // split by head and row block, never inside one sum: Exact stays
   // bit-identical to the reference
@@ -2748,6 +2867,39 @@ begin
       RunParallel(DecodeSoftmaxItem, aRows * aHeads);
       RunParallel(DecodeValueItem, tiles);
       RunParallel(DecodeSumItem, aRows * aHeads);
+      exit;
+    end;
+    if fTiled and job.Fast and Assigned(InferDotsF32) and
+       Assigned(InferAxpyRowsF32) and (aHeadDim and 15 = 0) and
+       (aRows >= PREFILL_MIN_ROWS) and (total - first >= PREFILL_KEYS) then
+    begin
+      // the tiled prefill path: the last row sees the most keys
+      fPreStride := total - first;
+      gs := aHeads div aKvHeads;
+      fPreHeads := MinPtrInt(gs, MaxPtrInt(1, PREFILL_QUERIES div PREFILL_ROWS));
+      fPreSubs := (gs + fPreHeads - 1) div fPreHeads;
+      // scores of one item, then one partial sum: overwritten before read,
+      // grown without copying, one buffer per worker index - a single item
+      // runs on this thread, with one buffer only
+      items := (aRows + PREFILL_ROWS - 1) div PREFILL_ROWS * aKvHeads * fPreSubs;
+      need := PREFILL_ROWS * fPreHeads * fPreStride + aHeadDim;
+      workers := 1;
+      if (fPool <> nil) and (items > 1) then
+        workers := fPool.Workers + 1;
+      if length(fPreScratch) < workers then
+        SetLength(fPreScratch, workers);
+      for h := 0 to workers - 1 do
+        if length(fPreScratch[h]) < need then
+        begin
+          fPreScratch[h] := nil;
+          SetLength(fPreScratch[h], need + need shr 2);
+        end;
+      inc(fPrefillRuns);
+      if workers = 1 then
+        for h := 0 to items - 1 do
+          PrefillItem(h, 0)
+      else
+        fPool.RunWorkers(PrefillItem, items);
       exit;
     end;
     RunParallel(CausalItem, aHeads * job.RowBlocks);

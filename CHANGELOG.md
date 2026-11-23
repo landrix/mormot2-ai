@@ -9,6 +9,15 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-11
 
+- **2026-11-23 - B22 (long context) 2d: CPU prefill attention in tiles.** The CPU prefill
+  computed 8 rows of one query head per task, each row reading K and V of all its keys.
+  Now 16+ rows over 256+ keys run in items of 16 rows times the query heads of one KV head
+  (at most 32 queries) against tiles of 128 keys - each tile read once for all of them -
+  bit-identical to the rows one after the other (`TiledAttention` switches it off for tests
+  and A/B). Qwen3-0.6B Q8_0 CPU prefill of 8,000 tokens: i9-14900K 82.0 -> 45.7 s, M5 Pro
+  85.7 -> 42.6 s; the path is now bound by the row kernels (next: a multi-query kernel).
+  Runs: RTX (i9-14900K) FPC 0/18,780, Delphi 13 0/18,780, Delphi 7 0/7,244; Mac M5 Pro Fast 0/796; Snapdragon X Fast 0/798, Qwen3 0/4,296, GGUF 0/277, Qwen35 0/1,950, LlmNative 0/299.
+
 - **2026-11-19 - B22 (long context) 2a: CPU decode attention in key tiles.** The CPU decode
   step read the KV cache once per query head (grouped-query: twice) in one task per head,
   4 KB apart per key, and was bound by memory from 8 threads on. Now the float path sums the

@@ -1,7 +1,7 @@
 # Backlog — native Inferenz und Umfeld
 
 Offene Themen, jedes so beschrieben, dass ein Agent ohne Vorwissen aus dieser Session
-loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-11-19.
+loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-11-23.
 
 Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md); die
 ausführlichen Berichte in [`native-inference.md`](native-inference.md). Ein erledigter Eintrag
@@ -29,18 +29,21 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
-Erledigt: 2a, CPU-Decode-Attention in Kacheln (`CHANGELOG.md`, Bericht „Langer Kontext 2a“ in
-`native-inference.md` mit allen Messungen). Ausgangsmessung (RTX-Rechner, Qwen3-0.6B Q8_0):
+Erledigt: 2a, CPU-Decode-Attention in Kacheln, und 2d, CPU-Prefill-Attention in Kacheln
+(`CHANGELOG.md`, Berichte „Langer Kontext 2a“ und „2d“ in `native-inference.md` mit allen
+Messungen). Prefill 8.000 Tokens auf der CPU nach 2d: i9 45,7 s, M5 Pro 42,6 s (vorher 82 /
+86 s), Attention noch 82 / 85 % - rechengebunden in den Zeilen-Kerneln. Ausgangsmessung (RTX-Rechner, Qwen3-0.6B Q8_0):
 CPU-Decode bei 8.000 Tokens Kontext jetzt 20,9 Tokens/s (Attention rund 76 %), M5 Pro 44;
 Prefill 8.000 Tokens auf der CPU 80 s (Attention 89 %); GPUs bei rund 60 % der Bandbreite
 (CUDA 188 Tokens/s bei 32.000). Offene Schnitte in dieser Reihenfolge:
 
-- *2d - CPU-Prefill-Attention in Kacheln:* ein Block aus Zeilen (16-32) mal die Q-Köpfe einer
-  Gruppe gegen Schlüsselkacheln, Online-Softmax, Grenzen je Zeile über Zählungen (keine
-  Masken: kein 0 × NaN vor einem Fenster), dieselbe kanonische Arithmetik wie `CausalRows`
-  (Teilsummen je 128 Schlüssel ab dem ersten der Zeile) - in Pascal mit den Zeilen-Kerneln
-  zuerst, ein Mehr-Query-Kernel nur nach Messung. Ziel: die Attention von 71 s auf wenige
-  Sekunden (gesamt 15-20 s bei 8.000).
+- *2f - Mehr-Query-Kernel für die Prefill-Attention:* die Zeilen-Kernel laden die
+  Schlüssel- und Wertezeile für jede Query neu in die Register; 2d bringt die Kachel schon in
+  L1/L2, gerechnet wird aber mit rund 200 GFLOP/s (M5 Pro, 8.000 Tokens: 7,3 TFLOP in 36 s).
+  Ein Kernel „Dots für 2-4 Queries je Schlüssel“ und „Axpy für 2-4 Ausgaben je Wertezeile“
+  (NEON und AVX2), je Query in derselben Lane-Reihenfolge wie `InferDotsF32` /
+  `InferAxpyRowsF32` - also bitgleich; erst Sonde mit dem Rechenanteil von Scores, Softmax und
+  Werten getrennt.
 - *2b - vektorisiertes Exp zusammen mit B21:* ein Kernel für Softmax und SiLU (ggml
   `ggml_v_expf`, Herkunft/Lizenz klären), Toleranz gegen double; auf dem i9 kostet die
   Softmax des Decodes bei 8.000 Schlüsseln 18 ms (System.Exp unter Windows x64 33-80 ns je
@@ -247,6 +250,28 @@ Nur bei Bedarf:
   Nur bei Bedarf (offizielle Q5_1-Dateien sind selten).
 
 ---
+
+## B23 — Merkposten: Inkling 2 Mini als Modellkandidat (aufgenommen 2026-11-23)
+
+Kein Auftrag, nur geprüft und vorgemerkt (Recherche 2026-11-23, Quellen: Model Card
+https://thinkingmachines.ai/model-card/inkling-2-mini/, HF `thinkingmachines/Inkling-2-Mini`
+mit `config.json`, Transformers `inkling2_loop`).
+
+- *Modell:* Thinking Machines, 2026-11-20, Apache 2.0 plus eine eigene Acceptable Use Policy
+  (änderbar; verbietet u. a. automatisierte Entscheidungen über Kredit, Beschäftigung,
+  Versicherung). MoE 26,4B gesamt / 3,4B aktiv, 128 Experten Top-8; Block 6-17 läuft dreimal
+  (effektiv rund 5,4B je Token). Checkpoint rund 20 GB (NVFP4/MXFP8), Text und Bild. Tool-Use
+  stark (MCP Atlas 82,7 %, gleichauf mit Qwen3.8-27B), Deutsch nicht belegt („Output quality
+  can be lower outside English“), die Card warnt vor unzuverlässiger Agentik.
+- *Neu für die Engine:* gelernter relativer Positions-Bias statt RoPE (in jedem
+  Attention-Kernel, CPU/CUDA/Vulkan), Log-Skalierung und L2-Clip von Q/K; drei Durchläufe mit
+  eigenem KV- und Conv-Cache je Durchlauf, Message-Gates; Attention über die Tiefe
+  (Block-Residuals); dynamische Conv1d; Sinks je Token; Sigmoid-Router mit Bias; Loader für
+  NVFP4/MXFP8. GGUF nur über llama.cpp-PRs (#32695), Namen noch beweglich. Grobe Schätzung
+  3-6 Wochen nur Text.
+- *Nächster Schritt, falls es aufgegriffen wird:* Deutsch und Tool-Calling per API oder mit
+  einem llama.cpp-Build aus dem PR prüfen; erst bei gutem Ergebnis über eine Portierung
+  entscheiden (Konzept mit Review wie bei Phase D).
 
 ## Weitere Punkte nur bei Bedarf
 
