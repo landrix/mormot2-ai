@@ -17,6 +17,9 @@
 //   Windows and System V: every kernel takes one record holding its parameters
 //   and room for the registers the ABI wants back, so one assembler body serves
 //   both calling conventions. Everything else: the Pascal loop
+// - the vector exponential (InferExpSumF32, InferSwiGluF32) is ported from
+//   ggml_v_expf / ggml_v_silu of llama.cpp f5e6915c28f10330885fcb9243a93ae98d3115ab
+//   (MIT, Copyright (c) 2023-2026 The ggml authors; see NOTICE and UPSTREAM_BASE)
 unit mormot.ai.infer.kernels;
 
 {
@@ -150,6 +153,30 @@ var
   InferQ8KernelName: RawUtf8;
   /// every IEEE half (raw bits) as single - 256 KB, filled at initialization
   INFER_HALF: array[word] of single;
+
+/// true when this CPU has the vector exponential of the fast backend (NEON on
+// aarch64, AVX2 + FMA on x86_64): InferExpSumF32 and InferSwiGluF32 may be
+// called; otherwise the caller keeps its System.Exp loop
+function InferHasVecExp: boolean;
+
+/// y[j] := exp(x[j] - aSub) in float lanes for j in 0 .. aCount - 1, returns the
+// sum of the y in double - x = y allowed; for x[j] - aSub <= 0 (a softmax with
+// aSub the maximum): about 2 ulp, exactly 0 below -87 (the true value is below
+// 1.7e-38), a NaN stays a NaN, and no FP exception but underflow/inexact is
+// raised; InferHasVecExp must be true
+// - assumes round-to-nearest (as the whole engine) and on aarch64 FPCR.AH = 0,
+// the defaults nobody here changes; the flush below -87 is an absolute error
+// under 1.7e-38 times the value it weighs
+// - the exponential of ggml_v_expf (llama.cpp, MIT; see the kernels)
+function InferExpSumF32(x, y: PSingle; aCount: PtrInt; aSub: single): double;
+
+/// gate[i] := swiglu(gate[i], up[i]) in float lanes, the steps of
+// TInferCpuBackend.SwiGlu (aLimit > 0: the clamped gpt-oss form with aAlpha)
+// with the sigmoid from InferExpSumF32's exponential of -|x| - no overflow for
+// any finite gate; the sigmoid is 0 below an argument of -87 (plain: the gate,
+// silu then under 1.6e-36 in truth; clamped: alpha * min(gate, limit));
+// InferHasVecExp must be true
+procedure InferSwiGluF32(gate, up: PSingle; aCount: PtrInt; aAlpha, aLimit: single);
 
 /// the plain Pascal kernel - the yardstick of every other one
 procedure InferQ8BlockDotsPascal(w, x: PInferBlockQ8_0; aBlocks: PtrInt;
@@ -1614,6 +1641,214 @@ asm
   subs x2, x2, #1
   b.ne .Lq6kp_2
 .Lq6kp_0:
+end;
+
+// the vector exponential of the fast backend (backlog B21 / B22 2b), ported from
+// ggml_v_expf of llama.cpp f5e6915c28f10330885fcb9243a93ae98d3115ab
+// (ggml/src/ggml-cpu/vec.h, MIT, "adapted from arm limited optimized routine"),
+// for inputs x <= 0 or NaN: x below -87 gives exactly 0 (the true value is below
+// 1.7e-38), so n stays within -126 .. 0, k = 2^n is always a normal and ggml's
+// branch for |n| > 126 is not needed; a NaN stays a NaN. Only integer compares
+// and fcmeq (quiet) select the lanes: no Invalid flag for a quiet NaN
+// - v0 = x in and the result out, v1 .. v7 scratch; constants (INFER_EXP_CONST):
+// v16 r, v17 log2e, v18 ln2hi, v19 ln2lo, v20 .. v24 the polynomial, v25 1.0,
+// v26 -87.0, v27 the sign bit
+
+/// y[j] := exp(x[j] - aSub^) for j in 0 .. aCount - 1 (a multiple of 4, x = y
+// allowed), aSum^ := the sum of the y in double
+procedure ExpSumF32Neon(x, y: PSingle; aCount: PtrInt; aSub: PSingle;
+  aConst: pointer; aSum: PDouble); assembler; nostackframe;
+asm
+  // x0 = x, x1 = y, x2 = aCount, x3 = aSub, x4 = aConst, x5 = aSum
+  .long 0x3dc00090 // ldr q16, [x4]
+  .long 0x3dc00891 // ldr q17, [x4, #32]
+  .long 0x3dc01092 // ldr q18, [x4, #64]
+  .long 0x3dc01893 // ldr q19, [x4, #96]
+  .long 0x3dc02094 // ldr q20, [x4, #128]
+  .long 0x3dc02895 // ldr q21, [x4, #160]
+  .long 0x3dc03096 // ldr q22, [x4, #192]
+  .long 0x3dc03897 // ldr q23, [x4, #224]
+  .long 0x3dc04098 // ldr q24, [x4, #256]
+  .long 0x3dc04899 // ldr q25, [x4, #288]
+  .long 0x3dc0509a // ldr q26, [x4, #320]
+  .long 0x3dc0589b // ldr q27, [x4, #352]
+  .long 0x4d40c87c // ld1r {v28.4s}, [x3]
+  .long 0x6f00e41d // movi v29.2d, #0
+  .long 0x6f00e41e // movi v30.2d, #0
+  cbz x2, .Ldoneexps
+.Lexps:
+  .long 0x4cdf7800 // ld1 {v0.4s}, [x0], #16
+  .long 0x4ebcd400 // fsub v0.4s, v0.4s, v28.4s
+  .long 0x4e20e402 // fcmeq v2.4s, v0.4s, v0.4s     (not NaN)
+  .long 0x6ea03f41 // cmhs v1.4s, v26.4s, v0.4s     (bits: x >= -87 or x >= 0)
+  .long 0x4e221c21 // and v1.16b, v1.16b, v2.16b
+  .long 0x4ea11c23 // mov v3.16b, v1.16b
+  .long 0x6e7a1c03 // bsl v3.16b, v0.16b, v26.16b   (x or -87)
+  .long 0x4eb01e04 // mov v4.16b, v16.16b
+  .long 0x4e31cc64 // fmla v4.4s, v3.4s, v17.4s     (z)
+  .long 0x4eb0d485 // fsub v5.4s, v4.4s, v16.4s     (n)
+  .long 0x4eb2cca3 // fmls v3.4s, v5.4s, v18.4s     (b)
+  .long 0x4eb3cca3 // fmls v3.4s, v5.4s, v19.4s
+  .long 0x4f375484 // shl v4.4s, v4.4s, #23
+  .long 0x4eb98484 // add v4.4s, v4.4s, v25.4s      (k)
+  .long 0x6e23dc65 // fmul v5.4s, v3.4s, v3.4s      (u)
+  .long 0x4eb51ea6 // mov v6.16b, v21.16b
+  .long 0x4e23ce86 // fmla v6.4s, v20.4s, v3.4s
+  .long 0x4eb71ee7 // mov v7.16b, v23.16b
+  .long 0x4e23cec7 // fmla v7.4s, v22.4s, v3.4s
+  .long 0x4e25ccc7 // fmla v7.4s, v6.4s, v5.4s
+  .long 0x6e23df06 // fmul v6.4s, v24.4s, v3.4s
+  .long 0x4e25cce6 // fmla v6.4s, v7.4s, v5.4s      (j)
+  .long 0x4ea41c83 // mov v3.16b, v4.16b
+  .long 0x4e24ccc3 // fmla v3.4s, v6.4s, v4.4s      (k + j k)
+  .long 0x4e211c63 // and v3.16b, v3.16b, v1.16b
+  .long 0x4e621c00 // bic v0.16b, v0.16b, v2.16b    (the NaN lanes)
+  .long 0x4ea01c60 // orr v0.16b, v3.16b, v0.16b
+  .long 0x4c9f7820 // st1 {v0.4s}, [x1], #16
+  .long 0x0e617801 // fcvtl v1.2d, v0.2s
+  .long 0x4e61d7bd // fadd v29.2d, v29.2d, v1.2d
+  .long 0x4e617801 // fcvtl2 v1.2d, v0.4s
+  .long 0x4e61d7de // fadd v30.2d, v30.2d, v1.2d
+  subs x2, x2, #4
+  b.ne .Lexps
+.Ldoneexps:
+  .long 0x4e7ed7bd // fadd v29.2d, v29.2d, v30.2d
+  .long 0x7e70dbbd // faddp d29, v29.2d
+  .long 0xfd0000bd // str d29, [x5]
+end;
+
+/// gate[i] := silu(gate[i]) * up[i] for i in 0 .. aCount - 1 (a multiple of 4):
+// silu(g) = g * sigmoid(g), the sigmoid from e = exp(-|g|) as 1 / (1 + e) or
+// e / (1 + e) - no overflow for any finite g
+procedure SiluMulF32Neon(gate, up: PSingle; aCount: PtrInt; aParams: PSingle;
+  aConst: pointer); assembler; nostackframe;
+asm
+  // x0 = gate, x1 = up, x2 = aCount, x3 = aParams (unused), x4 = aConst
+  .long 0x3dc00090 // ldr q16, [x4]
+  .long 0x3dc00891 // ldr q17, [x4, #32]
+  .long 0x3dc01092 // ldr q18, [x4, #64]
+  .long 0x3dc01893 // ldr q19, [x4, #96]
+  .long 0x3dc02094 // ldr q20, [x4, #128]
+  .long 0x3dc02895 // ldr q21, [x4, #160]
+  .long 0x3dc03096 // ldr q22, [x4, #192]
+  .long 0x3dc03897 // ldr q23, [x4, #224]
+  .long 0x3dc04098 // ldr q24, [x4, #256]
+  .long 0x3dc04899 // ldr q25, [x4, #288]
+  .long 0x3dc0509a // ldr q26, [x4, #320]
+  .long 0x3dc0589b // ldr q27, [x4, #352]
+  cbz x2, .Ldonesilu
+.Lsilu:
+  .long 0x4c40781e // ld1 {v30.4s}, [x0]
+  .long 0x4ebb1fc0 // orr v0.16b, v30.16b, v27.16b  (-|g|)
+  .long 0x4e20e402 // fcmeq v2.4s, v0.4s, v0.4s
+  .long 0x6ea03f41 // cmhs v1.4s, v26.4s, v0.4s
+  .long 0x4e221c21 // and v1.16b, v1.16b, v2.16b
+  .long 0x4ea11c23 // mov v3.16b, v1.16b
+  .long 0x6e7a1c03 // bsl v3.16b, v0.16b, v26.16b
+  .long 0x4eb01e04 // mov v4.16b, v16.16b
+  .long 0x4e31cc64 // fmla v4.4s, v3.4s, v17.4s
+  .long 0x4eb0d485 // fsub v5.4s, v4.4s, v16.4s
+  .long 0x4eb2cca3 // fmls v3.4s, v5.4s, v18.4s
+  .long 0x4eb3cca3 // fmls v3.4s, v5.4s, v19.4s
+  .long 0x4f375484 // shl v4.4s, v4.4s, #23
+  .long 0x4eb98484 // add v4.4s, v4.4s, v25.4s
+  .long 0x6e23dc65 // fmul v5.4s, v3.4s, v3.4s
+  .long 0x4eb51ea6 // mov v6.16b, v21.16b
+  .long 0x4e23ce86 // fmla v6.4s, v20.4s, v3.4s
+  .long 0x4eb71ee7 // mov v7.16b, v23.16b
+  .long 0x4e23cec7 // fmla v7.4s, v22.4s, v3.4s
+  .long 0x4e25ccc7 // fmla v7.4s, v6.4s, v5.4s
+  .long 0x6e23df06 // fmul v6.4s, v24.4s, v3.4s
+  .long 0x4e25cce6 // fmla v6.4s, v7.4s, v5.4s
+  .long 0x4ea41c83 // mov v3.16b, v4.16b
+  .long 0x4e24ccc3 // fmla v3.4s, v6.4s, v4.4s
+  .long 0x4e211c63 // and v3.16b, v3.16b, v1.16b
+  .long 0x4e621c00 // bic v0.16b, v0.16b, v2.16b
+  .long 0x4ea01c60 // orr v0.16b, v3.16b, v0.16b   (e)
+  .long 0x4e39d401 // fadd v1.4s, v0.4s, v25.4s    (1 + e)
+  .long 0x4ea0abc2 // cmlt v2.4s, v30.4s, #0       (sign bit of g)
+  .long 0x4ea21c43 // mov v3.16b, v2.16b
+  .long 0x6e791c03 // bsl v3.16b, v0.16b, v25.16b  (e or 1)
+  .long 0x6e21fc60 // fdiv v0.4s, v3.4s, v1.4s     (sigmoid)
+  .long 0x6e20dfc0 // fmul v0.4s, v30.4s, v0.4s    (silu)
+  .long 0x4cdf783f // ld1 {v31.4s}, [x1], #16
+  .long 0x6e3fdc00 // fmul v0.4s, v0.4s, v31.4s
+  .long 0x4c9f7800 // st1 {v0.4s}, [x0], #16
+  subs x2, x2, #4
+  b.ne .Lsilu
+.Ldonesilu:
+end;
+
+/// the clamped SwiGLU of gpt-oss on aCount values (a multiple of 4), the steps
+// of TInferCpuBackend.SwiGlu: g := min(g, limit), u := clamp(u, -limit,
+// limit), gate := (u + 1) * (g * sigmoid(alpha * g)); aParams = [alpha,
+// limit]; fmin/fmax keep a NaN without signalling it
+procedure SwiGluClampF32Neon(gate, up: PSingle; aCount: PtrInt; aParams: PSingle;
+  aConst: pointer); assembler; nostackframe;
+asm
+  // x0 = gate, x1 = up, x2 = aCount, x3 = aParams, x4 = aConst
+  .long 0x3dc00090 // ldr q16, [x4]
+  .long 0x3dc00891 // ldr q17, [x4, #32]
+  .long 0x3dc01092 // ldr q18, [x4, #64]
+  .long 0x3dc01893 // ldr q19, [x4, #96]
+  .long 0x3dc02094 // ldr q20, [x4, #128]
+  .long 0x3dc02895 // ldr q21, [x4, #160]
+  .long 0x3dc03096 // ldr q22, [x4, #192]
+  .long 0x3dc03897 // ldr q23, [x4, #224]
+  .long 0x3dc04098 // ldr q24, [x4, #256]
+  .long 0x3dc04899 // ldr q25, [x4, #288]
+  .long 0x3dc0509a // ldr q26, [x4, #320]
+  .long 0x3dc0589b // ldr q27, [x4, #352]
+  .long 0x4ddfc87d // ld1r {v29.4s}, [x3], #4      (alpha)
+  .long 0x4d40c87c // ld1r {v28.4s}, [x3]          (limit)
+  cbz x2, .Ldoneclamp
+.Lclamp:
+  .long 0x4c40781e // ld1 {v30.4s}, [x0]
+  .long 0x4ebcf7de // fmin v30.4s, v30.4s, v28.4s  (g)
+  .long 0x4cdf783f // ld1 {v31.4s}, [x1], #16
+  .long 0x4ebcf7ff // fmin v31.4s, v31.4s, v28.4s
+  .long 0x6ea0fb81 // fneg v1.4s, v28.4s
+  .long 0x4e21f7ff // fmax v31.4s, v31.4s, v1.4s
+  .long 0x4e39d7ff // fadd v31.4s, v31.4s, v25.4s  (u + 1)
+  .long 0x6e3ddfc0 // fmul v0.4s, v30.4s, v29.4s   (b = alpha g)
+  .long 0x4ebb1c00 // orr v0.16b, v0.16b, v27.16b  (-|b|)
+  .long 0x4e20e402 // fcmeq v2.4s, v0.4s, v0.4s
+  .long 0x6ea03f41 // cmhs v1.4s, v26.4s, v0.4s
+  .long 0x4e221c21 // and v1.16b, v1.16b, v2.16b
+  .long 0x4ea11c23 // mov v3.16b, v1.16b
+  .long 0x6e7a1c03 // bsl v3.16b, v0.16b, v26.16b
+  .long 0x4eb01e04 // mov v4.16b, v16.16b
+  .long 0x4e31cc64 // fmla v4.4s, v3.4s, v17.4s
+  .long 0x4eb0d485 // fsub v5.4s, v4.4s, v16.4s
+  .long 0x4eb2cca3 // fmls v3.4s, v5.4s, v18.4s
+  .long 0x4eb3cca3 // fmls v3.4s, v5.4s, v19.4s
+  .long 0x4f375484 // shl v4.4s, v4.4s, #23
+  .long 0x4eb98484 // add v4.4s, v4.4s, v25.4s
+  .long 0x6e23dc65 // fmul v5.4s, v3.4s, v3.4s
+  .long 0x4eb51ea6 // mov v6.16b, v21.16b
+  .long 0x4e23ce86 // fmla v6.4s, v20.4s, v3.4s
+  .long 0x4eb71ee7 // mov v7.16b, v23.16b
+  .long 0x4e23cec7 // fmla v7.4s, v22.4s, v3.4s
+  .long 0x4e25ccc7 // fmla v7.4s, v6.4s, v5.4s
+  .long 0x6e23df06 // fmul v6.4s, v24.4s, v3.4s
+  .long 0x4e25cce6 // fmla v6.4s, v7.4s, v5.4s
+  .long 0x4ea41c83 // mov v3.16b, v4.16b
+  .long 0x4e24ccc3 // fmla v3.4s, v6.4s, v4.4s
+  .long 0x4e211c63 // and v3.16b, v3.16b, v1.16b
+  .long 0x4e621c00 // bic v0.16b, v0.16b, v2.16b
+  .long 0x4ea01c60 // orr v0.16b, v3.16b, v0.16b   (e)
+  .long 0x4e39d401 // fadd v1.4s, v0.4s, v25.4s
+  .long 0x6e3ddfc2 // fmul v2.4s, v30.4s, v29.4s   (b again, for its sign)
+  .long 0x4ea0a842 // cmlt v2.4s, v2.4s, #0
+  .long 0x4ea21c43 // mov v3.16b, v2.16b
+  .long 0x6e791c03 // bsl v3.16b, v0.16b, v25.16b
+  .long 0x6e21fc60 // fdiv v0.4s, v3.4s, v1.4s     (sigmoid)
+  .long 0x6e20dfc0 // fmul v0.4s, v30.4s, v0.4s    (g * sigmoid)
+  .long 0x6e20dfe0 // fmul v0.4s, v31.4s, v0.4s    ((u + 1) * ...)
+  .long 0x4c9f7800 // st1 {v0.4s}, [x0], #16
+  subs x2, x2, #4
+  b.ne .Lclamp
+.Ldoneclamp:
 end;
 
 {$endif FPC}
@@ -3388,6 +3623,308 @@ begin
   Q6KSums2Avx2Asm(args);
 end;
 
+// the vector exponential of the fast backend (backlog B21 / B22 2b), ported from
+// ggml_v_expf of llama.cpp f5e6915c28f10330885fcb9243a93ae98d3115ab
+// (ggml/src/ggml-cpu/vec.h, MIT, "adapted from arm limited optimized routine"),
+// for inputs x <= 0 or NaN, see ExpSumF32Neon: below -87 exactly 0, no branch
+// for |n| > 126; the lanes are selected by ordered-quiet compares (predicates
+// 29 = GE_OQ, 3 = UNORD_Q) and AND/ANDNOT/OR - VMINPS/VMAXPS would signal
+// Invalid on a quiet NaN, which the MXCSR of FPC and Delphi does not mask
+// - in the kernels below ymm1 = x in and the result out, ymm2 .. ymm8 scratch,
+// r10 = INFER_EXP_CONST (eight copies per constant, 32 bytes apart):
+// 0 r, 32 log2e, 64 ln2hi, 96 ln2lo, 128 .. 256 the polynomial, 288 1.0,
+// 320 -87.0, 352 the sign bit
+
+/// ExpSumF32Avx2 body: A = x, y, aCount (a multiple of 8), aSub, aConst, aSum
+procedure ExpSumF32Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        vmovups oword ptr [r11 + 160], xmm8
+        vmovups oword ptr [r11 + 176], xmm9
+        vmovups oword ptr [r11 + 192], xmm10
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     rcx, qword ptr [r11 + 16]
+        mov     rax, qword ptr [r11 + 24]
+        mov     r10, qword ptr [r11 + 32]
+        mov     rdx, qword ptr [r11 + 40]
+        vbroadcastss ymm0, dword ptr [rax]
+        vxorpd  ymm9, ymm9, ymm9
+        vxorpd  ymm10, ymm10, ymm10
+        test    rcx, rcx
+        jz      @sum
+@loop:  vmovups ymm1, yword ptr [r8]
+        vsubps  ymm1, ymm1, ymm0
+        vcmpps  ymm2, ymm1, yword ptr [r10 + 320], 29 // x >= -87
+        vcmpps  ymm3, ymm1, ymm1, 3                   // NaN
+        vandps  ymm4, ymm2, ymm1
+        vandnps ymm5, ymm2, yword ptr [r10 + 320]
+        vorps   ymm4, ymm4, ymm5                      // x or -87
+        vmovups ymm5, yword ptr [r10]
+        vfmadd231ps ymm5, ymm4, yword ptr [r10 + 32]  // z
+        vsubps  ymm6, ymm5, yword ptr [r10]           // n
+        vfnmadd231ps ymm4, ymm6, yword ptr [r10 + 64] // b
+        vfnmadd231ps ymm4, ymm6, yword ptr [r10 + 96]
+        vpslld  ymm5, ymm5, 23
+        vpaddd  ymm5, ymm5, yword ptr [r10 + 288]     // k
+        vmulps  ymm6, ymm4, ymm4                      // u
+        vmovups ymm7, yword ptr [r10 + 128]
+        vfmadd213ps ymm7, ymm4, yword ptr [r10 + 160]
+        vmovups ymm8, yword ptr [r10 + 192]
+        vfmadd213ps ymm8, ymm4, yword ptr [r10 + 224]
+        vfmadd213ps ymm7, ymm6, ymm8
+        vmulps  ymm8, ymm4, yword ptr [r10 + 256]
+        vfmadd213ps ymm7, ymm6, ymm8                  // j
+        vfmadd213ps ymm7, ymm5, ymm5                  // k + j k
+        vandps  ymm7, ymm7, ymm2
+        vandps  ymm3, ymm3, ymm1
+        vorps   ymm1, ymm7, ymm3
+        vmovups yword ptr [r9], ymm1
+        vcvtps2pd ymm2, xmm1
+        vaddpd  ymm9, ymm9, ymm2
+        vextractf128 xmm2, ymm1, 1
+        vcvtps2pd ymm2, xmm2
+        vaddpd  ymm10, ymm10, ymm2
+        add     r8, 32
+        add     r9, 32
+        sub     rcx, 8
+        jnz     @loop
+@sum:   vaddpd  ymm9, ymm9, ymm10
+        vextractf128 xmm10, ymm9, 1
+        vaddpd  xmm9, xmm9, xmm10
+        vhaddpd xmm9, xmm9, xmm9
+        vmovsd  qword ptr [rdx], xmm9
+        vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        movups  xmm8, oword ptr [r11 + 160]
+        movups  xmm9, oword ptr [r11 + 176]
+        movups  xmm10, oword ptr [r11 + 192]
+        {$endif ABIWINX64}
+end;
+
+procedure ExpSumF32Avx2(x, y: PSingle; aCount: PtrInt; aSub: PSingle;
+  aConst: pointer; aSum: PDouble);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(x);
+  args.A[1] := PtrInt(y);
+  args.A[2] := aCount;
+  args.A[3] := PtrInt(aSub);
+  args.A[4] := PtrInt(aConst);
+  args.A[5] := PtrInt(aSum);
+  ExpSumF32Avx2Asm(args);
+end;
+
+/// SiluMulF32Avx2 body: A = gate, up, aCount (a multiple of 8), aParams
+// (unused), aConst - silu(g) * up with the sigmoid from e = exp(-|g|):
+// 1 / (1 + e) for g >= 0, else e / (1 + e)
+procedure SiluMulF32Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        vmovups oword ptr [r11 + 160], xmm8
+        vmovups oword ptr [r11 + 176], xmm9
+        vmovups oword ptr [r11 + 192], xmm10
+        vmovups oword ptr [r11 + 208], xmm11
+        vmovups oword ptr [r11 + 224], xmm12
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     rcx, qword ptr [r11 + 16]
+        mov     r10, qword ptr [r11 + 32]
+        vxorps  ymm12, ymm12, ymm12
+        test    rcx, rcx
+        jz      @done
+@loop:  vmovups ymm11, yword ptr [r8]
+        vorps   ymm1, ymm11, yword ptr [r10 + 352]    // -|g|
+        vcmpps  ymm2, ymm1, yword ptr [r10 + 320], 29
+        vcmpps  ymm3, ymm1, ymm1, 3
+        vandps  ymm4, ymm2, ymm1
+        vandnps ymm5, ymm2, yword ptr [r10 + 320]
+        vorps   ymm4, ymm4, ymm5
+        vmovups ymm5, yword ptr [r10]
+        vfmadd231ps ymm5, ymm4, yword ptr [r10 + 32]
+        vsubps  ymm6, ymm5, yword ptr [r10]
+        vfnmadd231ps ymm4, ymm6, yword ptr [r10 + 64]
+        vfnmadd231ps ymm4, ymm6, yword ptr [r10 + 96]
+        vpslld  ymm5, ymm5, 23
+        vpaddd  ymm5, ymm5, yword ptr [r10 + 288]
+        vmulps  ymm6, ymm4, ymm4
+        vmovups ymm7, yword ptr [r10 + 128]
+        vfmadd213ps ymm7, ymm4, yword ptr [r10 + 160]
+        vmovups ymm8, yword ptr [r10 + 192]
+        vfmadd213ps ymm8, ymm4, yword ptr [r10 + 224]
+        vfmadd213ps ymm7, ymm6, ymm8
+        vmulps  ymm8, ymm4, yword ptr [r10 + 256]
+        vfmadd213ps ymm7, ymm6, ymm8
+        vfmadd213ps ymm7, ymm5, ymm5
+        vandps  ymm7, ymm7, ymm2
+        vandps  ymm3, ymm3, ymm1
+        vorps   ymm1, ymm7, ymm3                      // e
+        vaddps  ymm2, ymm1, yword ptr [r10 + 288]     // 1 + e
+        vcmpps  ymm3, ymm11, ymm12, 29                // g >= 0
+        vandps  ymm4, ymm3, yword ptr [r10 + 288]
+        vandnps ymm5, ymm3, ymm1
+        vorps   ymm4, ymm4, ymm5                      // 1 or e
+        vdivps  ymm1, ymm4, ymm2                      // sigmoid
+        vmulps  ymm1, ymm11, ymm1                     // silu
+        vmulps  ymm1, ymm1, yword ptr [r9]
+        vmovups yword ptr [r8], ymm1
+        add     r8, 32
+        add     r9, 32
+        sub     rcx, 8
+        jnz     @loop
+@done:  vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        movups  xmm8, oword ptr [r11 + 160]
+        movups  xmm9, oword ptr [r11 + 176]
+        movups  xmm10, oword ptr [r11 + 192]
+        movups  xmm11, oword ptr [r11 + 208]
+        movups  xmm12, oword ptr [r11 + 224]
+        {$endif ABIWINX64}
+end;
+
+procedure SiluMulF32Avx2(gate, up: PSingle; aCount: PtrInt; aParams: PSingle;
+  aConst: pointer);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(gate);
+  args.A[1] := PtrInt(up);
+  args.A[2] := aCount;
+  args.A[3] := PtrInt(aParams);
+  args.A[4] := PtrInt(aConst);
+  SiluMulF32Avx2Asm(args);
+end;
+
+/// SwiGluClampF32Avx2 body: A = gate, up, aCount (a multiple of 8), aParams
+// ([alpha, limit]), aConst - the steps of TInferCpuBackend.SwiGlu with a limit;
+// the clamps by GT_OQ (30) / LT_OQ (17) compares: a NaN stays a NaN
+procedure SwiGluClampF32Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        vmovups oword ptr [r11 + 160], xmm8
+        vmovups oword ptr [r11 + 176], xmm9
+        vmovups oword ptr [r11 + 192], xmm10
+        vmovups oword ptr [r11 + 208], xmm11
+        vmovups oword ptr [r11 + 224], xmm12
+        vmovups oword ptr [r11 + 240], xmm13
+        vmovups oword ptr [r11 + 256], xmm14
+        vmovups oword ptr [r11 + 272], xmm15
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     rcx, qword ptr [r11 + 16]
+        mov     rax, qword ptr [r11 + 24]
+        mov     r10, qword ptr [r11 + 32]
+        vbroadcastss ymm13, dword ptr [rax]           // alpha
+        vbroadcastss ymm14, dword ptr [rax + 4]       // limit
+        vxorps  ymm15, ymm14, yword ptr [r10 + 352]   // -limit
+        vxorps  ymm12, ymm12, ymm12
+        test    rcx, rcx
+        jz      @done
+@loop:  vmovups ymm9, yword ptr [r8]
+        vcmpps  ymm1, ymm9, ymm14, 30                 // g > limit
+        vandps  ymm2, ymm1, ymm14
+        vandnps ymm9, ymm1, ymm9
+        vorps   ymm9, ymm9, ymm2                      // g
+        vmovups ymm10, yword ptr [r9]
+        vcmpps  ymm1, ymm10, ymm14, 30                // u > limit
+        vandps  ymm2, ymm1, ymm14
+        vandnps ymm10, ymm1, ymm10
+        vorps   ymm10, ymm10, ymm2
+        vcmpps  ymm1, ymm10, ymm15, 17                // u < -limit
+        vandps  ymm2, ymm1, ymm15
+        vandnps ymm10, ymm1, ymm10
+        vorps   ymm10, ymm10, ymm2
+        vaddps  ymm10, ymm10, yword ptr [r10 + 288]   // u + 1
+        vmulps  ymm11, ymm9, ymm13                    // b = g alpha
+        vorps   ymm1, ymm11, yword ptr [r10 + 352]    // -|b|
+        vcmpps  ymm2, ymm1, yword ptr [r10 + 320], 29
+        vcmpps  ymm3, ymm1, ymm1, 3
+        vandps  ymm4, ymm2, ymm1
+        vandnps ymm5, ymm2, yword ptr [r10 + 320]
+        vorps   ymm4, ymm4, ymm5
+        vmovups ymm5, yword ptr [r10]
+        vfmadd231ps ymm5, ymm4, yword ptr [r10 + 32]
+        vsubps  ymm6, ymm5, yword ptr [r10]
+        vfnmadd231ps ymm4, ymm6, yword ptr [r10 + 64]
+        vfnmadd231ps ymm4, ymm6, yword ptr [r10 + 96]
+        vpslld  ymm5, ymm5, 23
+        vpaddd  ymm5, ymm5, yword ptr [r10 + 288]
+        vmulps  ymm6, ymm4, ymm4
+        vmovups ymm7, yword ptr [r10 + 128]
+        vfmadd213ps ymm7, ymm4, yword ptr [r10 + 160]
+        vmovups ymm8, yword ptr [r10 + 192]
+        vfmadd213ps ymm8, ymm4, yword ptr [r10 + 224]
+        vfmadd213ps ymm7, ymm6, ymm8
+        vmulps  ymm8, ymm4, yword ptr [r10 + 256]
+        vfmadd213ps ymm7, ymm6, ymm8
+        vfmadd213ps ymm7, ymm5, ymm5
+        vandps  ymm7, ymm7, ymm2
+        vandps  ymm3, ymm3, ymm1
+        vorps   ymm1, ymm7, ymm3                      // e
+        vaddps  ymm2, ymm1, yword ptr [r10 + 288]
+        vcmpps  ymm3, ymm11, ymm12, 29                // b >= 0
+        vandps  ymm4, ymm3, yword ptr [r10 + 288]
+        vandnps ymm5, ymm3, ymm1
+        vorps   ymm4, ymm4, ymm5
+        vdivps  ymm1, ymm4, ymm2                      // sigmoid(b)
+        vmulps  ymm1, ymm9, ymm1                      // g * sigmoid
+        vmulps  ymm1, ymm10, ymm1                     // (u + 1) * ...
+        vmovups yword ptr [r8], ymm1
+        add     r8, 32
+        add     r9, 32
+        sub     rcx, 8
+        jnz     @loop
+@done:  vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        movups  xmm8, oword ptr [r11 + 160]
+        movups  xmm9, oword ptr [r11 + 176]
+        movups  xmm10, oword ptr [r11 + 192]
+        movups  xmm11, oword ptr [r11 + 208]
+        movups  xmm12, oword ptr [r11 + 224]
+        movups  xmm13, oword ptr [r11 + 240]
+        movups  xmm14, oword ptr [r11 + 256]
+        movups  xmm15, oword ptr [r11 + 272]
+        {$endif ABIWINX64}
+end;
+
+procedure SwiGluClampF32Avx2(gate, up: PSingle; aCount: PtrInt; aParams: PSingle;
+  aConst: pointer);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(gate);
+  args.A[1] := PtrInt(up);
+  args.A[2] := aCount;
+  args.A[3] := PtrInt(aParams);
+  args.A[4] := PtrInt(aConst);
+  SwiGluClampF32Avx2Asm(args);
+end;
+
 {$endif ASMX64AVX1}
 {$endif CPUX64}
 
@@ -3434,6 +3971,97 @@ end;
 {$endif FPC}
 {$endif CPUAARCH64}
 
+type
+  /// the vector exponential kernels: aCount a multiple of VecLanes, aConst =
+  // INFER_EXP_CONST; aParams = [alpha, limit] for the clamped SwiGLU
+  TInferExpSumF32 = procedure(x, y: PSingle; aCount: PtrInt; aSub: PSingle;
+    aConst: pointer; aSum: PDouble);
+  TInferSwiGluF32 = procedure(gate, up: PSingle; aCount: PtrInt; aParams: PSingle;
+    aConst: pointer);
+
+const
+  /// the constants of ggml_v_expf as bits (no hex floats in Pascal): r = 1.5 *
+  // 2^23, log2(e), ln(2) high and low, the five polynomial coefficients, then
+  // 1.0, -87.0 and the sign bit
+  INFER_EXP_BITS: array[0..11] of cardinal = (
+    $4b400000, $3fb8aa3b, $3f317200, $35bfbe8e, $3c072010, $3d2b9f17,
+    $3e2aaf33, $3efffedb, $3f7ffff6, $3f800000, $c2ae0000, $80000000);
+
+var
+  ExpSumKernel: TInferExpSumF32;
+  SiluMulKernel: TInferSwiGluF32;
+  SwiGluClampKernel: TInferSwiGluF32;
+  /// float lanes of these kernels: 4 (NEON) or 8 (AVX2)
+  VecLanes: PtrInt;
+  /// every constant of INFER_EXP_BITS eight times, 32 bytes apart
+  INFER_EXP_CONST: array[0..12 * 8 - 1] of cardinal;
+
+function InferHasVecExp: boolean;
+begin
+  result := Assigned(ExpSumKernel);
+end;
+
+function InferExpSumF32(x, y: PSingle; aCount: PtrInt; aSub: single): double;
+var
+  n, i: PtrInt;
+  sum: double;
+  tail: array[0..7] of single;
+begin
+  result := 0;
+  if aCount <= 0 then
+    exit;
+  n := aCount and -VecLanes;
+  if n > 0 then
+  begin
+    ExpSumKernel(x, y, n, @aSub, @INFER_EXP_CONST, @sum);
+    result := sum;
+  end;
+  dec(aCount, n);
+  if aCount <= 0 then
+    exit;
+  // the rest through the same kernel on a padded copy: the padding repeats a
+  // real value (no exception of its own), neither stored nor summed
+  for i := 0 to VecLanes - 1 do
+    tail[i] := PSingleArray(x)^[n];
+  MoveFast(PSingleArray(x)^[n], tail, aCount * SizeOf(single));
+  ExpSumKernel(@tail, @tail, VecLanes, @aSub, @INFER_EXP_CONST, @sum);
+  MoveFast(tail, PSingleArray(y)^[n], aCount * SizeOf(single));
+  for i := 0 to aCount - 1 do
+    result := result + tail[i];
+end;
+
+procedure InferSwiGluF32(gate, up: PSingle; aCount: PtrInt; aAlpha, aLimit: single);
+var
+  n, i: PtrInt;
+  kernel: TInferSwiGluF32;
+  params: array[0..1] of single;
+  g, u: array[0..7] of single;
+begin
+  if aCount <= 0 then
+    exit;
+  params[0] := aAlpha;
+  params[1] := aLimit;
+  if aLimit > 0 then
+    kernel := SwiGluClampKernel
+  else
+    kernel := SiluMulKernel;
+  n := aCount and -VecLanes;
+  if n > 0 then
+    kernel(gate, up, n, @params, @INFER_EXP_CONST);
+  dec(aCount, n);
+  if aCount <= 0 then
+    exit;
+  for i := 0 to high(g) do
+  begin
+    g[i] := 0; // silu(0) = 0, no flag raised by the padding
+    u[i] := 0;
+  end;
+  MoveFast(PSingleArray(gate)^[n], g, aCount * SizeOf(single));
+  MoveFast(PSingleArray(up)^[n], u, aCount * SizeOf(single));
+  kernel(@g, @u, VecLanes, @params, @INFER_EXP_CONST);
+  MoveFast(g, PSingleArray(gate)^[n], aCount * SizeOf(single));
+end;
+
 procedure InitKernels;
 var
   h: cardinal;
@@ -3441,6 +4069,8 @@ begin
   // as bits: the table holds NaN patterns too, which must not pass the x87 FPU
   for h := 0 to high(word) do
     PCardinal(@INFER_HALF[h])^ := InferHalfToSingleBits(h);
+  for h := 0 to high(INFER_EXP_CONST) do
+    INFER_EXP_CONST[h] := INFER_EXP_BITS[h shr 3];
   InferQ8BlockDots := InferQ8BlockDotsPascal;
   InferQ8BlockDots4 := InferQ8BlockDots4Pascal;
   InferQ4KSums := InferQ4KSumsPascal;
@@ -3457,6 +4087,10 @@ begin
   InferQ5Unpack := TInferQ4Unpack(@Q5UnpackNeon);
   InferQ51Unpack := TInferQ4Unpack(@Q51UnpackNeon);
   InferMxfp4Unpack := TInferMxfp4Unpack(@Mxfp4UnpackNeon);
+  ExpSumKernel := TInferExpSumF32(@ExpSumF32Neon);
+  SiluMulKernel := TInferSwiGluF32(@SiluMulF32Neon);
+  SwiGluClampKernel := TInferSwiGluF32(@SwiGluClampF32Neon);
+  VecLanes := 4;
   if HasArmDotProd then
   begin
     // an assembler routine: one calling convention on aarch64 whatever the
@@ -3494,6 +4128,10 @@ begin
     InferMxfp4Unpack := Mxfp4UnpackAvx2;
     InferQ5Unpack := Q5UnpackAvx2;
     InferQ51Unpack := Q51UnpackAvx2;
+    ExpSumKernel := ExpSumF32Avx2;
+    SiluMulKernel := SiluMulF32Avx2;
+    SwiGluClampKernel := SwiGluClampF32Avx2;
+    VecLanes := 8;
     InferQ8KernelName := 'avx2';
   end;
   {$endif INFERAVX2}

@@ -149,6 +149,16 @@ never a build input.
            rounding of Q8_1's sum). tools/infer-ref/quantize_q5_1.py calls gguf-py's
            Q5_1 quantizer from a llama.cpp checkout at run time (commit
            2a4daf0e08d6a9b6993ee0d4a9a3cfc35a6f405c); nothing of it is copied.
+  Ported (backlog B21 / B22 2b, 2026-11-23): ggml_v_expf and ggml_v_silu of
+           ggml/src/ggml-cpu/vec.h (NEON float32x4_t and AVX2 __m256 variants; upstream
+           comment: adapted from an Arm Limited optimized routine) of the llama.cpp
+           commit f5e6915c28f10330885fcb9243a93ae98d3115ab (2026-11-23): the constants
+           and the FMA structure 1:1; changed: inputs clamped to [-87, 0] by quiet
+           compares (exactly 0 below -87, so the |n| > 126 branch is gone), NaN kept,
+           the sigmoid from exp(-|x|) -> src/infer/mormot.ai.infer.kernels.pas
+           (ExpSumF32*/SiluMulF32*/SwiGluClampF32*). The Arm Optimized Routines are
+           MIT OR Apache-2.0 WITH LLVM-exception (github.com/ARM-software/
+           optimized-routines); we take the code through ggml under its MIT notice.
 
 ## GPU: Vulkan (phase 4)
 

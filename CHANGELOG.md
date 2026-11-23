@@ -9,6 +9,18 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-11
 
+- **2026-11-23 - B22 (long context) 2b with B21: vectorised Exp in the fast backend.** A probe
+  of the tiled prefill showed the softmax at 65 % of the attention CPU time on the i9-14900K
+  (System.Exp in double, ~40 ns per value). New NEON and AVX2 kernels `InferExpSumF32` and
+  `InferSwiGluF32`, ported from ggml_v_expf / ggml_v_silu (llama.cpp f5e6915c, MIT): inputs
+  x <= 0 or NaN, exactly 0 below -87 (no special-case branch, no Inf arithmetic), lanes
+  selected by quiet compares only, the sigmoid from exp(-|x|) without overflow, at most 2 ulp.
+  Used by `CausalSoftmaxF32` (decode, prefill and row paths stay bit-identical to each other;
+  the maximum is now the stored single score or the sink) and the fast SwiGLU; `Exact` is
+  unchanged. Qwen3-0.6B Q8_0 CPU on the i9: prefill 8,000 tokens 45.6 -> 25.3 s, decode at
+  8,000 tokens of context 21.0 -> 25.1 tokens/s; M5 Pro +2-4 % (there the row kernels
+  dominate: 2f).
+  Runs: RTX (i9-14900K) FPC and Delphi 13 2/18,897 each (the Qwen3-30B-A3B GPU-vs-CPU argmax check hit a near tie on the CPU, 19.0370 vs 19.0325; the check now accepts at most two such ties, see the report), then CUDA 0/2,297 and Vulkan 0/2,858 with both compilers; Delphi 7 0/7,258; Mac M5 Pro Fast 0/913; Snapdragon X Fast 0/915, Qwen3 0/4,296, GGUF 0/277, Qwen35 0/1,950, LlmNative 0/299.
 - **2026-11-23 - B22 (long context) 2d: CPU prefill attention in tiles.** The CPU prefill
   computed 8 rows of one query head per task, each row reading K and V of all its keys.
   Now 16+ rows over 256+ keys run in items of 16 rows times the query heads of one KV head

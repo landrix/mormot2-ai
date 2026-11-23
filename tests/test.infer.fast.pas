@@ -98,8 +98,14 @@ type
     // one after the other (TiledAttention off)
     procedure PrefillAttentionMatchesRows;
     /// RmsNorm, SwiGlu and Rope: every mode bit-identical to the reference
-    // (rows or slices over the pool), the reference against the definition
+    // (rows or slices over the pool), the reference against the definition;
+    // with a vector exponential the fast SwiGlu within tolerance
     procedure DecoderNormAndSwiGlu;
+    /// the vector exponential (InferExpSumF32, InferSwiGluF32): ulps against
+    // System.Exp over [-87, 0], the flush below -87, NaN and +-Inf, every tail
+    // length, nothing written past the end; SwiGLU without overflow; the
+    // softmax maximum shared by the scores and the sink
+    procedure VecExpKernels;
     /// the gated delta rule (Qwen3.5): exact on all cores = the reference bit
     // for bit (output and state), the reference against the definition, the
     // float kernel within tolerance - shared key heads, rows wider than their
@@ -1868,8 +1874,15 @@ begin
     fRef.SwiGlu(pointer(g1), pointer(u), n);
     fFast.SwiGlu(pointer(g2), pointer(u), n);
     fExact.SwiGlu(pointer(g3), pointer(u), n);
-    CheckUtf8(SameBits(pointer(g1), pointer(g2), n) and
-      SameBits(pointer(g1), pointer(g3), n), 'swiglu of %', [n]);
+    CheckUtf8(SameBits(pointer(g1), pointer(g3), n), 'exact swiglu of %', [n]);
+    if InferHasVecExp then
+    begin
+      // the fast backend: the sigmoid in float lanes (InferSwiGluF32)
+      cmp := InferCompare(pointer(g2), pointer(want), n, 1e-6, 1e-6);
+      CheckUtf8(InferCompareOk(cmp), 'fast swiglu of %: %', [n, InferCompareText(cmp)]);
+    end
+    else
+      CheckUtf8(SameBits(pointer(g1), pointer(g2), n), 'swiglu of %', [n]);
     CheckUtf8(SameBits(pointer(g1), pointer(y3), n), 'swiglu in float32 steps, %',
       [n]);
     cmp := InferCompare(pointer(g1), pointer(want), n, 1e-6, 1e-6);
@@ -1912,8 +1925,16 @@ begin
     fRef.SwiGlu(pointer(g1), pointer(u), n, 1.702, 7);
     fFast.SwiGlu(pointer(g2), pointer(u), n, 1.702, 7);
     fExact.SwiGlu(pointer(g3), pointer(u), n, 1.702, 7);
-    CheckUtf8(SameBits(pointer(g1), pointer(g2), n) and
-      SameBits(pointer(g1), pointer(g3), n), 'clamped swiglu of %', [n]);
+    CheckUtf8(SameBits(pointer(g1), pointer(g3), n), 'exact clamped swiglu of %',
+      [n]);
+    if InferHasVecExp then
+    begin
+      cmp := InferCompare(pointer(g2), pointer(want), n, 1e-5, 1e-6);
+      CheckUtf8(InferCompareOk(cmp), 'fast clamped swiglu of %: %',
+        [n, InferCompareText(cmp)]);
+    end
+    else
+      CheckUtf8(SameBits(pointer(g1), pointer(g2), n), 'clamped swiglu of %', [n]);
     CheckUtf8(SameBits(pointer(g1), pointer(y3), n),
       'clamped swiglu in float32 steps, %', [n]);
     cmp := InferCompare(pointer(g1), pointer(want), n, 1e-5, 1e-6);
@@ -2012,6 +2033,296 @@ begin
       for j := 0 to aValueDim - 1 do
         aState[(h * aValueDim + j) * aKeyDim + i] := s[i * aValueDim + j];
   end;
+end;
+
+function SingleBits(const aValue: single): cardinal;
+begin
+  result := PCardinal(@aValue)^;
+end;
+
+function IsNanBits(const aValue: single): boolean;
+begin
+  result := (SingleBits(aValue) and $7fffffff) > $7f800000;
+end;
+
+procedure TTestInferFast.VecExpKernels;
+const
+  SWEEP = 200001;
+  NAN_BITS: cardinal = $7fc00000;
+  NINF_BITS: cardinal = $ff800000;
+  PINF_BITS: cardinal = $7f800000;
+var
+  i, j, f, n, ulp, worst: PtrInt;
+  x, y, z, g, u, want: TSingleDynArray;
+  sum, ref, a: double;
+  e, nan, ninf, pinf, m: single;
+  q, k, v, out1, sink: TSingleDynArray;
+  ok: boolean;
+begin
+  if not InferHasVecExp then
+  begin
+    AddConsole('no vector exponential on this CPU: System.Exp everywhere');
+    exit;
+  end;
+  nan := PSingle(@NAN_BITS)^;
+  ninf := PSingle(@NINF_BITS)^;
+  pinf := PSingle(@PINF_BITS)^;
+  // the sweep over [-87, 0]: ulps against System.Exp rounded to single, and
+  // the double sum
+  SetLength(x, SWEEP);
+  SetLength(y, SWEEP);
+  for i := 0 to SWEEP - 1 do
+    x[i] := -87 * (i / (SWEEP - 1));
+  sum := InferExpSumF32(pointer(x), pointer(y), SWEEP, 0);
+  worst := 0;
+  ref := 0;
+  for i := 0 to SWEEP - 1 do
+  begin
+    a := x[i];
+    a := Exp(a);
+    ref := ref + a;
+    e := a;
+    ulp := Abs(PtrInt(SingleBits(y[i])) - PtrInt(SingleBits(e)));
+    if ulp > worst then
+      worst := ulp;
+  end;
+  CheckUtf8(worst <= 3, 'exp over [-87, 0]: % ulp', [worst]);
+  CheckUtf8(Abs(sum - ref) <= 1e-6 * ref, 'exp sum % against %', [sum, ref]);
+  AddConsole(FormatString('vector exp: at most % ulp over [-87, 0]', [worst]));
+  // the subtracted maximum: x - aSub, scores above and below it
+  Fill(x, 1000, 77, 20);
+  m := x[0];
+  for i := 1 to 999 do
+    if x[i] > m then
+      m := x[i];
+  SetLength(y, 1000);
+  sum := InferExpSumF32(pointer(x), pointer(y), 1000, m);
+  ref := 0;
+  ok := true;
+  for i := 0 to 999 do
+  begin
+    e := x[i] - m; // the kernel subtracts in single
+    a := e;
+    a := Exp(a);
+    ref := ref + a;
+    if Abs(y[i] - a) > 3e-7 * a then
+      ok := false;
+  end;
+  CheckUtf8(ok and (Abs(sum - ref) <= 1e-6 * ref), 'exp of x - max: sum % / %',
+    [sum, ref]);
+  // the edges: exact 1 at 0 and -0, exactly 0 below -87 and at -Inf, NaN stays
+  // NaN, mixed in one vector with ordinary lanes
+  x := nil;
+  SetLength(x, 16);
+  x[0] := 0;
+  PCardinal(@x[1])^ := $80000000; // -0
+  x[2] := -86.9;
+  x[3] := -87.01;
+  x[4] := -89;
+  x[5] := -103.97;
+  x[6] := -104;
+  x[7] := -1e30;
+  x[8] := ninf;
+  x[9] := nan;
+  x[10] := -1;
+  x[11] := -0.5;
+  x[12] := -10;
+  x[13] := -88;
+  x[14] := -87;
+  x[15] := -2;
+  SetLength(y, 16);
+  InferExpSumF32(pointer(x), pointer(y), 9, 0); // NaN not in the sum
+  InferExpSumF32(@x[9], @y[9], 7, 0);
+  CheckUtf8((y[0] = 1) and (y[1] = 1), 'exp(0) = %, exp(-0) = %', [y[0], y[1]]);
+  Check(y[2] > 0, 'exp(-86.9) > 0');
+  for i := 3 to 8 do
+    CheckUtf8(SingleBits(y[i]) = 0, 'exp(%) flushed to +0: %', [x[i], y[i]]);
+  CheckUtf8(SingleBits(y[13]) = 0, 'exp(-88) flushed to +0: %', [y[13]]);
+  Check(IsNanBits(y[9]), 'exp(NaN) is NaN');
+  CheckUtf8(Abs(y[14] - Exp(-87.0)) <= 3e-7 * Exp(-87.0), 'exp(-87) = %', [y[14]]);
+  for i := 10 to 12 do
+  begin
+    a := x[i];
+    CheckUtf8(Abs(y[i] - Exp(a)) <= 3e-7 * Exp(a), 'exp(%) next to NaN: %',
+      [x[i], y[i]]);
+  end;
+  // every tail length, in place and apart: the same bits as one long call,
+  // nothing written past aCount
+  Fill(x, 64, 91, 30);
+  for i := 0 to 63 do
+    x[i] := -Abs(x[i]);
+  SetLength(z, 64);
+  InferExpSumF32(pointer(x), pointer(z), 64, 0);
+  for n := 0 to 17 do
+  begin
+    SetLength(y, n + 8);
+    for i := 0 to n + 7 do
+      y[i] := 12345;
+    sum := InferExpSumF32(pointer(x), pointer(y), n, 0);
+    ref := 0;
+    ok := true;
+    for i := 0 to n - 1 do
+    begin
+      ref := ref + y[i];
+      if SingleBits(y[i]) <> SingleBits(z[i]) then
+        ok := false;
+    end;
+    for i := n to n + 7 do
+      if y[i] <> 12345 then
+        ok := false;
+    CheckUtf8(ok and (Abs(sum - ref) <= 1e-12 * (ref + 1)), 'exp tail of %', [n]);
+    g := copy(x, 0, n + 8);
+    for i := n to n + 7 do
+      g[i] := 12345;
+    InferExpSumF32(pointer(g), pointer(g), n, 0);
+    ok := true;
+    for i := 0 to n - 1 do
+      if SingleBits(g[i]) <> SingleBits(z[i]) then
+        ok := false;
+    for i := n to n + 7 do
+      if g[i] <> 12345 then
+        ok := false;
+    CheckUtf8(ok, 'exp in place, tail of %', [n]);
+  end;
+  // SwiGLU: a sweep against the double definition, then the edges; the tails
+  // through the padded call
+  n := 16001;
+  SetLength(g, n);
+  SetLength(u, n);
+  SetLength(want, n);
+  for i := 0 to n - 1 do
+  begin
+    g[i] := -80 + 160 * (i / (n - 1));
+    u[i] := 1 + (i and 7) * 0.25;
+    a := g[i];
+    want[i] := a / (1 + Exp(-a)) * u[i];
+  end;
+  InferSwiGluF32(pointer(g), pointer(u), n, 0, 0);
+  CheckUtf8(InferCompareOk(InferCompare(pointer(g), pointer(want), n, 1e-40, 1e-6)),
+    'vector swiglu over [-80, 80]: %',
+    [InferCompareText(InferCompare(pointer(g), pointer(want), n, 1e-40, 1e-6))]);
+  // every tail length: the same bits as one long call, nothing written past
+  // aCount, both forms
+  for f := 0 to 1 do
+  begin
+    Fill(x, 64, 93 + f, 9);
+    Fill(u, 64, 95 + f, 9);
+    z := copy(x);
+    InferSwiGluF32(pointer(z), pointer(u), 64, 1.702, 7 * f);
+    for n := 0 to 17 do
+    begin
+      g := copy(x, 0, n + 8);
+      for i := n to n + 7 do
+        g[i] := 12345;
+      InferSwiGluF32(pointer(g), pointer(u), n, 1.702, 7 * f);
+      ok := true;
+      for i := 0 to n - 1 do
+        if SingleBits(g[i]) <> SingleBits(z[i]) then
+          ok := false;
+      for i := n to n + 7 do
+        if g[i] <> 12345 then
+          ok := false;
+      CheckUtf8(ok, 'swiglu tail of %, limit %', [n, 7 * f]);
+    end;
+  end;
+  // the fast backend takes the vector path: its bits are the kernel's - in
+  // slices over the pool (5000) and on the caller (1001, the branch of a busy
+  // pool too)
+  for f := 0 to 1 do
+  begin
+    n := 1001 + f * 3999;
+    Fill(x, n, 97, 8);
+    Fill(u, n, 98, 2);
+    g := copy(x);
+    z := copy(x);
+    fFast.SwiGlu(pointer(g), pointer(u), n);
+    InferSwiGluF32(pointer(z), pointer(u), n, 0, 0);
+    CheckUtf8(SameBits(pointer(g), pointer(z), n), 'fast swiglu = InferSwiGluF32, %',
+      [n]);
+    g := copy(x);
+    z := copy(x);
+    fFast.SwiGlu(pointer(g), pointer(u), n, 1.702, 7);
+    InferSwiGluF32(pointer(z), pointer(u), n, 1.702, 7);
+    CheckUtf8(SameBits(pointer(g), pointer(z), n),
+      'fast clamped swiglu = InferSwiGluF32, %', [n]);
+  end;
+  SetLength(g, 8);
+  SetLength(u, 8);
+  g[0] := -86;     u[0] := 3e38; // the sigmoid from exp(-86), no overflow
+  g[1] := -100;    u[1] := 1;    // silu flushed to 0 below -87 (documented)
+  g[2] := nan;     u[2] := 1;
+  g[3] := 1;       u[3] := nan;
+  g[4] := pinf;    u[4] := 1;
+  g[5] := 0;       u[5] := 5;
+  PCardinal(@g[6])^ := $80000000; u[6] := 5; // -0
+  g[7] := 3;       u[7] := 2;
+  InferSwiGluF32(pointer(g), pointer(u), 8, 0, 0);
+  a := -86;
+  a := a / (1 + Exp(86)) * 3e38;
+  CheckUtf8(Abs(g[0] - a) <= 1e-5 * Abs(a), 'swiglu(-86, 3e38) = % (%)', [g[0], a]);
+  CheckUtf8((g[1] = 0) and IsNanBits(g[2]) and IsNanBits(g[3]),
+    'swiglu flush / NaN: %, %, %', [g[1], g[2], g[3]]);
+  CheckUtf8((SingleBits(g[4]) = PINF_BITS) and (g[5] = 0) and (g[6] = 0),
+    'swiglu +Inf / 0: %, %, %', [g[4], g[5], g[6]]);
+  a := 3;
+  a := a / (1 + Exp(-a)) * 2;
+  CheckUtf8(Abs(g[7] - a) <= 1e-6 * a, 'swiglu(3, 2) = %', [g[7]]);
+  // the clamped form: NaN in gate or up stays NaN, the clamps, the tail
+  SetLength(g, 5);
+  SetLength(u, 5);
+  g[0] := nan;  u[0] := 1;
+  g[1] := 1;    u[1] := nan;
+  g[2] := 20;   u[2] := -20; // both clamped: (-7 + 1) * 7 * sigmoid(11.914)
+  g[3] := -20;  u[3] := 20;  // (7 + 1) * -20 * sigmoid(-34.04)
+  g[4] := 0.5;  u[4] := 0.25;
+  InferSwiGluF32(pointer(g), pointer(u), 5, 1.702, 7);
+  Check(IsNanBits(g[0]) and IsNanBits(g[1]), 'clamped swiglu keeps NaN');
+  for i := 2 to 4 do
+  begin
+    case i of
+      2:
+        begin
+          e := 7;
+          a := -7;
+        end;
+      3:
+        begin
+          e := -20;
+          a := 7;
+        end;
+    else
+      begin
+        e := 0.5;
+        a := 0.25;
+      end;
+    end;
+    ref := (a + 1) * e / (1 + Exp(-1.702 * e));
+    CheckUtf8(Abs(g[i] - ref) <= 1e-6 * Abs(ref), 'clamped swiglu %: % (%)',
+      [i, g[i], ref]);
+  end;
+  // the softmax maximum: one key and a sink, both 2^30 once scaled (the score
+  // rounded to single), the key's weight exactly 1/2 on the fast path
+  SetLength(q, 16);
+  SetLength(k, 16);
+  SetLength(v, 16);
+  SetLength(out1, 16);
+  SetLength(sink, 1);
+  for j := 0 to 15 do
+  begin
+    q[j] := 0;
+    k[j] := 0;
+    v[j] := j + 1;
+  end;
+  q[0] := 32768;
+  k[0] := 32768;
+  sink[0] := 1073741824; // 2^30
+  fFast.CausalAttention(pointer(q), 1, 1, 16, pointer(k), pointer(v), 0, 1,
+    pointer(out1), 0, pointer(sink), 1 + 1 / 33554432); // scale 1 + 2^-25
+  ok := true;
+  for j := 0 to 15 do
+    if out1[j] <> (j + 1) * 0.5 then
+      ok := false;
+  CheckUtf8(ok, 'softmax max of score and sink: % (want 0.5)', [out1[0]]);
 end;
 
 procedure TTestInferFast.DeltaRuleMatchesReference;

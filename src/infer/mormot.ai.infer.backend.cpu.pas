@@ -239,6 +239,7 @@ type
     fEps: double;
     fCols: PtrInt;
     fAlpha, fLimit: single; // of the running SwiGlu
+    fVecSwiGlu: boolean; // the running SwiGlu in float lanes (InferSwiGluF32)
     fCausal: TInferCausalJob;
     fDelta: TInferDeltaJob;
     // the decode path of CausalAttention: the scores of every row and head
@@ -1208,34 +1209,48 @@ begin
 end;
 
 /// the softmax of the float path over the aCount scores of one row of head h,
-// in place: scaled, the maximum (and the sink of the head) taken out, exp and
-// sum in double, multiplied by 1 / sum - CausalRows and the decode items of
-// TInferCpuFastBackend share it, so a row has the same bits on both paths
+// in place: scaled, the maximum of the stored scores (and of the sink of the
+// head) taken out, exp and the sum, multiplied by 1 / sum - CausalRows, the
+// decode and the prefill items of TInferCpuFastBackend share it, so a row has
+// the same bits on every path
+// - with InferHasVecExp the exponentials of the scores in float lanes
+// (InferExpSumF32, backlog B22 2b), else System.Exp in double; the sink
+// share is always System.Exp in double, from the same maximum
 procedure CausalSoftmaxF32(const aJob: TInferCausalJob; h: PtrInt; s: PSingleArray;
   aCount: PtrInt);
 var
   j: PtrInt;
-  scale, m, sum, a: double;
+  scale, sum, a: double;
+  m: single;
 begin
   scale := aJob.Scale;
-  m := s^[0] * scale;
+  m := 0;
   for j := 0 to aCount - 1 do
   begin
     s^[j] := s^[j] * scale;
-    if s^[j] > m then
-      m := s^[j];
+    if (j = 0) or (s^[j] > m) then
+      m := s^[j]; // the stored value: x - m <= 0 for every score
   end;
   if (aJob.Sinks <> nil) and (aJob.Sinks^[h] > m) then
     m := aJob.Sinks^[h];
-  sum := 0;
-  for j := 0 to aCount - 1 do
+  if InferHasVecExp then
+    sum := InferExpSumF32(pointer(s), pointer(s), aCount, m)
+  else
   begin
-    a := Exp(s^[j] - m);
-    s^[j] := a;
-    sum := sum + a;
+    sum := 0;
+    for j := 0 to aCount - 1 do
+    begin
+      a := s^[j];
+      a := Exp(a - m);
+      s^[j] := a;
+      sum := sum + a;
+    end;
   end;
   if aJob.Sinks <> nil then
-    sum := sum + Exp(aJob.Sinks^[h] - m); // a share without a value
+  begin
+    a := aJob.Sinks^[h]; // in double before the subtraction
+    sum := sum + Exp(a - m); // a share without a value
+  end;
   sum := 1 / sum;
   for j := 0 to aCount - 1 do
     s^[j] := s^[j] * sum;
@@ -3115,18 +3130,31 @@ procedure TInferCpuFastBackend.SwiGluRange(aItem: integer);
 var
   first: PtrInt;
 begin
-  // the reference arithmetic on a slice: bit-identical
+  // a slice: element-wise, so any split gives the same bits
   first := PtrInt(aItem) * SWIGLU_ITEM;
-  inherited SwiGlu(@fX^[first], @fY^[first], MinPtrInt(SWIGLU_ITEM, fRows - first),
-    fAlpha, fLimit);
+  if fVecSwiGlu then
+    InferSwiGluF32(@fX^[first], @fY^[first], MinPtrInt(SWIGLU_ITEM, fRows - first),
+      fAlpha, fLimit)
+  else
+    inherited SwiGlu(@fX^[first], @fY^[first], MinPtrInt(SWIGLU_ITEM, fRows - first),
+      fAlpha, fLimit);
 end;
 
 procedure TInferCpuFastBackend.SwiGlu(gate, up: PSingleArray; aCount: PtrInt;
   aAlpha, aLimit: single);
+var
+  vec: boolean;
 begin
+  // not Exact and a vector exponential (backlog B21): the sigmoid in float
+  // lanes, else the reference arithmetic (bit-identical)
+  vec := not fExact and InferHasVecExp;
   if (aCount < 2 * SWIGLU_ITEM) or not fBusy.TryLock then
   begin
-    inherited SwiGlu(gate, up, aCount, aAlpha, aLimit);
+    // with the caller's own arguments: the bits never depend on a busy pool
+    if vec then
+      InferSwiGluF32(pointer(gate), pointer(up), aCount, aAlpha, aLimit)
+    else
+      inherited SwiGlu(gate, up, aCount, aAlpha, aLimit);
     exit;
   end;
   try
@@ -3135,6 +3163,7 @@ begin
     fRows := aCount;
     fAlpha := aAlpha;
     fLimit := aLimit;
+    fVecSwiGlu := vec;
     RunParallel(SwiGluRange, (aCount + SWIGLU_ITEM - 1) div SWIGLU_ITEM);
   finally
     fBusy.UnLock;

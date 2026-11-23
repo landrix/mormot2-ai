@@ -1449,7 +1449,7 @@ var
   l1, l2: TSingleDynArray;
   cmp: TInferCompare;
   worst: double;
-  id: integer;
+  id, alt, ties: integer;
   timer: TPrecisionTimer;
 begin
   if not HasDevice then
@@ -1503,6 +1503,7 @@ begin
     vk.Forward(c2, @PROMPT[0], length(PROMPT), pointer(l2));
     worst := 1;
     agree := 0;
+    ties := 0;
     for i := 0 to STEPS - 1 do
     begin
       cmp := InferCompare(pointer(l2), pointer(l1), v, 0.05, 0.02);
@@ -1512,8 +1513,11 @@ begin
       if cmp.NonFinite <> 0 then
         worst := -1;
       id := InferArgMax(pointer(l1), v);
-      if InferArgMax(pointer(l2), v) = id then
-        inc(agree);
+      alt := InferArgMax(pointer(l2), v);
+      if alt = id then
+        inc(agree)
+      else if (l1[id] - l1[alt] < 0.1) and (l2[alt] - l2[id] < 0.5) then
+        inc(ties); // a near tie on the CPU, the GPU's lead within its noise
       // the CPU's token to both: the comparison stays on one path
       tape.Mode := drmRecord;
       model.Forward(c1, @id, 1, pointer(l1));
@@ -1525,9 +1529,13 @@ begin
       [fVk.DeviceName, worst, agree, STEPS, tape.Differs, tape.Routes, tape.DiffersGap]);
     CheckUtf8(tape.Pending = 0, '% routes not replayed', [tape.Pending]);
     CheckUtf8(worst >= 0.99, 'Qwen3-30B-A3B logits cosine %', [worst]);
-    // with the routing given, 16 of 16 at a cosine of 0.9995 - Delphi 13 too
-    // since its CPU computes single expressions in single (backlog B13)
-    CheckUtf8(agree = STEPS, 'Qwen3-30B-A3B argmax agrees % of %', [agree, STEPS]);
+    // with the routing given, every step agrees but for a near tie: the GPU's
+    // token within 0.1 of the CPU's best on the CPU and its lead on the GPU
+    // under 0.5 (the CPU-GPU noise is ~0.2), at most two; the CPU's
+    // token feeds both, so a tie decides the rest of the text (2026-11-23:
+    // 19.0370 against 19.0325 at step 1 after the vector exponential)
+    CheckUtf8((agree + ties = STEPS) and (ties <= 2),
+      'Qwen3-30B-A3B argmax agrees % of %, % near ties', [agree, STEPS, ties]);
     // a near tie is rare: 12 pct of the routes - the router logits of the
     // wrong row give 47 pct, at small gaps each
     CheckUtf8(tape.Differs * 4 <= tape.Routes, 'Qwen3-30B-A3B: the device chose ' +

@@ -1820,6 +1820,73 @@ Think-Id, auf Vulkan kein K-Bias und immer die Head-Norm, auf CUDA kein Bias und
 Head-Norm) - alle scheitern. Review: Claude-Finder und Codex ohne Befund; der Finder vermisste den Test
 für leere Argumente (`{}`), jetzt da.
 
+**Langer Kontext 2b mit B21: vektorisiertes Exp im Fast-Backend (2026-11-23).** Anlass:
+Abschluss Inferenz, Punkt 2 (Konzept mit zwei Codex-Runden, Backlog B22 2b und B21). Vor 2f
+gezogen, weil eine Sonde zeigte, wo die Zeit des Kachel-Pfads aus 2d liegt.
+
+- *Sonde (nicht eingecheckt, CPU-Zeit je Phase von `PrefillItem` über alle Worker, Qwen3-0.6B
+  Q8_0, 8.000 Tokens):* i9-14900K Skalarprodukte 142 s (17 %), Softmax 541 s (65 %), Werte
+  145 s (18 %); M5 Pro 159 s (39 %), 54 s (13 %), 194 s (48 %). Auf x86 kostete `System.Exp` in
+  double rund 40 ns je Wert (14 Milliarden Aufrufe bei 8.000 Tokens), auf dem M5 Pro ist Exp
+  billig und die Zeilen-Kernel dominieren (Auftrag für 2f).
+- *Änderung (`mormot.ai.infer.kernels`):* `InferExpSumF32` (y = exp(x - m) in Float-Lanes,
+  Summe in double) und `InferSwiGluF32` (SiLU mal up, auch die geklemmte Form von gpt-oss),
+  NEON (als `.long` kodiert) und AVX2. Portiert aus `ggml_v_expf` / `ggml_v_silu`
+  (llama.cpp `f5e6915c28f1`, MIT; ggml nennt als Ursprung die Arm Optimized Routines):
+  Konstanten und FMA-Struktur 1:1. Geändert: Eingaben x ≤ 0 oder NaN; unter -87 genau 0 (der
+  wahre Wert liegt unter 1,7e-38), dadurch bleibt n in -126 .. 0, k = 2^n immer normal und der
+  ggml-Sonderzweig für |n| > 126 entfällt, der im verworfenen Lane-Teil Inf - Inf rechnete.
+  Lanes nur über stille Vergleiche (AVX2 `vcmpps` mit GE_OQ / UNORD_Q / GT_OQ / LT_OQ, NEON
+  `cmhs` auf den Bits und `fcmeq`) und AND/ANDNOT/OR - `MINPS`/`MAXPS` signalisieren Invalid
+  schon bei einem stillen NaN, und das MXCSR von FPC und Delphi maskiert Invalid nicht. Das
+  Sigmoid aus e = exp(-|x|) als 1 / (1 + e) oder e / (1 + e), ohne Überlauf für jedes endliche
+  Gate. Der Rest einer Zeile läuft durch denselben Kernel auf einem aufgefüllten Puffer
+  (Auffüllung = ein echter Wert, nichts über das Ende geschrieben). Annahmen dokumentiert:
+  Rundung zur nächsten Zahl, auf aarch64 FPCR.AH = 0.
+- *Einsatz (`mormot.ai.infer.backend.cpu`, nur Fast, `Exact` bleibt bitgleich):*
+  `CausalSoftmaxF32` - gemeinsam für `CausalRows`, Decode (2a) und Prefill (2d), die drei Pfade
+  bleiben untereinander bitgleich - nimmt das Maximum jetzt über die gespeicherten
+  Single-Scores und den Sink (vorher konnte es das ungerundete double s[0] · scale bleiben),
+  der Sink-Anteil bleibt `Exp` in double vom selben Maximum. `TInferCpuFastBackend.SwiGlu`
+  rechnet mit `InferSwiGluF32`, auch bei kleinen Längen und bei belegtem Pool mit den eigenen
+  Argumenten des Aufrufers (die Bits hängen nie vom Pool ab). Nicht angefasst: `SoftmaxMasked`
+  (Encoder-Attention, Logits) und GELU-tanh - nur nach Messung.
+- *Ende zu Ende (`llm-bench`, Qwen3-0.6B Q8_0 CPU, zweimal im Wechsel, alt → neu):* i9-14900K
+  Prefill 254 → 231 ms / 1,67 → 1,32 / 13,5 → 8,2 / 45,6 → 25,3 s bei 200 / 1.000 / 4.000 /
+  8.000 Tokens, Decode bei 8.000 Tokens Kontext 21,0 → 25,1 Tokens/s (4.000: 33,1 → 38,2);
+  M5 Pro Prefill 1,05 → 0,99 / 36,8 → 36,2 s bei 1.000 / 8.000, Decode 46,3 → 47,7 (wie die
+  Sonde erwarten ließ: dort ist 2f der Hebel).
+- *Tests:* `VecExpKernels` - 200.001 Werte über [-87, 0] gegen `System.Exp` (höchstens 2 ulp
+  auf NEON und AVX2), Summe, x - Maximum, Ränder in einem Vektor mit gewöhnlichen Lanes (0,
+  -0, -86,9, -87, -87,01, -88, -89, -103,97, -104, -1e30, -Inf, NaN), jede Restlänge 0 bis 17
+  in place und getrennt mit Wächterwerten dahinter (Exp und beide SwiGLU-Formen), SwiGLU über
+  [-80, 80] gegen die double-Definition (relativ 1e-6), Gate -86 mit up 3e38, NaN in Gate oder
+  up, +Inf, ±0, die Klemmen; Fast-`SwiGlu` = `InferSwiGluF32` Bit für Bit (über den Pool und
+  auf dem Aufrufer); die Softmax mit Score und Sink beide 2^30 nach Rundung (Gewicht genau
+  1/2). `DecoderNormAndSwiGlu`: `Exact` = Referenz bitgleich wie bisher, Fast in der Toleranz
+  der Definition. Die Pfad-Tests (Decode = Chunk, Prefill = Zeilen) unverändert bitgleich.
+- *Befund im Schlusslauf:* Qwen3-30B-A3B GPU gegen CPU (CUDA und Vulkan) zuerst 15 von 16
+  Argmax gleich. Ablation: Softmax allein und SwiGLU allein je 16 / 16 bei Kosinus 0,9995, beide
+  zusammen 15 / 16. Eine Sonde zeigte an Schritt 1 ein Unentschieden auf der CPU (19,0370 gegen
+  19,0325, die GPU 18,87 gegen 19,10); weil das CPU-Token beide füttert, folgt danach ein
+  anderer Text (darin der niedrigere Kosinus 0,9984 an Schritt 5). Der Test verlangte 16 / 16
+  und hatte bisher kein Unentschieden getroffen; jetzt zählt eine Abweichung nur als
+  Gleichstand, wenn das GPU-Token auf der CPU unter 0,1 hinter deren bestem liegt und auf der
+  GPU unter 0,5 vorn (das Rauschen CPU gegen GPU ist rund 0,2), höchstens zwei; jede andere
+  Abweichung bleibt ein Fehler (Codex-Review: die GPU-Grenze ergänzt).
+- *Gegenprobe (Snapdragon X):* ein Polynomkoeffizient falsch (48 / 875, Sweep 1.415 ulp, alle
+  Attention- und SwiGLU-Toleranzen), Rest um einen Wert zu lang zurückkopiert (Wächter- und
+  Pfad-Tests), Flush-Maske im NEON-Kernel durch `nop` ersetzt (7 / 875, genau die
+  Flush-Prüfungen); echt 0.
+- *Review:* Codex zum Konzept in zwei Runden (umgesetzt: ein gemeinsames gerundetes Maximum
+  für Scores und Sink, kein Überlauf im Sigmoid, stiller Vergleich statt Min/Max, Flush statt
+  Sonderzweig, Busy-Pfad mit lokalen Argumenten) und zum Code (umgesetzt: negative Länge,
+  Auffüllung mit echtem Wert, Annahmen dokumentiert, schärfere Toleranz, Rest-Wächter für
+  SwiGLU, Test für den Fast-Dispatch auch auf dem Aufrufer); bewusst nicht geändert, dokumentiert:
+  Flush unter -87 (absoluter Fehler unter 1,7e-38 mal dem gewichteten Wert), Rundungsmodus,
+  FPCR.AH. Claude-Finder ohne Befund (alle `.long` dekodiert, Konstanten nachgerechnet).
+- *Läufe:* RTX (i9-14900K, Windows x64) FPC und Delphi 13 je 2 / 18.897 (die beiden MoE-Prüfungen oben), nach der Teständerung CUDA 0 / 2.297 und Vulkan 0 / 2.858 mit beiden Compilern; Delphi 7 0 / 7.258; Mac M5 Pro Fast 0 / 913; Snapdragon X Fast 0 / 915, Qwen3 0 / 4.296, GGUF 0 / 277, Qwen35 0 / 1.950, LlmNative 0 / 299.
+
 **Langer Kontext 2d: CPU-Prefill-Attention in Kacheln (2026-11-23).** Anlass: Abschluss
 Inferenz, Punkt 2 (Konzept mit Codex-Review, Backlog B22).
 

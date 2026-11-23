@@ -29,25 +29,23 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
-Erledigt: 2a, CPU-Decode-Attention in Kacheln, und 2d, CPU-Prefill-Attention in Kacheln
-(`CHANGELOG.md`, Berichte „Langer Kontext 2a“ und „2d“ in `native-inference.md` mit allen
-Messungen). Prefill 8.000 Tokens auf der CPU nach 2d: i9 45,7 s, M5 Pro 42,6 s (vorher 82 /
-86 s), Attention noch 82 / 85 % - rechengebunden in den Zeilen-Kerneln. Ausgangsmessung (RTX-Rechner, Qwen3-0.6B Q8_0):
-CPU-Decode bei 8.000 Tokens Kontext jetzt 20,9 Tokens/s (Attention rund 76 %), M5 Pro 44;
+Erledigt: 2a, CPU-Decode-Attention in Kacheln, 2d, CPU-Prefill-Attention in Kacheln, und 2b,
+vektorisiertes Exp mit B21 (`CHANGELOG.md`, Berichte „Langer Kontext 2a“, „2d“ und „2b“ in
+`native-inference.md` mit allen Messungen). Prefill 8.000 Tokens auf der CPU nach 2b: i9
+25,3 s, M5 Pro 36,2 s (vor 2d 82 / 86 s); Decode bei 8.000 Tokens Kontext i9 25,1 Tokens/s.
+Ausgangsmessung (RTX-Rechner, Qwen3-0.6B Q8_0): CPU-Decode bei 8.000 Tokens Kontext nach 2a
+20,9 Tokens/s (Attention rund 76 %), M5 Pro 44;
 Prefill 8.000 Tokens auf der CPU 80 s (Attention 89 %); GPUs bei rund 60 % der Bandbreite
 (CUDA 188 Tokens/s bei 32.000). Offene Schnitte in dieser Reihenfolge:
 
 - *2f - Mehr-Query-Kernel für die Prefill-Attention:* die Zeilen-Kernel laden die
-  Schlüssel- und Wertezeile für jede Query neu in die Register; 2d bringt die Kachel schon in
-  L1/L2, gerechnet wird aber mit rund 200 GFLOP/s (M5 Pro, 8.000 Tokens: 7,3 TFLOP in 36 s).
-  Ein Kernel „Dots für 2-4 Queries je Schlüssel“ und „Axpy für 2-4 Ausgaben je Wertezeile“
-  (NEON und AVX2), je Query in derselben Lane-Reihenfolge wie `InferDotsF32` /
-  `InferAxpyRowsF32` - also bitgleich; erst Sonde mit dem Rechenanteil von Scores, Softmax und
-  Werten getrennt.
-- *2b - vektorisiertes Exp zusammen mit B21:* ein Kernel für Softmax und SiLU (ggml
-  `ggml_v_expf`, Herkunft/Lizenz klären), Toleranz gegen double; auf dem i9 kostet die
-  Softmax des Decodes bei 8.000 Schlüsseln 18 ms (System.Exp unter Windows x64 33-80 ns je
-  Wert, M5 Pro 1,5 ms). Erledigt B21 mit.
+  Schlüssel- und Wertezeile für jede Query neu in die Register, `AxpyRowsF32` lädt und
+  speichert die Ausgabe je Schlüssel. Sonde vom 2026-11-23 (CPU-Zeit des Kachel-Pfads, 8.000
+  Tokens, vor 2b): M5 Pro Skalarprodukte 39 %, Softmax 13 %, Werte 48 %; i9 17 / 65 / 18 % -
+  nach 2b ist auf beiden der Kernel-Anteil der Hebel. Ein Kernel „Dots für 2-4 Queries je
+  Schlüssel“ und „Axpy für 2-4 Ausgaben je Wertezeile, die Ausgabe über die Kachel in
+  Registern“ (NEON und AVX2), je Query in derselben Lane-Reihenfolge wie `InferDotsF32` /
+  `InferAxpyRowsF32` - also bitgleich.
 - *2c - F16-KV-Cache auf der CPU:* halbiert Speicher und Lesemenge; berührt `Slide`, das
   Anhängen, `Grow`, `CachedRows` und die Kerne (F16C im AVX2-Dispatch schon geprüft, NEON
   `fcvtl`); Vorgabe aus, `Exact` immer F32, Umstellung nur mit Messung.
@@ -61,20 +59,15 @@ Prefill 8.000 Tokens auf der CPU 80 s (Attention 89 %); GPUs bei rund 60 % der B
   Cache-Layout je KV-Kopf), `fBusy`: ein zweiter gleichzeitiger Kontext rechnet die Attention
   seriell (für das Gateway relevant).
 
-## B21 — Vektorisiertes SiLU (und Exp) im Fast-Backend (aufgenommen 2026-11-17)
+## B21 — Rest: vektorisiertes Exp für GELU und `SoftmaxMasked` (aufgenommen 2026-11-17)
 
-Anlass: SysV-Lauf (`native-inference.md`, „Linux x86_64: SysV-Lauf der AVX2-Kernel“). SwiGLU
-rechnet im Fast-Backend die Referenz-Arithmetik über `System.Exp`, je Element skalar
-(`TInferCpuBackend.SwiGlu`, parallel in Stücken zu 1024). Mit einem Thread kostet das unter
-Windows rund 8 ns je Element, unter Linux x86_64 rund 32 ns (gleiche Quelle, FPC 3.2.2); im
-Prefill von Qwen3-0.6B Q4_K_M sind das unter Linux 10 % der Zeit, im Decode 12 %.
+SiLU/SwiGLU und die Attention-Softmax rechnen seit 2026-11-23 mit dem vektorisierten Exp
+(`CHANGELOG.md`, Bericht „Langer Kontext 2b“ in `native-inference.md`). Offen:
 
-*Vorhaben:* im Fast-Backend (nicht `Exact`) ein vektorisiertes SiLU nach ggml
-(`ggml_v_expf`/`ggml_v_silu`, MIT; AVX2 und NEON), mit Toleranz gegen die Referenz wie die
-übrigen Fast-Ops; `Exact` bleibt bitgleich. Dieselbe Exp-Näherung danach für Softmax
-(Attention) und GELU prüfen.
-*Gate:* Toleranztests (relativer Fehler, Randwerte: ±Inf, NaN, große |x|, Denormale),
-Gegenprobe, Tempo unter Linux und Windows mit einem und 16 Threads, Modelle end-to-end.
+- GELU-tanh (Gemma) und `SoftmaxMasked` (Encoder-Attention, Logits) rechnen weiter über
+  `System.Exp` - nur nach Messung umstellen (dieselben Kernel, Toleranztests wie bei SwiGLU).
+- Das Tempo unter Linux x86_64 (dort kostete `System.Exp` im SysV-Lauf rund 32 ns je Element)
+  ist noch nicht gemessen: beim nächsten Linux-Lauf `llm-bench` alt gegen neu mitnehmen.
 
 ---
 

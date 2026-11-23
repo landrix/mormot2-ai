@@ -43,10 +43,14 @@ CUDA driver API  (NVIDIA)  (LOOKED UP ONLY: names and signatures)
   cuda.h of CUDA 13.4.92; no NVIDIA code or header is copied or shipped.
   https://docs.nvidia.com/cuda/cuda-driver-api/
 
-llama.cpp  (ggml-org)  (PORTED: Unigram tokenizer)
+llama.cpp  (ggml-org)  (PORTED: Unigram tokenizer, vector exponential)
   src/infer/mormot.ai.infer.tokenizer.ugm.pas is ported from src/llama-vocab.cpp
   (llm_tokenizer_ugm) at commit 6868a52cb337450658006ad2f9281c2eb63f1666
-  (2026-10-14), see UPSTREAM_BASE. https://github.com/ggml-org/llama.cpp
+  (2026-10-14); the vector exponential and SiLU of src/infer/mormot.ai.infer.kernels.pas
+  from ggml_v_expf / ggml_v_silu (ggml/src/ggml-cpu/vec.h, itself adapted from the
+  Arm Optimized Routines, MIT OR Apache-2.0 WITH LLVM-exception) at commit
+  f5e6915c28f10330885fcb9243a93ae98d3115ab (2026-11-23); see UPSTREAM_BASE.
+  https://github.com/ggml-org/llama.cpp
   Its license:
 
     MIT License
