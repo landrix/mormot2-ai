@@ -99,7 +99,6 @@ type
   protected
     fRows: PtrInt;
     fDevKeys, fDevValues: TInferCuBufferDynArray; // per layer [capacity, kvWidth]
-    fKvF16: boolean; // the cache holds half floats (TQwen3Cuda.KvF16)
     // device scratch for up to fRows token rows
     fDevX, fDevH, fDevQ, fDevK, fDevV, fDevAttn, fDevTmp, fDevGate, fDevUp,
       fDevCos: TInferCuBuffer;
@@ -138,10 +137,6 @@ type
     procedure LoadStates(aSlot: PtrInt); override;
   public
     destructor Destroy; override;
-    /// true when the cache holds half floats (TQwen3Cuda.KvF16 when it was
-    // allocated)
-    property KvF16: boolean
-      read fKvF16;
   end;
 
   /// the forward pass of a TQwen3Model on the device of a TInferCudaBackend

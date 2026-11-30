@@ -153,6 +153,13 @@ type
       keys, values: PSingleArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
       aWindow: PtrInt = 0; aSinks: PSingleArray = nil;
       aScale: double = 0); override;
+    /// the double arithmetic over the singles the halves stand for - not
+    // announced by Supports (the reference keeps its KV cache in singles), but
+    // there for a cache written in halves before Exact was switched on
+    procedure CausalAttentionF16(q: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
+      keys, values: PWordArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
+      aWindow: PtrInt = 0; aSinks: PSingleArray = nil;
+      aScale: double = 0); override;
     procedure RmsNorm(x: PSingleArray; aRows, aCols: PtrInt; w: PSingleArray;
       aEps: double; y: PSingleArray); override;
     procedure SwiGlu(gate, up: PSingleArray; aCount: PtrInt;
@@ -177,7 +184,10 @@ type
 
   /// one CausalAttention: its operands and the arithmetic to use
   TInferCausalJob = record
-    Q, Keys, Values, Y: PSingleArray;
+    Q, Y: PSingleArray;
+    /// the cache rows: singles, or IEEE halves when Half (CausalAttentionF16)
+    Keys, Values: pointer;
+    Half: boolean;
     Rows, Heads, HeadDim, Past, KvHeads: PtrInt;
     /// the keys a row sees at most, itself included (0: all before it)
     Window: PtrInt;
@@ -256,6 +266,7 @@ type
     fPrefillRuns: Int64;
     fTiled: boolean;
     procedure CausalItem(aItem: integer);
+    procedure CausalRun(const aJob: TInferCausalJob);
     procedure DecodeScoreItem(aItem: integer);
     procedure DecodeSoftmaxItem(aItem: integer);
     procedure DecodeValueItem(aItem: integer);
@@ -281,6 +292,9 @@ type
     constructor Create(aThreads: integer = 0); reintroduce;
     /// stop the thread pool
     destructor Destroy; override;
+    /// ioCausalAttention with idtF16 unless Exact: a decoder may keep its KV
+    // cache in halves (TDecoderModel.KvF16) - Exact keeps it in singles
+    function Supports(aOp: TInferOp; aWeights: TInferDType): boolean; override;
     procedure Linear(x: PSingleArray; aRows, aIn: PtrInt; const w: TInferWeight;
       aOut: PtrInt; bias: PSingleArray; y: PSingleArray); override;
     procedure Gelu(x: PSingleArray; aCount: PtrInt); override;
@@ -290,6 +304,13 @@ type
       aKeep: PIntegerArray; aScratch, y: PSingleArray); override;
     procedure CausalAttention(q: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
       keys, values: PSingleArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
+      aWindow: PtrInt = 0; aSinks: PSingleArray = nil;
+      aScale: double = 0); override;
+    /// the float paths over halves widened per tile (prefill) or per chunk on
+    // the stack (the others) - the bits of CausalAttention over the singles
+    // the halves stand for; Exact: the double arithmetic of the reference
+    procedure CausalAttentionF16(q: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
+      keys, values: PWordArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
       aWindow: PtrInt = 0; aSinks: PSingleArray = nil;
       aScale: double = 0); override;
     procedure RmsNorm(x: PSingleArray; aRows, aCols: PtrInt; w: PSingleArray;
@@ -1256,76 +1277,210 @@ begin
     s^[j] := s^[j] * sum;
 end;
 
-/// rows aFirst..aLast of head h of a causal attention job
-// - the reference: scores and sums in double, the softmax divided at the end;
-// with aJob.Fast and a float kernel for this CPU and head size, float lanes:
-// the scores per key, CausalSoftmaxF32, the weighted values in partial sums of
-// CAUSAL_TILE keys from the first key of the row, added in order - the
-// canonical float arithmetic, which the decode path of TInferCpuFastBackend
-// computes in other items to the same bits
-procedure CausalRows(const aJob: TInferCausalJob; h, aFirst, aLast: PtrInt);
+const
+  /// the singles of the stack chunk the half keys or values are widened into
+  // outside the prefill (16 KB: in L1) - CausalRows and the decode items; a
+  // larger head takes a buffer of one row from the heap
+  HALF_CHUNK = 4096;
+
+/// the first byte of key row (aValues false) or value row aRow of KV head g of
+// a causal job: singles, or halves when aJob.Half
+function CausalRow(const aJob: TInferCausalJob; aValues: boolean;
+  aRow, g: PtrInt): pointer;
 var
-  r, g, j, t, d, total, first, cnt, kvw, qw: PtrInt;
-  scale, m, sum, acc, a: double;
-  q, k, outp, part: PSingleArray;
-  sc, sums: PDoubleArray;
-  s: PSingleArray;
+  i: PtrInt;
+begin
+  i := (aRow * aJob.KvHeads + g) * aJob.HeadDim;
+  if aValues then
+    result := aJob.Values
+  else
+    result := aJob.Keys;
+  if aJob.Half then
+    result := PAnsiChar(result) + i * SizeOf(word)
+  else
+    result := PAnsiChar(result) + i * SizeOf(single);
+end;
+
+/// the scores of query row r against aCount keys from key row aKey, for the
+// query heads h0 .. h1 - 1 of KV head g: InferDotsF32, head h into aOut +
+// (h - h0) * aOutStride singles - over the singles of the cache, or over halves
+// widened in chunks on the stack, once for all heads (every score on its own:
+// the same bits)
+procedure CausalDotsHalf(const aJob: TInferCausalJob; r, h0, h1, g, aKey,
+  aCount: PtrInt; aOut: PSingleArray; aOutStride: PtrInt);
+var
+  stack: array[0..HALF_CHUNK - 1] of single;
+  heap: TSingleDynArray;
+  buf: PSingleArray;
+  d, kvw, qw, h, j, n, m: PtrInt;
+begin
+  d := aJob.HeadDim;
+  kvw := aJob.KvHeads * d;
+  qw := aJob.Heads * d;
+  buf := @stack;
+  n := HALF_CHUNK div d;
+  if n = 0 then
+  begin
+    SetLength(heap, d);
+    buf := pointer(heap);
+    n := 1;
+  end;
+  j := 0;
+  while j < aCount do
+  begin
+    m := MinPtrInt(n, aCount - j);
+    InferHalfRowsToF32(CausalRow(aJob, false, aKey + j, g), kvw * SizeOf(word),
+      m, d, buf);
+    for h := h0 to h1 - 1 do
+      InferDotsF32(@aJob.Q^[r * qw + h * d], pointer(buf), d * SizeOf(single), m,
+        d, @aOut^[(h - h0) * aOutStride + j]);
+    inc(j, m);
+  end;
+end;
+
+procedure CausalDots(const aJob: TInferCausalJob; r, h0, h1, g, aKey,
+  aCount: PtrInt; aOut: PSingleArray; aOutStride: PtrInt);
+var
+  d, qw, h: PtrInt;
+begin
+  // the stack chunk lives in CausalDotsHalf: no frame of 16 KB for singles
+  if aJob.Half then
+  begin
+    CausalDotsHalf(aJob, r, h0, h1, g, aKey, aCount, aOut, aOutStride);
+    exit;
+  end;
+  d := aJob.HeadDim;
+  qw := aJob.Heads * d;
+  for h := h0 to h1 - 1 do
+    InferDotsF32(@aJob.Q^[r * qw + h * d], CausalRow(aJob, false, aKey, g),
+      aJob.KvHeads * d * SizeOf(single), aCount, d, @aOut^[(h - h0) * aOutStride]);
+end;
+
+/// the weighted values of aCount value rows from row aKey of KV head g for
+// nh queries: InferAxpyRowsF32 with the weights aP + i * aPStride into the
+// sum aPart + i * aPartStride (i in 0 .. nh - 1) - over the singles of the
+// cache, or over halves widened in chunks on the stack, once for all queries
+// (the keys in order into the same sum: the same bits)
+procedure CausalValuesHalf(const aJob: TInferCausalJob; nh, g, aKey,
+  aCount: PtrInt; aP: PSingleArray; aPStride: PtrInt; aPart: PSingleArray;
+  aPartStride: PtrInt);
+var
+  stack: array[0..HALF_CHUNK - 1] of single;
+  heap: TSingleDynArray;
+  buf: PSingleArray;
+  d, kvw, i, j, n, m: PtrInt;
+begin
+  d := aJob.HeadDim;
+  kvw := aJob.KvHeads * d;
+  buf := @stack;
+  n := HALF_CHUNK div d;
+  if n = 0 then
+  begin
+    SetLength(heap, d);
+    buf := pointer(heap);
+    n := 1;
+  end;
+  j := 0;
+  while j < aCount do
+  begin
+    m := MinPtrInt(n, aCount - j);
+    InferHalfRowsToF32(CausalRow(aJob, true, aKey + j, g), kvw * SizeOf(word),
+      m, d, buf);
+    for i := 0 to nh - 1 do
+      InferAxpyRowsF32(@aP^[i * aPStride + j], pointer(buf), d * SizeOf(single),
+        m, d, @aPart^[i * aPartStride]);
+    inc(j, m);
+  end;
+end;
+
+procedure CausalValues(const aJob: TInferCausalJob; nh, g, aKey, aCount: PtrInt;
+  aP: PSingleArray; aPStride: PtrInt; aPart: PSingleArray; aPartStride: PtrInt);
+var
+  i: PtrInt;
+begin
+  if aJob.Half then
+  begin
+    CausalValuesHalf(aJob, nh, g, aKey, aCount, aP, aPStride, aPart, aPartStride);
+    exit;
+  end;
+  for i := 0 to nh - 1 do
+    InferAxpyRowsF32(@aP^[i * aPStride], CausalRow(aJob, true, aKey, g),
+      aJob.KvHeads * aJob.HeadDim * SizeOf(single), aCount, aJob.HeadDim,
+      @aPart^[i * aPartStride]);
+end;
+
+/// CausalRows in float lanes: the scores per key, CausalSoftmaxF32, the
+// weighted values in partial sums of CAUSAL_TILE keys from the first key of
+// the row, added in order - the canonical float arithmetic
+// - its own routine: the stack of the double arithmetic (48 KB) is not added
+// to the chunks of the halves (CausalDotsHalf, 16 KB)
+procedure CausalRowsFloat(const aJob: TInferCausalJob; h, aFirst, aLast: PtrInt);
+var
+  r, g, j, t, d, total, first, cnt, qw: PtrInt;
+  outp, part, s: PSingleArray;
   partStack: array[0..CAUSAL_PART - 1] of single;
   partHeap: TSingleDynArray;
   // no heap below CAUSAL_STACK keys: the workers call this for every head and
   // token at once, and a shared memory manager (Delphi's) serializes them
   sStack: array[0..CAUSAL_STACK - 1] of single;
+  sHeap: TSingleDynArray;
+begin
+  d := aJob.HeadDim;
+  qw := aJob.Heads * d;
+  g := h div (aJob.Heads div aJob.KvHeads); // grouped-query: the shared KV head
+  s := @sStack;
+  if aJob.Past + aLast + 1 > CAUSAL_STACK then
+  begin
+    SetLength(sHeap, aJob.Past + aLast + 1);
+    s := pointer(sHeap);
+  end;
+  part := @partStack;
+  if d > CAUSAL_PART then
+  begin
+    SetLength(partHeap, d);
+    part := pointer(partHeap);
+  end;
+  for r := aFirst to aLast do
+  begin
+    total := aJob.Past + r + 1; // causal: up to and including this token
+    first := 0; // a sliding window: the last Window keys only
+    if (aJob.Window > 0) and (total > aJob.Window) then
+      first := total - aJob.Window;
+    cnt := total - first;
+    CausalDots(aJob, r, h, h + 1, g, first, cnt, s, 0);
+    CausalSoftmaxF32(aJob, h, s, cnt);
+    outp := @aJob.Y^[r * qw + h * d];
+    FillCharFast(outp^, d * SizeOf(single), 0);
+    j := 0;
+    while j < cnt do
+    begin
+      // the canonical sum: per tile of CAUSAL_TILE keys from the first one of
+      // the row a partial sum from 0, the partials added in order
+      t := MinPtrInt(CAUSAL_TILE, cnt - j);
+      FillCharFast(part^, d * SizeOf(single), 0);
+      CausalValues(aJob, 1, g, first + j, t, @s^[j], 0, part, 0);
+      AddPart(outp, part, d);
+      inc(j, t);
+    end;
+  end;
+end;
+
+/// CausalRows in double: the reference arithmetic
+procedure CausalRowsDouble(const aJob: TInferCausalJob; h, aFirst, aLast: PtrInt);
+var
+  r, g, j, t, d, total, first, qw: PtrInt;
+  scale, m, sum, acc, a: double;
+  q, k, outp: PSingleArray;
+  kh: PWordArray;
+  sc, sums: PDoubleArray;
   scStack: array[0..CAUSAL_STACK - 1] of double;
   sumsStack: array[0..255] of double;
-  sHeap: TSingleDynArray;
   scHeap, sumsHeap: TDoubleDynArray;
 begin
   d := aJob.HeadDim;
-  kvw := aJob.KvHeads * d;
   qw := aJob.Heads * d;
   g := h div (aJob.Heads div aJob.KvHeads); // grouped-query: the shared KV head
   scale := aJob.Scale;
-  if aJob.Fast and Assigned(InferDotsF32) and (d and 15 = 0) then
-  begin
-    s := @sStack;
-    if aJob.Past + aLast + 1 > CAUSAL_STACK then
-    begin
-      SetLength(sHeap, aJob.Past + aLast + 1);
-      s := pointer(sHeap);
-    end;
-    part := @partStack;
-    if d > CAUSAL_PART then
-    begin
-      SetLength(partHeap, d);
-      part := pointer(partHeap);
-    end;
-    for r := aFirst to aLast do
-    begin
-      total := aJob.Past + r + 1; // causal: up to and including this token
-      first := 0; // a sliding window: the last Window keys only
-      if (aJob.Window > 0) and (total > aJob.Window) then
-        first := total - aJob.Window;
-      cnt := total - first;
-      InferDotsF32(@aJob.Q^[r * qw + h * d], @aJob.Keys^[first * kvw + g * d],
-        kvw * SizeOf(single), cnt, d, s);
-      CausalSoftmaxF32(aJob, h, s, cnt);
-      outp := @aJob.Y^[r * qw + h * d];
-      FillCharFast(outp^, d * SizeOf(single), 0);
-      j := 0;
-      while j < cnt do
-      begin
-        // the canonical sum: per tile of CAUSAL_TILE keys from the first one of
-        // the row a partial sum from 0, the partials added in order
-        t := MinPtrInt(CAUSAL_TILE, cnt - j);
-        FillCharFast(part^, d * SizeOf(single), 0);
-        InferAxpyRowsF32(@s^[j], @aJob.Values^[(first + j) * kvw + g * d],
-          kvw * SizeOf(single), t, d, part);
-        AddPart(outp, part, d);
-        inc(j, t);
-      end;
-    end;
-    exit;
-  end;
   sc := @scStack;
   if aJob.Past + aLast + 1 > CAUSAL_STACK then
   begin
@@ -1348,12 +1503,24 @@ begin
     m := 0;
     for j := first to total - 1 do
     begin
-      k := @aJob.Keys^[j * kvw + g * d];
       acc := 0;
-      for t := 0 to d - 1 do
+      if aJob.Half then
       begin
-        a := q^[t]; // widen before multiplying: same result on every FPU
-        acc := acc + a * k^[t];
+        kh := CausalRow(aJob, false, j, g);
+        for t := 0 to d - 1 do
+        begin
+          a := q^[t];
+          acc := acc + a * INFER_HALF[kh^[t]]; // exact: the single it stands for
+        end;
+      end
+      else
+      begin
+        k := CausalRow(aJob, false, j, g);
+        for t := 0 to d - 1 do
+        begin
+          a := q^[t]; // widen before multiplying: same result on every FPU
+          acc := acc + a * k^[t];
+        end;
       end;
       acc := acc * scale;
       sc^[j] := acc;
@@ -1374,10 +1541,19 @@ begin
       sums^[t] := 0;
     for j := first to total - 1 do
     begin
-      k := @aJob.Values^[j * kvw + g * d];
       acc := sc^[j];
-      for t := 0 to d - 1 do
-        sums^[t] := sums^[t] + acc * k^[t];
+      if aJob.Half then
+      begin
+        kh := CausalRow(aJob, true, j, g);
+        for t := 0 to d - 1 do
+          sums^[t] := sums^[t] + acc * INFER_HALF[kh^[t]];
+      end
+      else
+      begin
+        k := CausalRow(aJob, true, j, g);
+        for t := 0 to d - 1 do
+          sums^[t] := sums^[t] + acc * k^[t];
+      end;
     end;
     outp := @aJob.Y^[r * qw + h * d];
     sum := 1 / sum;
@@ -1386,8 +1562,22 @@ begin
   end;
 end;
 
+/// rows aFirst..aLast of head h of a causal attention job
+// - the reference: scores and sums in double, the softmax divided at the end;
+// with aJob.Fast and a float kernel for this CPU and head size, float lanes
+// (CausalRowsFloat) - the canonical float arithmetic, which the decode and
+// the prefill paths of TInferCpuFastBackend compute in other items to the
+// same bits
+procedure CausalRows(const aJob: TInferCausalJob; h, aFirst, aLast: PtrInt);
+begin
+  if aJob.Fast and Assigned(InferDotsF32) and (aJob.HeadDim and 15 = 0) then
+    CausalRowsFloat(aJob, h, aFirst, aLast)
+  else
+    CausalRowsDouble(aJob, h, aFirst, aLast);
+end;
+
 function CausalJob(q: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
-  keys, values: PSingleArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
+  keys, values: pointer; aHalf: boolean; aPast, aKvHeads: PtrInt; y: PSingleArray;
   aWindow: PtrInt; aSinks: PSingleArray; aScale: double;
   aFast: boolean): TInferCausalJob;
 begin
@@ -1399,6 +1589,7 @@ begin
   result.Q := q;
   result.Keys := keys;
   result.Values := values;
+  result.Half := aHalf;
   result.Y := y;
   result.Rows := aRows;
   result.Heads := aHeads;
@@ -1422,8 +1613,21 @@ var
   job: TInferCausalJob;
   h: PtrInt;
 begin
-  job := CausalJob(q, aRows, aHeads, aHeadDim, keys, values, aPast, aKvHeads, y,
-    aWindow, aSinks, aScale, false);
+  job := CausalJob(q, aRows, aHeads, aHeadDim, keys, values, false, aPast,
+    aKvHeads, y, aWindow, aSinks, aScale, false);
+  for h := 0 to aHeads - 1 do
+    CausalRows(job, h, 0, aRows - 1);
+end;
+
+procedure TInferCpuBackend.CausalAttentionF16(q: PSingleArray; aRows, aHeads,
+  aHeadDim: PtrInt; keys, values: PWordArray; aPast, aKvHeads: PtrInt;
+  y: PSingleArray; aWindow: PtrInt; aSinks: PSingleArray; aScale: double);
+var
+  job: TInferCausalJob;
+  h: PtrInt;
+begin
+  job := CausalJob(q, aRows, aHeads, aHeadDim, keys, values, true, aPast,
+    aKvHeads, y, aWindow, aSinks, aScale, false);
   for h := 0 to aHeads - 1 do
     CausalRows(job, h, 0, aRows - 1);
 end;
@@ -2682,14 +2886,24 @@ const
 procedure TInferCpuFastBackend.PrefillItem(aItem, aWorker: integer);
 var
   b, rest, g, gs, h0, h1, nh, r0, r1, r, h, d, kvw, qw, lo, hi, a, e, x, y,
-    first, total, t, n, cnt, px, py: PtrInt;
+    first, total, t, n, cnt, px, py, wa, kst: PtrInt;
   any: boolean;
-  s: PSingleArray;
+  s, kv: PSingleArray;
   // the pending queries of a group: row, head, first key of the row, score row
   // and key count
   pr, ph, pf, ps, pn: array[0..3] of PtrInt;
   parts: array[0..3] of PSingleArray;
   rows: TInferRowsF32x4;
+
+  // key or value row aKey of KV head g: in the cache, or - halves - in the
+  // singles widened at kv from key wa on; kst is the byte step of both
+  function KvPtr(aValues: boolean; aKey: PtrInt): pointer;
+  begin
+    if fCausal.Half then
+      result := @kv^[(aKey - wa) * d]
+    else
+      result := CausalRow(fCausal, aValues, aKey, g);
+  end;
 
   // the scores of the pending queries over the keys [px, py): four at once
   // with InferDotsF32x4 (the same bits), fewer one by one
@@ -2704,13 +2918,12 @@ var
         rows.Src[i] := @fCausal.Q^[pr[i] * qw + ph[i] * d];
         rows.Dst[i] := @s^[ps[i] * fPreStride + px - pf[i]];
       end;
-      InferDotsF32x4(@rows, @fCausal.Keys^[px * kvw + g * d], kvw * SizeOf(single),
-        py - px, d);
+      InferDotsF32x4(@rows, KvPtr(false, px), kst, py - px, d);
     end
     else
       for i := 0 to cnt - 1 do
-        InferDotsF32(@fCausal.Q^[pr[i] * qw + ph[i] * d], @fCausal.Keys^[px * kvw + g * d],
-          kvw * SizeOf(single), py - px, d, @s^[ps[i] * fPreStride + px - pf[i]]);
+        InferDotsF32(@fCausal.Q^[pr[i] * qw + ph[i] * d], KvPtr(false, px), kst,
+          py - px, d, @s^[ps[i] * fPreStride + px - pf[i]]);
     cnt := 0;
   end;
 
@@ -2736,15 +2949,13 @@ var
         rows.Src[i] := @s^[ps[i] * fPreStride + px - pf[i]];
         rows.Dst[i] := pointer(parts[i]);
       end;
-      InferAxpyRowsF32x4(@rows, @fCausal.Values^[px * kvw + g * d],
-        kvw * SizeOf(single), m, d);
+      InferAxpyRowsF32x4(@rows, KvPtr(true, px), kst, m, d);
     end;
     for i := 0 to cnt - 1 do
     begin
       if pn[i] > m then
         InferAxpyRowsF32(@s^[ps[i] * fPreStride + px + m - pf[i]],
-          @fCausal.Values^[(px + m) * kvw + g * d], kvw * SizeOf(single), pn[i] - m,
-          d, parts[i]);
+          KvPtr(true, px + m), kst, pn[i] - m, d, parts[i]);
       outp := @fCausal.Y^[pr[i] * qw + ph[i] * d];
       AddPart(outp, parts[i], d);
     end;
@@ -2793,6 +3004,14 @@ begin
   s := pointer(fPreScratch[aWorker]); // [(r - r0) * nh + h - h0, fPreStride]
   for t := 0 to 3 do
     parts[t] := @s^[PREFILL_ROWS * fPreHeads * fPreStride + t * d];
+  // halves: the keys or values of a tile widened once for every query of the
+  // item, behind the partial sums (CausalAttention sizes the buffer)
+  kv := @s^[PREFILL_ROWS * fPreHeads * fPreStride + 4 * d];
+  wa := 0;
+  if fCausal.Half then
+    kst := d * SizeOf(single)
+  else
+    kst := kvw * SizeOf(single);
   cnt := 0;
   px := 0;
   py := 0;
@@ -2804,6 +3023,12 @@ begin
   while a < hi do
   begin
     e := MinPtrInt(a + CAUSAL_TILE, hi);
+    if fCausal.Half then
+    begin
+      // every row's slice of the tile lies in [a, e)
+      wa := a;
+      InferHalfRowsToF32(CausalRow(fCausal, false, a, g), kvw * 2, e - a, d, kv);
+    end;
     for r := r0 to r1 - 1 do
     begin
       CausalRange(fCausal, r, first, total);
@@ -2835,6 +3060,31 @@ begin
   // queries starting at the same key in groups of four
   t := 0;
   repeat
+    if fCausal.Half then
+    begin
+      // tile t of the rows starts at first + t * CAUSAL_TILE: both its start
+      // and its end grow with the row, the rows with a tile t are the last
+      // ones - their union is one range of at most CAUSAL_TILE + PREFILL_ROWS
+      // - 1 keys, widened once
+      x := -1;
+      y := 0;
+      for r := r0 to r1 - 1 do
+      begin
+        CausalRange(fCausal, r, first, total);
+        a := first + t * CAUSAL_TILE;
+        if a < total then
+        begin
+          if x < 0 then
+            x := a;
+          y := MinPtrInt(a + CAUSAL_TILE, total);
+        end;
+      end;
+      if x >= 0 then
+      begin
+        wa := x;
+        InferHalfRowsToF32(CausalRow(fCausal, true, x, g), kvw * 2, y - x, d, kv);
+      end;
+    end;
     any := false;
     for r := r0 to r1 - 1 do
     begin
@@ -2862,18 +3112,18 @@ end;
 // parallel passes over tiles of CAUSAL_TILE keys - an item reads the key or
 // value rows of its tile for all KV heads (whole cache rows, in order: one
 // stream from memory, the query heads of a group find the tile in the cache),
-// so few rows keep every thread busy; InferDotsF32 computes each score on its own, CausalSoftmaxF32 is
-// shared, and every tile's partial sum starts from 0 as in CausalRows, added in
-// tile order by the last pass - the same bits as the rows inside a chunk
+// so few rows keep every thread busy; InferDotsF32 computes each score on its
+// own, CausalSoftmaxF32 is shared, and every tile's partial sum starts from 0
+// as in CausalRows, added in tile order by the last pass - the same bits as
+// the rows inside a chunk; halves are widened in chunks on the stack, once for
+// the query heads of a group (CausalDots, CausalValues)
 
 procedure TInferCpuFastBackend.DecodeScoreItem(aItem: integer);
 var
-  g, gs, h, r, a, b, first, total, d, kvw, qw: PtrInt;
+  g, gs, r, a, b, first, total: PtrInt;
 begin
-  // item = tile: keys first + aItem * CAUSAL_TILE .. of every row
-  d := fCausal.HeadDim;
-  kvw := fCausal.KvHeads * d;
-  qw := fCausal.Heads * d;
+  // item = tile: keys first + aItem * CAUSAL_TILE .. of every row, the query
+  // heads of a KV head together (halves: widened once for them)
   gs := fCausal.Heads div fCausal.KvHeads;
   for r := 0 to fCausal.Rows - 1 do
   begin
@@ -2882,10 +3132,9 @@ begin
     b := MinPtrInt(a + CAUSAL_TILE, total);
     if a < b then
       for g := 0 to fCausal.KvHeads - 1 do
-        for h := g * gs to g * gs + gs - 1 do
-          InferDotsF32(@fCausal.Q^[r * qw + h * d], @fCausal.Keys^[a * kvw + g * d],
-            kvw * SizeOf(single), b - a, d,
-            @fDecScores[(r * fCausal.Heads + h) * fDecStride + a - first]);
+        CausalDots(fCausal, r, g * gs, g * gs + gs, g, a, b - a,
+          @fDecScores[(r * fCausal.Heads + g * gs) * fDecStride + a - first],
+          fDecStride);
   end;
 end;
 
@@ -2902,12 +3151,11 @@ end;
 
 procedure TInferCpuFastBackend.DecodeValueItem(aItem: integer);
 var
-  g, gs, h, r, a, b, first, total, d, kvw: PtrInt;
+  g, gs, r, a, b, first, total, d: PtrInt;
   part: PSingleArray;
 begin
   // item = tile: the partial sums of its keys, per row and head
   d := fCausal.HeadDim;
-  kvw := fCausal.KvHeads * d;
   gs := fCausal.Heads div fCausal.KvHeads;
   for r := 0 to fCausal.Rows - 1 do
   begin
@@ -2916,13 +3164,14 @@ begin
     b := MinPtrInt(a + CAUSAL_TILE, total);
     if a < b then
       for g := 0 to fCausal.KvHeads - 1 do
-        for h := g * gs to g * gs + gs - 1 do
-        begin
-          part := @fDecParts[((aItem * fCausal.Rows + r) * fCausal.Heads + h) * d];
-          FillCharFast(part^, d * SizeOf(single), 0);
-          InferAxpyRowsF32(@fDecScores[(r * fCausal.Heads + h) * fDecStride + a - first],
-            @fCausal.Values^[a * kvw + g * d], kvw * SizeOf(single), b - a, d, part);
-        end;
+      begin
+        // the gs partial sums of the group are adjacent: each from 0
+        part := @fDecParts[((aItem * fCausal.Rows + r) * fCausal.Heads + g * gs) * d];
+        FillCharFast(part^, gs * d * SizeOf(single), 0);
+        CausalValues(fCausal, gs, g, a, b - a,
+          @fDecScores[(r * fCausal.Heads + g * gs) * fDecStride + a - first],
+          fDecStride, part, d);
+      end;
   end;
 end;
 
@@ -2942,38 +3191,63 @@ begin
     AddPart(outp, @fDecParts[((t * fCausal.Rows + r) * fCausal.Heads + h) * d], d);
 end;
 
+function TInferCpuFastBackend.Supports(aOp: TInferOp; aWeights: TInferDType): boolean;
+begin
+  if (aOp = ioCausalAttention) and (aWeights = idtF16) then
+    result := not fExact
+  else
+    result := inherited Supports(aOp, aWeights);
+end;
+
 procedure TInferCpuFastBackend.CausalAttention(q: PSingleArray; aRows, aHeads,
   aHeadDim: PtrInt; keys, values: PSingleArray; aPast, aKvHeads: PtrInt;
   y: PSingleArray; aWindow: PtrInt; aSinks: PSingleArray; aScale: double);
+begin
+  CausalRun(CausalJob(q, aRows, aHeads, aHeadDim, keys, values, false, aPast,
+    aKvHeads, y, aWindow, aSinks, aScale, not fExact));
+end;
+
+procedure TInferCpuFastBackend.CausalAttentionF16(q: PSingleArray; aRows, aHeads,
+  aHeadDim: PtrInt; keys, values: PWordArray; aPast, aKvHeads: PtrInt;
+  y: PSingleArray; aWindow: PtrInt; aSinks: PSingleArray; aScale: double);
+begin
+  CausalRun(CausalJob(q, aRows, aHeads, aHeadDim, keys, values, true, aPast,
+    aKvHeads, y, aWindow, aSinks, aScale, not fExact));
+end;
+
+procedure TInferCpuFastBackend.CausalRun(const aJob: TInferCausalJob);
 var
   job: TInferCausalJob;
-  h, first, total, tiles, need, gs, workers, items: PtrInt;
+  h, first, total, tiles, need, gs, workers, items, d: PtrInt;
+  float: boolean;
 begin
   // split by head and row block, never inside one sum: Exact stays
   // bit-identical to the reference
-  job := CausalJob(q, aRows, aHeads, aHeadDim, keys, values, aPast, aKvHeads, y,
-    aWindow, aSinks, aScale, not fExact);
-  job.RowBlocks := (aRows + CAUSAL_ROWS - 1) div CAUSAL_ROWS;
+  job := aJob;
+  d := job.HeadDim;
+  job.RowBlocks := (job.Rows + CAUSAL_ROWS - 1) div CAUSAL_ROWS;
+  // the float kernels for this head size (halves: widened per tile in the
+  // prefill, in chunks on the stack elsewhere)
+  float := job.Fast and Assigned(InferDotsF32) and Assigned(InferAxpyRowsF32) and
+    (d and 15 = 0);
   if fBusy.TryLock then
   try
     fCausal := job;
-    CausalRange(job, aRows - 1, first, total);
-    if job.Fast and Assigned(InferDotsF32) and Assigned(InferAxpyRowsF32) and
-       (aHeadDim and 15 = 0) and (aRows <= DECODE_ROWS) and
-       (total - first >= DECODE_KEYS) then
+    CausalRange(job, job.Rows - 1, first, total);
+    if float and (job.Rows <= DECODE_ROWS) and (total - first >= DECODE_KEYS) then
     begin
       // the decode path: the last row sees the most keys
       fDecStride := total - first;
       tiles := (fDecStride + CAUSAL_TILE - 1) div CAUSAL_TILE;
       // both buffers are overwritten before they are read: grown without
       // copying, with a reserve for the next tokens
-      need := aRows * aHeads * fDecStride;
+      need := job.Rows * job.Heads * fDecStride;
       if length(fDecScores) < need then
       begin
         fDecScores := nil;
         SetLength(fDecScores, need + need shr 2);
       end;
-      need := tiles * aRows * aHeads * aHeadDim;
+      need := tiles * job.Rows * job.Heads * d;
       if length(fDecParts) < need then
       begin
         fDecParts := nil;
@@ -2981,25 +3255,28 @@ begin
       end;
       inc(fDecodeRuns);
       RunParallel(DecodeScoreItem, tiles);
-      RunParallel(DecodeSoftmaxItem, aRows * aHeads);
+      RunParallel(DecodeSoftmaxItem, job.Rows * job.Heads);
       RunParallel(DecodeValueItem, tiles);
-      RunParallel(DecodeSumItem, aRows * aHeads);
+      RunParallel(DecodeSumItem, job.Rows * job.Heads);
       exit;
     end;
-    if fTiled and job.Fast and Assigned(InferDotsF32) and
-       Assigned(InferAxpyRowsF32) and (aHeadDim and 15 = 0) and
-       (aRows >= PREFILL_MIN_ROWS) and (total - first >= PREFILL_KEYS) then
+    if fTiled and float and (job.Rows >= PREFILL_MIN_ROWS) and
+       (total - first >= PREFILL_KEYS) then
     begin
       // the tiled prefill path: the last row sees the most keys
       fPreStride := total - first;
-      gs := aHeads div aKvHeads;
+      gs := job.Heads div job.KvHeads;
       fPreHeads := MinPtrInt(gs, MaxPtrInt(1, PREFILL_QUERIES div PREFILL_ROWS));
       fPreSubs := (gs + fPreHeads - 1) div fPreHeads;
-      // scores of one item, then four partial sums: overwritten before read,
-      // grown without copying, one buffer per worker index - a single item
-      // runs on this thread, with one buffer only
-      items := (aRows + PREFILL_ROWS - 1) div PREFILL_ROWS * aKvHeads * fPreSubs;
-      need := PREFILL_ROWS * fPreHeads * fPreStride + 4 * aHeadDim; // + 4 parts
+      // scores of one item, then four partial sums - and with halves the
+      // widened keys or values of one tile: overwritten before read, grown
+      // without copying, one buffer per worker index - a single item runs on
+      // this thread, with one buffer only
+      items := (job.Rows + PREFILL_ROWS - 1) div PREFILL_ROWS * job.KvHeads *
+        fPreSubs;
+      need := PREFILL_ROWS * fPreHeads * fPreStride + 4 * d; // + 4 parts
+      if job.Half then
+        inc(need, (CAUSAL_TILE + PREFILL_ROWS) * d);
       workers := 1;
       if (fPool <> nil) and (items > 1) then
         workers := fPool.Workers + 1;
@@ -3019,14 +3296,14 @@ begin
         fPool.RunWorkers(PrefillItem, items);
       exit;
     end;
-    RunParallel(CausalItem, aHeads * job.RowBlocks);
+    RunParallel(CausalItem, job.Heads * job.RowBlocks);
     exit;
   finally
     fBusy.UnLock;
   end;
   // the pool serves another caller: the same arithmetic on this thread
-  for h := 0 to aHeads - 1 do
-    CausalRows(job, h, 0, aRows - 1);
+  for h := 0 to job.Heads - 1 do
+    CausalRows(job, h, 0, job.Rows - 1);
 end;
 
 procedure TInferCpuFastBackend.AttentionSerial(q, k, v: PSingleArray;

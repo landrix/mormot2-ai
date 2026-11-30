@@ -72,6 +72,14 @@ type
   /// the float row kernels of the fast backend's attention (see InferDotsF32)
   TInferDotsF32 = procedure(a, b: PSingle; aStride, aCount, aDim: PtrInt;
     aOut: PSingleArray);
+  /// aRows rows of aDim halves (raw bits) at aSrc, aStride bytes apart, as aDim
+  // singles each, packed at aDst - aDim a multiple of 16, the halves finite
+  // (the KV cache holds no other: InferF32ToHalfRow refuses them)
+  TInferHalfRows = procedure(aSrc: PWord; aStride, aRows, aDim: PtrInt;
+    aDst: PSingle);
+  /// aCount singles (a multiple of 8) at aSrc as halves at aDst, rounded to
+  // nearest even; 0, or not 0 when one has no finite half (aDst undefined then)
+  TInferF32HalfRow = function(aSrc: PSingle; aCount: PtrInt; aDst: PWord): PtrInt;
   /// the rows of one value head of the gated delta rule for one token, in
   // float lanes: for j in 0 .. aRows - 1, row r = s + j * aDim (aDim singles,
   // a multiple of 16): r := r * aCoef[0] (the decay); delta := (v[j] - r . k)
@@ -141,6 +149,12 @@ var
   // of Src[i][j] * (a + j * aStride bytes), the bits of the single call; the
   // value rows are read once for the four and the outputs stay in registers
   InferAxpyRowsF32x4: TInferRowsF32x4Kernel;
+  /// the half to single widening of this CPU (see TInferHalfRows), nil without
+  // a kernel: InferHalfRowsToF32 then copies from INFER_HALF (backlog B22 2c)
+  InferHalfRowsF32: TInferHalfRows;
+  /// the single to half narrowing of this CPU (see TInferF32HalfRow), nil
+  // without a kernel: InferF32ToHalfRow then calls InferSingleToHalf
+  InferF32HalfRow: TInferF32HalfRow;
   /// the float gated delta rule of the fast backend, nil without a kernel
   // (see TInferDeltaRowsF32)
   InferDeltaRowsF32: TInferDeltaRowsF32;
@@ -196,6 +210,30 @@ function InferExpSumF32(x, y: PSingle; aCount: PtrInt; aSub: single): double;
 // silu then under 1.6e-36 in truth; clamped: alpha * min(gate, limit));
 // InferHasVecExp must be true
 procedure InferSwiGluF32(gate, up: PSingle; aCount: PtrInt; aAlpha, aLimit: single);
+
+/// aRows rows of aDim halves (raw bits) at aSrc, aStride bytes apart, as aDim
+// singles each, packed at aDst: exact - InferHalfRowsF32 when aDim is a
+// multiple of 16, InferHalfRowsToF32Pascal otherwise
+// - the halves must be finite: a SIMD conversion makes a signaling NaN quiet
+// (and may raise on x86_64); InferF32ToHalfRow never writes another
+procedure InferHalfRowsToF32(aSrc: pointer; aStride, aRows, aDim: PtrInt;
+  aDst: PSingleArray);
+
+/// InferHalfRowsToF32 in Pascal: the bits of INFER_HALF, copied as integers
+procedure InferHalfRowsToF32Pascal(aSrc: pointer; aStride, aRows, aDim: PtrInt;
+  aDst: PSingleArray);
+
+/// aCount singles as IEEE halves at aDst, rounded to nearest even (the bits of
+// InferSingleToHalf, with InferF32HalfRow where there is one)
+// - returns 0, or 1 + the index of the first single without a finite half
+// (NaN, infinity, |x| >= 65520, which rounds to infinity) - aDst is undefined
+// then: a KV cache refuses such a row rather than computing with infinity
+function InferF32ToHalfRow(aSrc: PSingleArray; aCount: PtrInt;
+  aDst: PWordArray): PtrInt;
+
+/// InferF32ToHalfRow in Pascal - the yardstick of the kernels
+function InferF32ToHalfRowPascal(aSrc: PSingleArray; aCount: PtrInt;
+  aDst: PWordArray): PtrInt;
 
 /// the plain Pascal kernel - the yardstick of every other one
 procedure InferQ8BlockDotsPascal(w, x: PInferBlockQ8_0; aBlocks: PtrInt;
@@ -2012,6 +2050,70 @@ asm
   subs x2, x2, #4
   b.ne .Lclamp
 .Ldoneclamp:
+end;
+
+/// TInferHalfRows on NEON: 16 halves per step (fcvtl/fcvtl2, exact for
+// every finite half)
+procedure HalfRowsF32Neon(aSrc: PWord; aStride, aRows, aDim: PtrInt;
+  aDst: PSingle); assembler; nostackframe;
+asm
+  // x0 = aSrc, x1 = aStride (bytes), x2 = aRows, x3 = aDim, x4 = aDst
+  cbz x2, .Ldonewiden
+  cbz x3, .Ldonewiden
+.Lrowwiden:
+  mov x6, x0
+  mov x8, x3
+.Ldimwiden:
+  .long 0x4cdfa4c0 // ld1 {v0.8h, v1.8h}, [x6], #32
+  .long 0x0e217802 // fcvtl v2.4s, v0.4h
+  .long 0x4e217803 // fcvtl2 v3.4s, v0.8h
+  .long 0x0e217824 // fcvtl v4.4s, v1.4h
+  .long 0x4e217825 // fcvtl2 v5.4s, v1.8h
+  .long 0x4c9f2882 // st1 {v2.4s, v3.4s, v4.4s, v5.4s}, [x4], #64
+  subs x8, x8, #16
+  b.ne .Ldimwiden
+  add x0, x0, x1
+  subs x2, x2, #1
+  b.ne .Lrowwiden
+.Ldonewiden:
+end;
+
+/// TInferF32HalfRow on NEON: per 8 singles the range check on the bits first
+// (|x| below 65520; NaN and infinity above) - a block out of range stops
+// before fcvtn, as on AVX2, whatever the FPCR traps say; then fcvtn/fcvtn2
+// (round to nearest even under the default FPCR)
+function F32HalfRowNeon(aSrc: PSingle; aCount: PtrInt; aDst: PWord): PtrInt;
+  assembler; nostackframe;
+asm
+  // x0 = aSrc, x1 = aCount (a multiple of 8), x2 = aDst; v31 = the mask of
+  // the sign, v30 = the bits of 65520
+  .long 0x6f04641f // mvni v31.4s, #0x80, lsl #24
+  .long 0x529e0009 // mov w9, #0xf000
+  .long 0x72a8efe9 // movk w9, #0x477f, lsl #16
+  .long 0x4e040d3e // dup v30.4s, w9
+  lsr x1, x1, #3
+  cbz x1, .Lokaynarrow
+.Lblknarrow:
+  .long 0x4cdfa800 // ld1 {v0.4s, v1.4s}, [x0], #32
+  .long 0x4e3f1c02 // and v2.16b, v0.16b, v31.16b
+  .long 0x4e3f1c23 // and v3.16b, v1.16b, v31.16b
+  .long 0x6ebe3c42 // cmhs v2.4s, v2.4s, v30.4s
+  .long 0x6ebe3c63 // cmhs v3.4s, v3.4s, v30.4s
+  .long 0x4ea31c42 // orr v2.16b, v2.16b, v3.16b
+  .long 0x6eb0a842 // umaxv s2, v2.4s
+  .long 0x1e26004a // fmov w10, s2
+  cbnz w10, .Lbadnarrow
+  .long 0x0e216804 // fcvtn v4.4h, v0.4s
+  .long 0x4e216824 // fcvtn2 v4.8h, v1.4s
+  .long 0x4c9f7444 // st1 {v4.8h}, [x2], #16
+  subs x1, x1, #1
+  b.ne .Lblknarrow
+.Lokaynarrow:
+  mov x0, #0
+  b .Ldonenarrow
+.Lbadnarrow:
+  mov x0, #1
+.Ldonenarrow:
 end;
 
 {$endif FPC}
@@ -4346,6 +4448,111 @@ begin
   SwiGluClampF32Avx2Asm(args);
 end;
 
+/// HalfRowsF32Avx2 body: A = aSrc, aStride, aRows, aDim, aDst - 16 halves per
+// step (vcvtph2ps, exact for every finite half); volatile registers only
+procedure HalfRowsF32Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        // r8 = aSrc, r9 = aStride, rcx = aRows, rdx = aDim, rax = aDst
+        mov     r8, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     rcx, qword ptr [r11 + 16]
+        mov     rdx, qword ptr [r11 + 24]
+        mov     rax, qword ptr [r11 + 32]
+        test    rcx, rcx
+        jz      @done
+        test    rdx, rdx
+        jz      @done
+@row:   mov     r10, r8
+        mov     r11, rdx
+@dim:   vmovdqu xmm0, oword ptr [r10]
+        vmovdqu xmm1, oword ptr [r10 + 16]
+        db      0C4H, 0E2H, 7DH, 13H, 0C0H // vcvtph2ps ymm0, xmm0 (F16C)
+        db      0C4H, 0E2H, 7DH, 13H, 0C9H // vcvtph2ps ymm1, xmm1 (F16C)
+        vmovups yword ptr [rax], ymm0
+        vmovups yword ptr [rax + 32], ymm1
+        add     r10, 32
+        add     rax, 64
+        sub     r11, 16
+        jnz     @dim
+        add     r8, r9
+        sub     rcx, 1
+        jnz     @row
+@done:  vzeroupper
+end;
+
+procedure HalfRowsF32Avx2(aSrc: PWord; aStride, aRows, aDim: PtrInt;
+  aDst: PSingle);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(aSrc);
+  args.A[1] := aStride;
+  args.A[2] := aRows;
+  args.A[3] := aDim;
+  args.A[4] := PtrInt(aDst);
+  HalfRowsF32Avx2Asm(args);
+end;
+
+/// F32HalfRowAvx2 body: A = aSrc, aCount (a multiple of 8), aDst, the result -
+// per 8 singles the range check on the bits first (|x| below 65520, NaN and
+// infinity above): a block out of range stops before vcvtps2ph, whose
+// overflow exception is not masked under Delphi; then vcvtps2ph with
+// immediate 0 (round to nearest even, whatever MXCSR says)
+procedure F32HalfRowAvx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        // r8 = aSrc, rcx = the blocks of 8, r9 = aDst; ymm4 = the mask of the
+        // sign, ymm5 = the bits of 65520 - 1
+        mov     r8, qword ptr [r11]
+        mov     rcx, qword ptr [r11 + 8]
+        mov     r9, qword ptr [r11 + 16]
+        mov     eax, 7FFFFFFFH
+        vmovd   xmm4, eax
+        vpbroadcastd ymm4, xmm4
+        mov     eax, 477FEFFFH
+        vmovd   xmm5, eax
+        vpbroadcastd ymm5, xmm5
+        xor     eax, eax
+        shr     rcx, 3
+        jz      @done
+@blk:   vmovups ymm0, yword ptr [r8]
+        vpand   ymm1, ymm0, ymm4
+        vpcmpgtd ymm1, ymm1, ymm5
+        vptest  ymm1, ymm1
+        jnz     @bad
+        db      0C4H, 0E3H, 7DH, 1DH, 0C2H, 00H // vcvtps2ph xmm2, ymm0, 0 (F16C)
+        vmovdqu oword ptr [r9], xmm2
+        add     r8, 32
+        add     r9, 16
+        sub     rcx, 1
+        jnz     @blk
+        jmp     @done
+@bad:   mov     eax, 1
+@done:  mov     qword ptr [r11 + 24], rax
+        vzeroupper
+end;
+
+function F32HalfRowAvx2(aSrc: PSingle; aCount: PtrInt; aDst: PWord): PtrInt;
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(aSrc);
+  args.A[1] := aCount;
+  args.A[2] := PtrInt(aDst);
+  args.A[3] := 0;
+  F32HalfRowAvx2Asm(args);
+  result := args.A[3];
+end;
+
 {$endif ASMX64AVX1}
 {$endif CPUX64}
 
@@ -4416,6 +4623,76 @@ var
   VecLanes: PtrInt;
   /// every constant of INFER_EXP_BITS eight times, 32 bytes apart
   INFER_EXP_CONST: array[0..12 * 8 - 1] of cardinal;
+
+procedure InferHalfRowsToF32Pascal(aSrc: pointer; aStride, aRows, aDim: PtrInt;
+  aDst: PSingleArray);
+var
+  r, i: PtrInt;
+  src: PWordArray;
+  dst: PCardinalArray;
+begin
+  if (aRows <= 0) or (aDim <= 0) then
+    exit; // also Low(PtrInt): no limit - 1 wrapping around
+  dst := pointer(aDst);
+  for r := 0 to aRows - 1 do
+  begin
+    src := pointer(PAnsiChar(aSrc) + r * aStride);
+    for i := 0 to aDim - 1 do
+      dst^[i] := PCardinalArray(@INFER_HALF)^[src^[i]];
+    dst := @dst^[aDim];
+  end;
+end;
+
+procedure InferHalfRowsToF32(aSrc: pointer; aStride, aRows, aDim: PtrInt;
+  aDst: PSingleArray);
+begin
+  if (aRows <= 0) or (aDim <= 0) then
+    exit;
+  if Assigned(InferHalfRowsF32) and (aDim and 15 = 0) then
+    InferHalfRowsF32(aSrc, aStride, aRows, aDim, pointer(aDst))
+  else
+    InferHalfRowsToF32Pascal(aSrc, aStride, aRows, aDim, aDst);
+end;
+
+function InferF32ToHalfRowPascal(aSrc: PSingleArray; aCount: PtrInt;
+  aDst: PWordArray): PtrInt;
+var
+  i: PtrInt;
+begin
+  result := 0;
+  if aCount <= 0 then
+    exit; // also Low(PtrInt): no limit - 1 wrapping around
+  // the range on the bits: no FPU sees a NaN, 65520 and beyond round to Inf
+  for i := 0 to aCount - 1 do
+    if PCardinalArray(aSrc)^[i] and $7fffffff >= $477ff000 then
+    begin
+      result := i + 1;
+      exit;
+    end
+    else
+      aDst^[i] := InferSingleToHalf(aSrc^[i]);
+  result := 0;
+end;
+
+function InferF32ToHalfRow(aSrc: PSingleArray; aCount: PtrInt;
+  aDst: PWordArray): PtrInt;
+var
+  n: PtrInt;
+begin
+  result := 0;
+  if aCount <= 0 then
+    exit;
+  n := 0;
+  if Assigned(InferF32HalfRow) then
+  begin
+    n := aCount and not PtrInt(7);
+    if (n > 0) and (InferF32HalfRow(pointer(aSrc), n, pointer(aDst)) <> 0) then
+      n := 0; // a single out of range: the Pascal loop finds the first one
+  end;
+  result := InferF32ToHalfRowPascal(@aSrc^[n], aCount - n, @aDst^[n]);
+  if result <> 0 then
+    inc(result, n);
+end;
 
 function InferHasVecExp: boolean;
 begin
@@ -4505,6 +4782,8 @@ begin
   InferDotsF32x4 := TInferRowsF32x4Kernel(@DotsF32x4Neon);
   InferAxpyRowsF32x4 := TInferRowsF32x4Kernel(@AxpyRowsF32x4Neon);
   InferDeltaRowsF32 := TInferDeltaRowsF32(@DeltaRowsF32Neon);
+  InferHalfRowsF32 := TInferHalfRows(@HalfRowsF32Neon);
+  InferF32HalfRow := TInferF32HalfRow(@F32HalfRowNeon);
   InferQ8QuantizeRow := TInferQ8QuantizeRow(@Q8QuantizeRowNeon);
   InferQ4Unpack := TInferQ4Unpack(@Q4UnpackNeon);
   InferQ5Unpack := TInferQ4Unpack(@Q5UnpackNeon);
@@ -4542,6 +4821,8 @@ begin
     InferDotsF32x4 := DotsF32x4Avx2;
     InferAxpyRowsF32x4 := AxpyRowsF32x4Avx2;
     InferDeltaRowsF32 := DeltaRowsF32Avx2;
+    InferHalfRowsF32 := HalfRowsF32Avx2;
+    InferF32HalfRow := F32HalfRowAvx2;
     InferQ8QuantizeRow := Q8QuantizeRowAvx2;
     InferQ8BlockDots := Q8BlockDotsAvx2;
     InferQ8BlockDots4 := Q8BlockDots4Avx2;

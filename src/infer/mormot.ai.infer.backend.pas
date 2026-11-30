@@ -59,6 +59,9 @@ type
   TInferBackend = class
   public
     /// true when this backend implements aOp for weights of type aWeights
+    // - ioCausalAttention with idtF16: CausalAttentionF16, the keys and values
+    // as halves (q, y and the sinks stay singles) - a decoder then keeps its
+    // KV cache in halves when asked to (TDecoderModel.KvF16)
     function Supports(aOp: TInferOp; aWeights: TInferDType): boolean; virtual; abstract;
     /// y[rows, out] = x[rows, in] * w[out, in]^T + bias[out]
     // - w is stored as nn.Linear stores it: one row per output feature, of the
@@ -107,6 +110,14 @@ type
       keys, values: PSingleArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
       aWindow: PtrInt = 0; aSinks: PSingleArray = nil;
       aScale: double = 0); virtual; abstract;
+    /// CausalAttention over keys and values held as IEEE halves (raw bits, the
+    // same layout): the result of CausalAttention over the singles the halves
+    // stand for - the halves must be finite
+    // - raises EInferError unless overridden; see Supports
+    procedure CausalAttentionF16(q: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
+      keys, values: PWordArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
+      aWindow: PtrInt = 0; aSinks: PSingleArray = nil;
+      aScale: double = 0); virtual;
     /// y[rows, cols] = x / sqrt(mean(x^2) + eps) * w, per row (RMSNorm)
     // - the normalized value is rounded to single before the weight, as the
     // float32 reference does; y may be x
@@ -219,6 +230,13 @@ end;
 
 procedure TInferBackend.ForgetWeights(aFrom, aTo: pointer);
 begin
+end;
+
+procedure TInferBackend.CausalAttentionF16(q: PSingleArray; aRows, aHeads,
+  aHeadDim: PtrInt; keys, values: PWordArray; aPast, aKvHeads: PtrInt;
+  y: PSingleArray; aWindow: PtrInt; aSinks: PSingleArray; aScale: double);
+begin
+  EInferError.RaiseUtf8('%.CausalAttentionF16: not supported', [self]);
 end;
 
 procedure TInferBackend.RunItems(const aJob: TOnInferItem; aCount: integer);

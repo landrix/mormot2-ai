@@ -14,6 +14,8 @@
 //     backlog B3); otherwise TInferCpuFastBackend in its float mode
 //   - LAI_KV_F32=1: vulkan and cuda keep the KV cache in floats instead of
 //     half floats (TQwen3Vulkan.KvF16, TQwen3Cuda.KvF16)
+//   - LAI_KV_F16=1: the CPU keeps the KV cache in half floats instead of
+//     floats (TDecoderModel.KvF16; not with ref or exact)
 //   - LAI_ATTN_ROWS=1: the CPU attention without the tiled prefill path
 //     (TInferCpuFastBackend.TiledAttention false), for A/B measurements
 //   - LAI_ROUTE_HOST=1: a model with experts chooses them on the host in
@@ -80,6 +82,10 @@ type
     procedure L2Normalize(x: PSingleArray; aCount: PtrInt); override;
     procedure CausalAttention(q: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
       keys, values: PSingleArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
+      aWindow: PtrInt = 0; aSinks: PSingleArray = nil;
+      aScale: double = 0); override;
+    procedure CausalAttentionF16(q: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
+      keys, values: PWordArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
       aWindow: PtrInt = 0; aSinks: PSingleArray = nil;
       aScale: double = 0); override;
     procedure RmsNorm(x: PSingleArray; aRows, aCols: PtrInt; w: PSingleArray;
@@ -166,6 +172,19 @@ begin
   QueryPerformanceMicroSeconds(t0);
   fInner.CausalAttention(q, aRows, aHeads, aHeadDim, keys, values, aPast, aKvHeads, y,
     aWindow, aSinks, aScale);
+  QueryPerformanceMicroSeconds(t1);
+  inc(AttnUs, t1 - t0);
+end;
+
+procedure TTimedBackend.CausalAttentionF16(q: PSingleArray; aRows, aHeads,
+  aHeadDim: PtrInt; keys, values: PWordArray; aPast, aKvHeads: PtrInt;
+  y: PSingleArray; aWindow: PtrInt; aSinks: PSingleArray; aScale: double);
+var
+  t0, t1: Int64;
+begin
+  QueryPerformanceMicroSeconds(t0);
+  fInner.CausalAttentionF16(q, aRows, aHeads, aHeadDim, keys, values, aPast,
+    aKvHeads, y, aWindow, aSinks, aScale);
   QueryPerformanceMicroSeconds(t1);
   inc(AttnUs, t1 - t0);
 end;
@@ -309,6 +328,21 @@ begin
     result := 0
   else
     result := aPart * 100 / aTotal;
+end;
+
+/// the bytes of the KV cache rows allocated in aCtx (keys and values)
+function KvBytes(aModel: TDecoderModel; aCtx: TDecoderContext): Int64;
+var
+  l: PtrInt;
+  elem: integer;
+begin
+  result := 0;
+  elem := SizeOf(single);
+  if aCtx.KvF16 then
+    elem := SizeOf(word);
+  for l := 0 to aModel.Config.Layers - 1 do
+    inc(result, Int64(aCtx.CachedRows(l)) * aModel.Config.Spec[l].KvHeads *
+      aModel.Config.Spec[l].HeadDim * 2 * elem);
 end;
 
 const
@@ -494,6 +528,7 @@ begin
       end;
       exit;
     end;
+    model.KvF16 := GetEnvironmentVariable('LAI_KV_F16') = '1';
     ctx := model.NewContext;
     try
       timed.Reset;
@@ -510,6 +545,8 @@ begin
          Pct(timed.GluUs, prefillUs), Pct(timed.RopeUs, prefillUs),
          Pct(prefillUs - timed.LinearUs - timed.AddUs - timed.AttnUs -
          timed.NormUs - timed.GluUs - timed.RopeUs, prefillUs)]);
+      ConsoleWrite('KV cache in half floats: %, % MB allocated',
+        [ctx.KvF16, KvBytes(model, ctx) shr 20]);
       timed.Reset;
       n := 0;
       QueryPerformanceMicroSeconds(t0);

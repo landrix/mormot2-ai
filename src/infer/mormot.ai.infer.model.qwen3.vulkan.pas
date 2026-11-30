@@ -105,7 +105,6 @@ type
   protected
     fRows: PtrInt;
     fDevKeys, fDevValues: TInferVkBufferDynArray; // per layer [capacity, kvWidth]
-    fKvF16: boolean; // the cache holds half floats (TQwen3Vulkan.KvF16)
     // device scratch for up to fRows token rows
     fDevX, fDevH, fDevQ, fDevK, fDevV, fDevAttn, fDevTmp, fDevGate, fDevUp, fDevCos: TInferVkBuffer;
     fPart, fLogits: TInferVkBuffer;
@@ -146,10 +145,6 @@ type
     procedure LoadStates(aSlot: PtrInt); override;
   public
     destructor Destroy; override;
-    /// true when the cache holds half floats (TQwen3Vulkan.KvF16 when it was
-    // allocated)
-    property KvF16: boolean
-      read fKvF16;
   end;
 
   /// how the attention of one layer runs (TQwen3Vulkan.Plan): its shader, the

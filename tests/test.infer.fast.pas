@@ -110,6 +110,16 @@ type
     // head dims 16 .. 512, 0 .. 300 keys, row strides with and without padding,
     // queries and outputs at irregular places; nothing written outside
     procedure RowsF32x4MatchSingle;
+    /// the half conversions of the F16 KV cache (backlog B22 2c): every finite
+    // half widened exactly, rows of any dim and stride, nothing written
+    // behind; narrowing = InferSingleToHalf (ties to even, subnormals) and the
+    // first single without a finite half found wherever it is
+    procedure HalfConversions;
+    /// CausalAttentionF16 = CausalAttention over the singles the halves stand
+    // for, bit for bit, on every path (decode, tiled prefill, rows, exact, the
+    // reference, a backend without a pool) and taking the same path; the
+    // unseen rows of a window never widened
+    procedure CausalAttentionF16MatchesF32;
     /// the gated delta rule (Qwen3.5): exact on all cores = the reference bit
     // for bit (output and state), the reference against the definition, the
     // float kernel within tolerance - shared key heads, rows wider than their
@@ -2396,6 +2406,285 @@ begin
       end;
 end;
 
+procedure TTestInferFast.HalfConversions;
+const
+  DIMS: array[0..6] of integer = (1, 7, 16, 48, 272, 1024, 33);
+  // singles with no finite half: +-65520, +-Inf, quiet and signaling NaN,
+  // 1e30, 65520 + 1 ulp
+  BAD: array[0..7] of cardinal = ($477ff000, $c77ff000, $7f800000, $ff800000,
+    $7fc00000, $7f800001, $7149f2ca, $477ff001);
+  LENS: array[0..6] of integer = (1, 7, 8, 9, 16, 33, 100);
+var
+  h, i, n, k, dim, pad, r, rows, len, pos, got: PtrInt;
+  src: TWordDynArray;
+  dst, ref, f: TSingleDynArray;
+  hw, hp: TWordDynArray;
+  ok: boolean;
+  bits: cardinal;
+begin
+  // widening: every finite half (sign, exponent 0 .. 30, mantissa), one row of
+  // 63488 halves - the kernel where there is one, the bits of the table
+  SetLength(src, 63488);
+  n := 0;
+  for h := 0 to $ffff do
+    if h and $7c00 <> $7c00 then
+    begin
+      src[n] := h;
+      inc(n);
+    end;
+  CheckEqual(n, 63488, 'finite halves');
+  SetLength(dst, n);
+  InferHalfRowsToF32(pointer(src), n * 2, 1, n, pointer(dst));
+  ok := true;
+  for i := 0 to n - 1 do
+    if PCardinal(@dst[i])^ <> InferHalfToSingleBits(src[i]) then
+      ok := false;
+  Check(ok, 'every finite half widened exactly');
+  // rows of every dim, the source rows padded, nothing written behind
+  for k := 0 to high(DIMS) do
+    for pad := 0 to 1 do
+    begin
+      dim := DIMS[k];
+      rows := 5;
+      SetLength(hw, rows * (dim + pad * 3));
+      for i := 0 to high(hw) do
+        hw[i] := src[(i * 7919 + k) mod n];
+      SetLength(dst, rows * dim + 8);
+      SetLength(ref, rows * dim + 8);
+      for i := 0 to high(dst) do
+      begin
+        dst[i] := 777;
+        ref[i] := 777;
+      end;
+      InferHalfRowsToF32(pointer(hw), (dim + pad * 3) * 2, rows, dim, pointer(dst));
+      InferHalfRowsToF32Pascal(pointer(hw), (dim + pad * 3) * 2, rows, dim,
+        pointer(ref));
+      CheckUtf8(SameBits(pointer(dst), pointer(ref), rows * dim + 8),
+        'widened rows of %, pad %', [dim, pad]);
+      ok := true;
+      for r := 0 to rows - 1 do
+        for i := 0 to dim - 1 do
+          if PCardinal(@ref[r * dim + i])^ <>
+             InferHalfToSingleBits(hw[r * (dim + pad * 3) + i]) then
+            ok := false;
+      CheckUtf8(ok and (ref[rows * dim] = 777), 'Pascal rows of %, pad %', [dim, pad]);
+    end;
+  // narrowing: every finite half back to itself, the midpoints between
+  // neighbours (ties to even) and one ulp on either side, tiny singles
+  SetLength(f, n * 4);
+  for i := 0 to n - 1 do
+  begin
+    bits := InferHalfToSingleBits(src[i]);
+    PCardinal(@f[i * 4])^ := bits;
+    if src[i] and $7fff <> $7bff then
+    begin
+      // the midpoint of src[i] and the next half away from 0 (exact in
+      // single), one ulp below and above it
+      f[i * 4 + 1] := (INFER_HALF[src[i]] + INFER_HALF[src[i] + 1]) / 2;
+      PCardinal(@f[i * 4 + 2])^ := PCardinal(@f[i * 4 + 1])^ + 1;
+      PCardinal(@f[i * 4 + 3])^ := PCardinal(@f[i * 4 + 1])^ - 1;
+    end
+    else
+    begin
+      PCardinal(@f[i * 4 + 1])^ := cardinal(i * 7919) and $3fffffff; // < 2
+      PCardinal(@f[i * 4 + 2])^ := $00000001; // the smallest subnormal single
+      PCardinal(@f[i * 4 + 3])^ := $80400000;
+    end;
+  end;
+  n := length(f);
+  SetLength(hw, n + 8);
+  SetLength(hp, n + 8);
+  for i := 0 to high(hw) do
+  begin
+    hw[i] := 12345;
+    hp[i] := 12345;
+  end;
+  // whole and at odd offsets and lengths: the kernel and the tail
+  for k := 0 to 3 do
+  begin
+    pos := k * 3;
+    len := n - pos - k * 5;
+    got := InferF32ToHalfRow(@f[pos], len, @hw[pos]);
+    CheckEqual(got, 0, 'every single in range');
+    ok := true;
+    for i := pos to pos + len - 1 do
+      if hw[i] <> InferSingleToHalf(f[i]) then
+        ok := false;
+    CheckUtf8(ok, 'narrowed = InferSingleToHalf, from % for %', [pos, len]);
+    CheckEqual(hw[n], 12345, 'nothing written behind');
+  end;
+  got := InferF32ToHalfRowPascal(pointer(f), n, pointer(hp));
+  CheckEqual(got, 0, 'Pascal: every single in range');
+  Check(CompareMem(pointer(hw), pointer(hp), n * 2), 'Pascal = InferF32ToHalfRow');
+  // out of range: 1 + the index of the first one, wherever it is
+  SetLength(f, 128);
+  SetLength(hw, 128);
+  for k := 0 to high(BAD) do
+    for i := 0 to high(LENS) do
+      for pos := 0 to LENS[i] - 1 do
+      begin
+        for h := 0 to LENS[i] - 1 do
+          f[h] := 1.5;
+        PCardinal(@f[pos])^ := BAD[k];
+        if pos + 1 < LENS[i] then
+          PCardinal(@f[pos + 1])^ := $7f800000; // a later one does not count
+        got := InferF32ToHalfRow(pointer(f), LENS[i], pointer(hw));
+        if not CheckUtf8(got = pos + 1, 'bad % at % of %: got %',
+             [k, pos, LENS[i], got]) then
+          exit;
+      end;
+  // the largest singles that still have a half, in a block of 16 (the
+  // kernel) and in the tail
+  for i := 0 to 16 do
+    case i mod 3 of
+      0: PCardinal(@f[i])^ := $477fefff;
+      1: PCardinal(@f[i])^ := $c77fefff;
+    else
+      f[i] := 65504;
+    end;
+  if Assigned(InferF32HalfRow) then
+    CheckEqual(InferF32HalfRow(pointer(f), 16, pointer(hw)), 0,
+      'below 65520: the kernel itself');
+  CheckEqual(InferF32ToHalfRow(pointer(f), 17, pointer(hw)), 0, 'below 65520');
+  ok := true;
+  for i := 0 to 16 do
+    if hw[i] <> InferSingleToHalf(f[i]) then
+      ok := false;
+  Check(ok and (hw[0] = $7bff) and (hw[1] = $fbff) and (hw[16] = $fbff),
+    'rounded to 65504');
+end;
+
+/// keys and values as halves, and the singles they stand for: the unseen
+// rows (a sliding window has dropped them) hold a signaling NaN half - a path
+// widening them would raise on x86_64 or give NaN outputs
+procedure HalfCache(const aValues: TSingleDynArray; aUnseen: PtrInt;
+  out aHalf: TWordDynArray; out aWide: TSingleDynArray);
+var
+  i: PtrInt;
+begin
+  SetLength(aHalf, length(aValues));
+  if InferF32ToHalfRowPascal(pointer(aValues), length(aValues), pointer(aHalf)) <> 0 then
+    raise Exception.Create('HalfCache: out of range');
+  for i := 0 to aUnseen - 1 do
+    aHalf[i] := $7c01;
+  SetLength(aWide, length(aValues));
+  InferHalfRowsToF32Pascal(pointer(aHalf), length(aHalf) * 2, 1, length(aHalf),
+    pointer(aWide));
+end;
+
+procedure TTestInferFast.CausalAttentionF16MatchesF32;
+const
+  // past keys, rows, heads, KV heads, head size, window, sinks, scale (0 or
+  // tenths) - the decode cases (1 .. 4 rows over 256 keys and more, windows,
+  // one KV head, head sizes 32 .. 1024), prefill cases (tiles, windows inside
+  // a block, 16 heads over 2), the row path with more keys than the stack
+  // (6 rows over 5000), head sizes without float lanes (8, 40), a head larger
+  // than the stack chunk (4112: widened one row at a time from the heap, on
+  // the decode and on the row path)
+  CASES: array[0..21, 0..7] of integer = (
+    (300, 1, 16, 8, 128, 0, 0, 0), (1000, 2, 8, 1, 64, 0, 1, 0),
+    (251, 4, 4, 4, 32, 0, 0, 0), (383, 3, 32, 2, 128, 0, 0, 7),
+    (600, 1, 4, 1, 512, 0, 0, 0), (700, 4, 8, 2, 128, 300, 1, 0),
+    (511, 1, 2, 1, 272, 0, 0, 0), (300, 2, 2, 1, 1024, 0, 0, 0),
+    (250, 17, 4, 2, 64, 0, 0, 0), (0, 300, 16, 8, 128, 0, 0, 0),
+    (300, 40, 6, 2, 64, 0, 1, 0), (700, 37, 8, 2, 128, 300, 1, 0),
+    (500, 20, 8, 1, 64, 257, 0, 12), (600, 33, 4, 1, 512, 0, 1, 0),
+    (290, 40, 8, 2, 64, 300, 0, 0), (600, 48, 16, 2, 128, 333, 1, 0),
+    (5000, 6, 4, 2, 64, 0, 0, 0), (900, 9, 4, 2, 64, 257, 0, 0),
+    (20, 3, 2, 1, 8, 0, 0, 0), (300, 20, 4, 2, 40, 100, 1, 0),
+    (300, 1, 2, 1, 4112, 0, 0, 0), (3, 2, 2, 1, 4112, 0, 0, 0));
+var
+  i, b, rows, past, heads, kvh, d, win, total, unseen, qw: PtrInt;
+  runs, pre, r32, p32: Int64;
+  q, keys, values, sinks, kw, vw, y16, y32, yr: TSingleDynArray;
+  kh, vh: TWordDynArray;
+  ps: PSingleArray;
+  scale: double;
+  backend: TInferCpuFastBackend;
+  alone: TInferCpuFastBackend;
+begin
+  CheckUtf8(fFast.Supports(ioCausalAttention, idtF16) and
+    not fExact.Supports(ioCausalAttention, idtF16) and
+    not fRef.Supports(ioCausalAttention, idtF16),
+    'halves announced unless exact', []);
+  alone := TInferCpuFastBackend.Create(1);
+  try
+    for i := 0 to high(CASES) do
+    begin
+      past := CASES[i, 0];
+      rows := CASES[i, 1];
+      heads := CASES[i, 2];
+      kvh := CASES[i, 3];
+      d := CASES[i, 4];
+      win := CASES[i, 5];
+      scale := CASES[i, 7] / 10;
+      qw := heads * d;
+      total := past + rows;
+      Fill(q, rows * qw, 5000 + i, 2);
+      Fill(keys, total * kvh * d, 5100 + i, 2);
+      Fill(values, total * kvh * d, 5200 + i, 2);
+      ps := nil;
+      if CASES[i, 6] <> 0 then
+      begin
+        Fill(sinks, heads, 5300 + i, 3);
+        ps := pointer(sinks);
+      end;
+      unseen := 0;
+      if (win > 0) and (past + 1 > win) then
+        unseen := (past + 1 - win) * kvh * d;
+      HalfCache(keys, unseen, kh, kw);
+      HalfCache(values, unseen, vh, vw);
+      SetLength(y16, rows * qw);
+      SetLength(y32, rows * qw);
+      SetLength(yr, rows * qw);
+      // the reference over halves = over the singles they stand for
+      fRef.CausalAttention(pointer(q), rows, heads, d, pointer(kw), pointer(vw),
+        past, kvh, pointer(y32), win, ps, scale);
+      fRef.CausalAttentionF16(pointer(q), rows, heads, d, pointer(kh), pointer(vh),
+        past, kvh, pointer(yr), win, ps, scale);
+      CheckUtf8(SameBits(pointer(yr), pointer(y32), rows * qw),
+        'reference halves = singles, case %', [i]);
+      for b := 0 to 3 do
+      begin
+        case b of
+          0, 1:
+            backend := fFast;
+          2:
+            backend := fExact;
+        else
+          backend := alone;
+        end;
+        fFast.TiledAttention := b <> 1;
+        try
+          runs := backend.DecodeRuns;
+          pre := backend.PrefillRuns;
+          backend.CausalAttention(pointer(q), rows, heads, d, pointer(kw),
+            pointer(vw), past, kvh, pointer(y32), win, ps, scale);
+          r32 := backend.DecodeRuns - runs;
+          p32 := backend.PrefillRuns - pre;
+          runs := backend.DecodeRuns;
+          pre := backend.PrefillRuns;
+          backend.CausalAttentionF16(pointer(q), rows, heads, d, pointer(kh),
+            pointer(vh), past, kvh, pointer(y16), win, ps, scale);
+          // the halves take the path of the singles (decode, prefill, rows)
+          CheckUtf8((backend.DecodeRuns - runs = r32) and
+            (backend.PrefillRuns - pre = p32), 'backend %: the same path, case %',
+            [b, i]);
+        finally
+          fFast.TiledAttention := true;
+        end;
+        CheckUtf8(SameBits(pointer(y16), pointer(y32), rows * qw),
+          'backend %: halves = singles, case %', [b, i]);
+        if b = 2 then
+          CheckUtf8(SameBits(pointer(y16), pointer(yr), rows * qw),
+            'exact halves = reference halves, case %', [i]);
+      end;
+    end;
+  finally
+    alone.Free;
+  end;
+end;
+
 procedure TTestInferFast.DeltaRuleMatchesReference;
 const
   // rows, key heads, value heads, key dim, value dim, tiled (1: llama.cpp's
@@ -2776,12 +3065,44 @@ begin
   end;
 end;
 
+type
+  /// computes one CausalAttentionF16 in a loop through a shared backend
+  TCausalF16Caller = class(TThread)
+  protected
+    fBackend: TInferBackend;
+    fQ: TSingleDynArray;
+    fK, fV: TWordDynArray;
+    fRows, fPast, fHeads, fKvHeads, fDim: integer;
+    procedure Execute; override;
+  public
+    Result: TSingleDynArray;
+    Mismatch: boolean;
+    Done: integer;
+    Expected: TSingleDynArray;
+  end;
+
+procedure TCausalF16Caller.Execute;
+var
+  i: integer;
+begin
+  SetLength(Result, fRows * fHeads * fDim);
+  for i := 1 to 30 do
+  begin
+    fBackend.CausalAttentionF16(pointer(fQ), fRows, fHeads, fDim, pointer(fK),
+      pointer(fV), fPast, fKvHeads, pointer(Result));
+    if not SameBits(pointer(Result), pointer(Expected), length(Result)) then
+      Mismatch := true;
+    inc(Done);
+  end;
+end;
+
 procedure TTestInferFast.ConcurrentCallersAreCorrect;
 var
   c: array[0..1] of TLinearCaller;
   a: array[0..1] of TAttentionCaller;
+  f: array[0..1] of TCausalF16Caller;
   i, j: PtrInt;
-  sc: TSingleDynArray;
+  sc, wide: TSingleDynArray;
   alone: TInferCpuFastBackend;
 begin
   // the expected bits: the fast arithmetic on one thread - a caller finding the
@@ -2849,6 +3170,44 @@ begin
   finally
     for i := 0 to 1 do
       a[i].Free;
+  end;
+  // halves under concurrency: a decode call and a prefill call share the
+  // backend - whoever finds the pool busy computes the same bits on its own
+  // thread (CausalRows with the chunks on its stack, no shared buffer)
+  alone := TInferCpuFastBackend.Create(1);
+  try
+    for i := 0 to 1 do
+    begin
+      f[i] := TCausalF16Caller.Create(true);
+      f[i].fBackend := fFast;
+      f[i].fRows := 1 + i * 39;
+      f[i].fPast := 3000 - i * 2400;
+      f[i].fHeads := 8;
+      f[i].fKvHeads := 2;
+      f[i].fDim := 64;
+      Fill(f[i].fQ, f[i].fRows * 512, 900 + i, 2);
+      Fill(sc, (f[i].fPast + f[i].fRows) * 128, 910 + i, 2);
+      HalfCache(sc, 0, f[i].fK, wide);
+      Fill(sc, (f[i].fPast + f[i].fRows) * 128, 920 + i, 2);
+      HalfCache(sc, 0, f[i].fV, wide);
+      SetLength(f[i].Expected, f[i].fRows * 512);
+      alone.CausalAttentionF16(pointer(f[i].fQ), f[i].fRows, 8, 64,
+        pointer(f[i].fK), pointer(f[i].fV), f[i].fPast, 2, pointer(f[i].Expected));
+    end;
+  finally
+    alone.Free;
+  end;
+  try
+    for i := 0 to 1 do
+      {$ifdef HASTTHREADSTART} f[i].Start; {$else} f[i].Resume; {$endif}
+    for i := 0 to 1 do
+      f[i].WaitFor;
+    for i := 0 to 1 do
+      CheckUtf8(not f[i].Mismatch and (f[i].Done = 30) and (f[i].FatalException = nil),
+        'half attention caller % = one thread, every round done', [i]);
+  finally
+    for i := 0 to 1 do
+      f[i].Free;
   end;
 end;
 

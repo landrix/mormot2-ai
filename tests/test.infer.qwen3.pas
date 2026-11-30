@@ -85,7 +85,8 @@ type
     // instead of aCos
     procedure Qwen3Quantized(aType: TInferDType; aCos, aMaxAbs, aMargin: double;
       const aGguf: TFileName = ''; const aRefName: RawUtf8 = 'qwen3';
-      const aFolder: TFileName = ''; aToolCos: double = 0);
+      const aFolder: TFileName = ''; aToolCos: double = 0;
+      aKvF16: boolean = false; aToolMaxAbs: double = 0);
     /// the folder of Qwen2.5-0.5B-Instruct, '' (SKIP, or a failure with
     // LAI_REQUIRE_MODEL=1) when absent or in a 32-bit process
     function Qwen25Folder: TFileName;
@@ -174,6 +175,14 @@ type
     // after every length gives the bits of computing it again (Truncate where
     // Restorable, Reuse from scratch where not)
     procedure SlidingWindowCache;
+    /// the KV cache in halves (TDecoderModel.KvF16, backlog B22 2c): token by
+    // token = the full pass bit for bit, close to the singles, the format
+    // taken by an empty context and kept by a filled one, not taken on the
+    // reference backend, a value beyond the halves refused
+    procedure KvF16Cache;
+    /// Qwen3-0.6B Q8_0 with the KV cache in halves: the gate of Qwen3Q8 against
+    // the reference, and close to the same model with singles
+    procedure Qwen3Q8KvF16;
     /// D4: the layer kinds derived from config.json as transformers does, and
     // the settings refused
     procedure SlidingWindowConfig;
@@ -1226,7 +1235,8 @@ end;
 
 procedure TTestInferQwen3.Qwen3Quantized(aType: TInferDType; aCos, aMaxAbs,
   aMargin: double; const aGguf: TFileName; const aRefName: RawUtf8;
-  const aFolder: TFileName; aToolCos: double);
+  const aFolder: TFileName; aToolCos: double; aKvF16: boolean;
+  aToolMaxAbs: double);
 var
   dir, refdir: TFileName;
   ref: TInferRefSet;
@@ -1238,9 +1248,10 @@ var
   i, n, m, diff: PtrInt;
   prompt, mine: TIntegerDynArray;
   logits: TSingleDynArray;
-  cmp: TInferCompare;
-  margin, bound: double;
+  cmp, c16: TInferCompare;
+  margin, bound, maxabs: double;
   timer: TPrecisionTimer;
+  logits32: TSingleDynArray;
 begin
   dir := aFolder;
   if dir = '' then
@@ -1260,6 +1271,7 @@ begin
       model := NewDecoderModel(dir, fFast, aType);
     AddConsole(FormatString('% model loaded in %', [INFER_DTYPE_NAME[aType],
       timer.Stop]));
+    model.KvF16 := aKvF16;
     prompts := ref.Manifest^.A['prompts'];
     for i := 0 to prompts^.Count - 1 do
     begin
@@ -1271,8 +1283,39 @@ begin
       ctx := model.NewContext;
       try
         model.Forward(ctx, pointer(prompt), n, pointer(logits));
+        CheckUtf8(ctx.KvF16 = aKvF16, 'KV cache in halves: %', [aKvF16]);
       finally
         ctx.Free;
+      end;
+      if aKvF16 then
+      begin
+        // the same model with the cache in singles
+        SetLength(logits32, model.Config.VocabSize);
+        model.KvF16 := false;
+        ctx := model.NewContext;
+        try
+          model.Forward(ctx, pointer(prompt), n, pointer(logits32));
+        finally
+          ctx.Free;
+          model.KvF16 := true;
+        end;
+        c16 := InferCompare(pointer(logits), pointer(logits32),
+          model.Config.VocabSize, 1, 0);
+        AddConsole(FormatString('% KvF16 against singles: cos % maxabs %',
+          [p^.U['id'], c16.Cosine, c16.MaxAbs]));
+        // chat_tool is chaotic under the Q8_0 activations (see
+        // Qwen3Q8AgainstReference): measured 2026-11-30 cos 0.9990 / 0.85 on
+        // the i9 and 0.984 / 2.40 on the Snapdragon X, the other prompts
+        // 0.9993 .. 0.9998 / up to 0.84 - CUDA, without quantized
+        // activations, halves against singles 0.999997 on the same prompt
+        if p^.U['id'] = 'chat_tool' then
+          CheckUtf8((c16.Cosine >= 0.97) and (c16.MaxAbs <= 3.5),
+            '% halves close to singles: cos % maxabs %',
+            [p^.U['id'], c16.Cosine, c16.MaxAbs])
+        else
+          CheckUtf8((c16.Cosine >= 0.998) and (c16.MaxAbs <= 1.5),
+            '% halves close to singles: cos % maxabs %',
+            [p^.U['id'], c16.Cosine, c16.MaxAbs]);
       end;
       cmp := InferCompare(pointer(logits), ref.F32(p^.U['id'] + '.logits_last', m),
         model.Config.VocabSize, 1, 0);
@@ -1308,7 +1351,10 @@ begin
         bound := aToolCos;
       CheckUtf8(cmp.Cosine >= bound, '% % logits cosine %',
         [p^.U['id'], INFER_DTYPE_NAME[aType], cmp.Cosine]);
-      CheckUtf8(cmp.MaxAbs <= aMaxAbs, '% % logits max error %',
+      maxabs := aMaxAbs;
+      if (aToolMaxAbs > 0) and (p^.U['id'] = 'chat_tool') then
+        maxabs := aToolMaxAbs;
+      CheckUtf8(cmp.MaxAbs <= maxabs, '% % logits max error %',
         [p^.U['id'], INFER_DTYPE_NAME[aType], cmp.MaxAbs]);
       CheckUtf8((diff >= m) or (margin < aMargin),
         '% % greedy leaves the reference at step % where it was % sure',
@@ -1348,6 +1394,15 @@ begin
   // than 0.28 sure. A broken quantizer fails all three by far (shifted rows:
   // cosine 0.23, max error 24)
   Qwen3Quantized(idtQ8_0, 0.98, 3, 0.5);
+end;
+
+procedure TTestInferQwen3.Qwen3Q8KvF16;
+begin
+  // the bounds of Qwen3Q8AgainstReference except for chat_tool, the chaotic
+  // prompt of the Q8_0 activations: measured 2026-11-30 against the reference
+  // cos 0.993 / 1.59 on the i9 (singles: 0.989 / 2.10) and 0.964 / 3.81 on
+  // the Snapdragon X; the greedy tokens within the same margin
+  Qwen3Quantized(idtQ8_0, 0.98, 3, 0.5, '', 'qwen3', '', 0.95, true, 4.5);
 end;
 
 procedure TTestInferQwen3.Qwen3Q4AgainstReference;
@@ -2823,6 +2878,110 @@ begin
   end;
 end;
 
+procedure TTestInferQwen3.KvF16Cache;
+var
+  dir: TFileName;
+  ref: TInferRefSet;
+  model: TQwen3Model;
+  full, step, f32: TQwen3Context;
+  ids: PIntegerArray;
+  n, i, vocab, w: PtrInt;
+  all, one, all32: TSingleDynArray;
+  same, raised: boolean;
+  v: PSingleArray;
+  len: PtrInt;
+begin
+  dir := FindInferRefDir('tiny-qwen3');
+  if CheckFailed(dir <> '', 'tiny-qwen3 found') then
+    exit;
+  ref := TInferRefSet.CreateFromFolder(dir);
+  model := nil;
+  full := nil;
+  step := nil;
+  f32 := nil;
+  try
+    // the reference keeps singles: KvF16 is not taken where not announced
+    model := TQwen3Model.Create(dir, fCpu);
+    model.KvF16 := true;
+    ids := ref.I32('case2.ids', n);
+    vocab := model.Config.VocabSize;
+    SetLength(one, vocab);
+    full := model.NewContext;
+    model.Forward(full, ids, 3, pointer(one));
+    Check(not full.KvF16, 'the reference backend keeps singles');
+    FreeAndNil(full);
+    FreeAndNil(model);
+    model := TQwen3Model.Create(dir, fFast);
+    model.KvF16 := true;
+    full := model.NewContext;
+    step := model.NewContext;
+    SetLength(all, n * vocab);
+    model.Forward(full, ids, n, pointer(all), true);
+    Check(full.KvF16, 'the cache in halves');
+    // token by token: the earlier keys come from the cache, rounded as in the
+    // full pass - the same bits
+    same := true;
+    for i := 0 to n - 1 do
+    begin
+      model.Forward(step, @ids^[i], 1, pointer(one));
+      if not SameBits(pointer(one), @all[i * vocab], vocab) then
+        same := false;
+    end;
+    Check(same, 'halves: cached logits bit-identical to the full pass');
+    // against the cache in singles: close, not equal
+    model.KvF16 := false;
+    // a context holding tokens keeps its format
+    model.Forward(step, @ids^[0], 1, pointer(one));
+    Check(step.KvF16, 'a filled context keeps its halves');
+    f32 := model.NewContext;
+    SetLength(all32, n * vocab);
+    model.Forward(f32, ids, n, pointer(all32), true);
+    Check(not f32.KvF16, 'a new context takes singles');
+    CheckUtf8(RelError(pointer(all), pointer(all32), n * vocab) < 2e-2,
+      'halves within tolerance of singles: %',
+      [RelError(pointer(all), pointer(all32), n * vocab)]);
+    // Reset: the next Forward takes the setting again, in both directions
+    step.Reset;
+    model.Forward(step, ids, n, pointer(all), true);
+    Check(not step.KvF16 and SameBits(pointer(all), pointer(all32), n * vocab),
+      'after Reset: singles, the bits of a new context');
+    model.KvF16 := true;
+    f32.Reset;
+    model.Forward(f32, ids, n, pointer(all32), true);
+    Check(f32.KvF16, 'after Reset: halves');
+    // a value without a finite half fails the Forward and leaves the context
+    // as it was; the next one works again
+    v := model.Layers[0].V.Data;
+    CheckUtf8(model.Layers[0].V.DType = idtF32, 'tiny V weights as singles', []);
+    w := model.Config.Spec[0].KvHeads * model.Config.Spec[0].HeadDim *
+      model.Config.Hidden;
+    SetLength(one, w);
+    MoveFast(v^, pointer(one)^, w * SizeOf(single));
+    for i := 0 to w - 1 do
+      v^[i] := 1e9;
+    len := f32.Length;
+    raised := false;
+    try
+      model.Forward(f32, ids, 2, nil);
+    except
+      on e: EInferError do
+        raised := Pos('has no half float', e.Message) > 0;
+    end;
+    MoveFast(pointer(one)^, v^, w * SizeOf(single));
+    Check(raised, 'a value beyond the halves raises');
+    CheckEqual(f32.Length, len, 'the failed Forward left the cache');
+    SetLength(one, vocab);
+    model.Forward(f32, ids, 1, pointer(one));
+    CheckEqual(f32.Length, len + 1, 'and the next one works');
+  finally
+    f32.Free;
+    step.Free;
+    full.Free;
+    model.Free;
+    ref.Free;
+  end;
+end;
+
 procedure TTestInferQwen3.SlidingWindowCache;
 const
   // chunk sizes: one by one (the window moves at every few tokens), around the
@@ -2859,13 +3018,16 @@ begin
     ids := ref.I32('case1.ids', m);
     SetLength(branch, BRANCHED);
     MoveFast(ids^, branch[0], BRANCHED * SizeOf(integer));
-    for b := 0 to 1 do
+    // 2: the fast backend with the cache in halves - every comparison below
+    // within it (chunks, windows, branches) must hold bit for bit as well
+    for b := 0 to 2 do
     begin
       if b = 0 then
         backend := fCpu
       else
         backend := fFast;
       model := NewDecoderModel(dir, backend);
+      model.KvF16 := b = 2;
       ctx := nil;
       full := nil;
       try
@@ -2874,6 +3036,7 @@ begin
         full := model.NewContext;
         full.FullCache := true;
         FeedChunks(model, full, pointer(seq), n, [n], want);
+        CheckUtf8(full.KvF16 = (b = 2), 'backend %: the format of the cache', [b]);
         Check(full.CachedRows(1) >= n, 'FullCache: every row of a window layer');
         // the sliding cache in every chunk pattern: the same bits
         for p := 0 to high(PATTERNS) do

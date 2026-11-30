@@ -467,7 +467,11 @@ driver** behind the same `ILlmClient` seam:
   `TInferVulkanBackend` as the client's backend) or `TQwen3Cuda` - the same answers, the KV
   cache on the card (half floats by default: 16-32 % faster decoding at 16000 tokens of
   context on an RTX 5090; set `KvF16` false where floats are fed back step by step, as in a
-  speech model's talker, since the rounding then adds up).
+  speech model's talker, since the rounding then adds up). On the CPU,
+  `client.Model.KvF16 := true` keeps the cache of a new context in half floats too (off by
+  default, not with `Exact`: 40-66 % faster decoding at 8000-32000 tokens of context on an
+  i9-14900K and half the memory; the attention computes on the singles the halves stand for,
+  with the same bits on every path).
 
 **Vision:** `TLlmMessage.Images` carries attachments (`LlmImageMessage`/`LlmImageBase64`/
 `LlmImageUrl`); both wires serialise them (OpenAI `image_url` including base64 `data:` URIs,

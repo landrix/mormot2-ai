@@ -76,6 +76,10 @@ type
       keys, values: PSingleArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
       aWindow: PtrInt = 0; aSinks: PSingleArray = nil;
       aScale: double = 0); override;
+    procedure CausalAttentionF16(q: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
+      keys, values: PWordArray; aPast, aKvHeads: PtrInt; y: PSingleArray;
+      aWindow: PtrInt = 0; aSinks: PSingleArray = nil;
+      aScale: double = 0); override;
     procedure RmsNorm(x: PSingleArray; aRows, aCols: PtrInt; w: PSingleArray;
       aEps: double; y: PSingleArray); override;
     procedure SwiGlu(gate, up: PSingleArray; aCount: PtrInt;
@@ -83,7 +87,7 @@ type
     procedure GeluTanhGlu(gate, up: PSingleArray; aCount: PtrInt); override;
     procedure RunItems(const aJob: TOnInferItem; aCount: integer); override;
     procedure Rope(x: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
-      aCos, aSin: PSingleArray); override;
+      aCos, aSin: PSingleArray; aRotDim: PtrInt = 0); override;
     function Report(aTotal: Int64): RawUtf8;
   end;
 
@@ -186,6 +190,14 @@ begin
     aWindow, aSinks, aScale);
 end;
 
+procedure TTimedBackend.CausalAttentionF16(q: PSingleArray; aRows, aHeads,
+  aHeadDim: PtrInt; keys, values: PWordArray; aPast, aKvHeads: PtrInt;
+  y: PSingleArray; aWindow: PtrInt; aSinks: PSingleArray; aScale: double);
+begin
+  fInner.CausalAttentionF16(q, aRows, aHeads, aHeadDim, keys, values, aPast,
+    aKvHeads, y, aWindow, aSinks, aScale);
+end;
+
 procedure TTimedBackend.RmsNorm(x: PSingleArray; aRows, aCols: PtrInt;
   w: PSingleArray; aEps: double; y: PSingleArray);
 begin
@@ -215,10 +227,10 @@ begin
 end;
 
 procedure TTimedBackend.Rope(x: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
-  aCos, aSin: PSingleArray);
+  aCos, aSin: PSingleArray; aRotDim: PtrInt);
 begin
   Enter;
-  fInner.Rope(x, aRows, aHeads, aHeadDim, aCos, aSin);
+  fInner.Rope(x, aRows, aHeads, aHeadDim, aCos, aSin, aRotDim);
   Leave(ioRope);
 end;
 

@@ -30,8 +30,11 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
 Erledigt: 2a, CPU-Decode-Attention in Kacheln, 2d, CPU-Prefill-Attention in Kacheln, 2b,
-vektorisiertes Exp mit B21, und 2f, Kernel für vier Queries (`CHANGELOG.md`, Berichte „Langer
-Kontext 2a“, „2d“, „2b“ und „2f“ in `native-inference.md` mit allen Messungen). Prefill 8.000
+vektorisiertes Exp mit B21, 2f, Kernel für vier Queries, und 2c, KV-Cache in Halbfloats auf der
+CPU (`CHANGELOG.md`, Berichte „Langer Kontext 2a“, „2d“, „2b“, „2f“ und „2c“ in
+`native-inference.md` mit allen Messungen). Decode bei 8.000 / 32.000 Tokens Kontext mit
+`KvF16` auf dem i9 35,0 / 13,1 Tokens/s (F32 25,0 / 7,9); `KvF16` bleibt vorerst aus - die
+Vorgabe umzustellen ist eine Entscheidung des Nutzers. Prefill 8.000
 Tokens auf der CPU nach 2f: i9 20,0 s, M5 Pro 22,2 s (vor 2d 82 / 86 s); Decode bei 8.000
 Tokens Kontext i9 25,1 Tokens/s.
 Ausgangsmessung (RTX-Rechner, Qwen3-0.6B Q8_0): CPU-Decode bei 8.000 Tokens Kontext nach 2a
@@ -39,9 +42,6 @@ Ausgangsmessung (RTX-Rechner, Qwen3-0.6B Q8_0): CPU-Decode bei 8.000 Tokens Kont
 Prefill 8.000 Tokens auf der CPU 80 s (Attention 89 %); GPUs bei rund 60 % der Bandbreite
 (CUDA 188 Tokens/s bei 32.000). Offene Schnitte in dieser Reihenfolge:
 
-- *2c - F16-KV-Cache auf der CPU:* halbiert Speicher und Lesemenge; berührt `Slide`, das
-  Anhängen, `Grow`, `CachedRows` und die Kerne (F16C im AVX2-Dispatch schon geprüft, NEON
-  `fcvtl`); Vorgabe aus, `Exact` immer F32, Umstellung nur mit Messung.
 - *2e - GPU-Reste:* CUDA `SPLIT_KEYS` 64 bei Blöcken von 128 Threads lässt im Score-Teil die
   halbe Breite leer (Knick 4.000-8.000 Schlüssel bei 0,81 TB/s) - zuerst `SPLIT_KEYS` 128 und
   `SPLIT_GROUPS` sondieren (Attention plus Merge), dann ein Kernel „ein Warp je

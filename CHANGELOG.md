@@ -9,6 +9,18 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-11
 
+- **2026-11-30 - B22 (long context) 2c: KV cache in half floats on the CPU.**
+  `TDecoderModel.KvF16` (off by default) keeps the keys and values of a CPU context as IEEE
+  halves: half the memory and half the reading of a long context. The paths widen the halves
+  (per tile in the prefill, in 16 KB stack chunks elsewhere) and call the unchanged float
+  kernels, so `CausalAttentionF16` gives the bits of `CausalAttention` over the singles the
+  halves stand for on every path; `Exact` keeps singles. New NEON/AVX2 conversions
+  `InferHalfRowsToF32` and `InferF32ToHalfRow` (round to nearest even, a value without a finite
+  half fails the Forward with EInferError). Qwen3-0.6B Q8_0 CPU decode at 8,000 / 32,000 tokens
+  of context: i9-14900K 25.0 -> 35.0 / 7.9 -> 13.1 tokens/s, M5 Pro 48 -> 58 / 8.5-15.9 -> 20.4;
+  prefill of 32,000 tokens 278 -> 228 s and 390 -> 272 s; KV memory allocated after that
+  prefill 8,750 -> 4,375 MiB. The format is taken by an empty context. `embed-bench` builds again (Rope signature).
+  Runs: RTX (i9-14900K, Windows x64) FPC and Delphi 13 1 / 20,992 each, Delphi 7 1 / 9,163 (each the BPE check for vocab.json and merges.txt, which were missing from the RTX test data; copied, the BPE suite then 0 / 281 with all three compilers); Mac M5 Pro Fast 0 / 2,683, Qwen3 KvF16 tests 0 / 794; Snapdragon X Fast 0 / 2,685, GGUF 0 / 277, Qwen3 0 / 4,642, Qwen35 0 / 1,950, LlmNative 0 / 299.
 - **2026-11-23 - B22 (long context) 2f: four-query kernels in the CPU prefill attention.**
   `InferDotsF32x4` and `InferAxpyRowsF32x4` (NEON and AVX2) take four queries through a pointer
   table: each key or value chunk is loaded once for the four, the outputs of the value sum stay

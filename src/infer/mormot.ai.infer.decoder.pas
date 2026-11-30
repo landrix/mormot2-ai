@@ -89,6 +89,7 @@ uses
   mormot.ai.infer.loader.gguf,
   mormot.ai.infer.backend,
   mormot.ai.infer.backend.cpu,
+  mormot.ai.infer.kernels, // InferF32ToHalfRow
   mormot.ai.infer.sampler; // InferArgMax
 
 type
@@ -415,6 +416,11 @@ type
     fOwner: integer; // serial of the model whose keys and values are cached
     fFullCache: boolean;
     fKeys, fValues: array of TSingleDynArray; // per layer [rows, kvWidth]
+    // the same as IEEE halves when fKvF16 - one of the two sets is in use
+    fKeysH, fValuesH: array of TWordDynArray;
+    // the cache holds halves: TDecoderModel.KvF16 when the rows were laid
+    // out, or the format of a device context (TQwen3Cuda.KvF16 ...)
+    fKvF16: boolean;
     // per layer: the sliding window (0: none, or kept in full) and the
     // position of row 0 of fKeys / fValues (0 without a window)
     fWindow, fBase: array of PtrInt;
@@ -508,6 +514,11 @@ type
     // empty context; false by default
     property FullCache: boolean
       read fFullCache write SetFullCache;
+    /// true when the KV cache holds IEEE halves: on the CPU TDecoderModel.KvF16
+    // as the rows were laid out (where the backend supports it), on a device
+    // the KvF16 of the device when its cache was allocated
+    property KvF16: boolean
+      read fKvF16;
     /// a dmDeltaNet context keeps its states before every token of this id
     // it is fed (TDecoderModel.Forward splits its rows there): the restore
     // points - -1 (the default) for none
@@ -549,6 +560,7 @@ type
   protected
     fSerial: integer; // unique per instance: an address may be reused after Free
     fDevice: TDecoderDevice;
+    fKvF16: boolean;
     fConfig: TDecoderConfig;
     fFile: TSafeTensorsFile; // Create: a Hugging Face folder
     fGguf: TGgufFile; // CreateFromGguf: one llama.cpp file
@@ -787,7 +799,8 @@ type
     // - the rows are copied before the computation: the caller may reuse
     // aEmbeds at once
     // - a loop that feeds floats back (a speech model's talker) adds up
-    // rounding: on a GPU device, keep its KV cache in floats (KvF16 false)
+    // rounding: keep its KV cache in floats (KvF16 false - on the CPU the
+    // default, on a GPU device not)
     // - aNormed <> nil receives the last row after the final RMSNorm
     // ([Hidden]): what the head multiplies, for a model that feeds it on
     // (a talker's code predictor) or applies a head of its own - on a device
@@ -867,6 +880,23 @@ type
     /// the backend the model computes with (not owned)
     property Backend: TInferBackend
       read fBackend;
+    /// keep the KV cache of a CPU context in IEEE halves (false by default):
+    // half the memory and half the reading of a long context, the keys and
+    // values rounded to nearest even - the attention then computes on the
+    // singles the halves stand for, with the same bits on every path
+    // - only where the backend announces it (Supports(ioCausalAttention,
+    // idtF16): not an Exact one), else singles; TDecoderContext.KvF16 tells
+    // - an empty context takes the setting at its next Forward, one holding
+    // tokens keeps its format (Reset to change it)
+    // - a key or value without a finite half (NaN, infinity, 65520 or more)
+    // fails the Forward with EInferError rather than computing with infinity -
+    // as any exception in the layers (see Forward: Length as at the start of
+    // the part that failed; a sliding window may have moved on, in that layer
+    // too - Restorable tells)
+    // - a device has a KvF16 of its own (TQwen3Cuda, TQwen3Vulkan: true by
+    // default), this one is for the CPU only
+    property KvF16: boolean
+      read fKvF16 write fKvF16;
     /// the type of the layer matrices: idtF32, idtQ8_0 or idtQ4_0 (for a GGUF
     // file: the type of the first attention matrix)
     property Weights: TInferDType
@@ -1234,9 +1264,17 @@ end;
 function TDecoderContext.CachedRows(aLayer: PtrInt): PtrInt;
 begin
   result := 0;
-  if (aLayer >= 0) and (aLayer <= high(fKeys)) and (aLayer <= high(fKvW)) and
-     (fKvW[aLayer] > 0) then
-    result := system.length(fKeys[aLayer]) div fKvW[aLayer];
+  // both buffers: a failed SetLength may have grown only the keys
+  if (aLayer >= 0) and (aLayer <= high(fKvW)) and (fKvW[aLayer] > 0) then
+    if fKvF16 then
+    begin
+      if (aLayer <= high(fKeysH)) and (aLayer <= high(fValuesH)) then
+        result := MinPtrInt(system.length(fKeysH[aLayer]),
+          system.length(fValuesH[aLayer])) div fKvW[aLayer];
+    end
+    else if (aLayer <= high(fKeys)) and (aLayer <= high(fValues)) then
+      result := MinPtrInt(system.length(fKeys[aLayer]),
+        system.length(fValues[aLayer])) div fKvW[aLayer];
 end;
 
 function TDecoderContext.CachedBase(aLayer: PtrInt): PtrInt;
@@ -2305,7 +2343,8 @@ end;
 
 procedure TDecoderModel.Grow(aCtx: TDecoderContext; aTokens, aNew: PtrInt);
 var
-  i, cap: PtrInt;
+  i, cap, elem: PtrInt;
+  f16: boolean;
 begin
   // the cache belongs to one model: a context holding another model's
   // sequence is refused (same shape or not), an empty one is taken over
@@ -2316,19 +2355,34 @@ begin
         [self]);
     aCtx.fOwner := fSerial;
   end;
+  // the format of the cache: an empty context takes KvF16 where the backend
+  // computes on halves, one holding tokens keeps its own
+  f16 := fKvF16 and fBackend.Supports(ioCausalAttention, idtF16);
   if not SameWidths(aCtx, fConfig) or (aCtx.fLayers <> fConfig.Layers) or
-     (length(aCtx.fWindow) <> fConfig.Layers) then
+     (length(aCtx.fWindow) <> fConfig.Layers) or
+     ((aCtx.fLength = 0) and (aCtx.fKvF16 <> f16)) then
   begin
     // the shape is only taken once its arrays are there: a failed SetLength
-    // leaves a context that tries again
+    // leaves a context that tries again (fKvW is taken last)
     aCtx.fCapacity := 0;
+    aCtx.fKvW := nil;
     aCtx.fKeys := nil; // a sliding window layer may become a full one
     aCtx.fValues := nil;
-    SetLength(aCtx.fKeys, fConfig.Layers);
-    SetLength(aCtx.fValues, fConfig.Layers);
+    aCtx.fKeysH := nil;
+    aCtx.fValuesH := nil;
+    aCtx.fKvF16 := f16;
+    if f16 then
+    begin
+      SetLength(aCtx.fKeysH, fConfig.Layers);
+      SetLength(aCtx.fValuesH, fConfig.Layers);
+    end
+    else
+    begin
+      SetLength(aCtx.fKeys, fConfig.Layers);
+      SetLength(aCtx.fValues, fConfig.Layers);
+    end;
     SetLength(aCtx.fWindow, fConfig.Layers);
     SetLength(aCtx.fBase, fConfig.Layers);
-    aCtx.fKvW := nil; // taken last: a failed SetLength tries again
     for i := 0 to fConfig.Layers - 1 do
     begin
       aCtx.fBase[i] := 0;
@@ -2353,8 +2407,16 @@ begin
           EInferError.RaiseUtf8('%.Forward: context holds other windows', [self]);
         aCtx.fWindow[i] := fConfig.Spec[i].Window;
         aCtx.fBase[i] := 0;
-        aCtx.fKeys[i] := nil;
-        aCtx.fValues[i] := nil;
+        if aCtx.fKvF16 then
+        begin
+          aCtx.fKeysH[i] := nil;
+          aCtx.fValuesH[i] := nil;
+        end
+        else
+        begin
+          aCtx.fKeys[i] := nil;
+          aCtx.fValues[i] := nil;
+        end;
         aCtx.fCapacity := 0; // a full layer again: sized by the loop below
       end;
   if aTokens > aCtx.fCapacity then
@@ -2369,16 +2431,25 @@ begin
     if cap > fConfig.MaxPositions then
       cap := fConfig.MaxPositions;
     // the byte size must fit PtrInt (a 32-bit process): SetLength would wrap
-    if cap > (High(PtrInt) div SizeOf(single)) div MaxPtrInt(fMaxKvw, 1) then
+    elem := SizeOf(single);
+    if aCtx.fKvF16 then
+      elem := SizeOf(word);
+    if cap > (High(PtrInt) div elem) div MaxPtrInt(fMaxKvw, 1) then
       EInferError.RaiseUtf8('%.Forward: a KV cache of % tokens is too large for ' +
         'this process', [self, cap]);
     // a sliding window layer sizes its own rows (Slide)
     for i := 0 to fConfig.Layers - 1 do
       if aCtx.fWindow[i] = 0 then
-      begin
-        SetLength(aCtx.fKeys[i], cap * aCtx.fKvW[i]);
-        SetLength(aCtx.fValues[i], cap * aCtx.fKvW[i]);
-      end;
+        if aCtx.fKvF16 then
+        begin
+          SetLength(aCtx.fKeysH[i], cap * aCtx.fKvW[i]);
+          SetLength(aCtx.fValuesH[i], cap * aCtx.fKvW[i]);
+        end
+        else
+        begin
+          SetLength(aCtx.fKeys[i], cap * aCtx.fKvW[i]);
+          SetLength(aCtx.fValues[i], cap * aCtx.fKvW[i]);
+        end;
     SetLength(aCtx.fIds, cap);
     aCtx.fCapacity := cap;
   end;
@@ -2464,13 +2535,28 @@ end;
 
 procedure TDecoderModel.Slide(aCtx: TDecoderContext; aLayer, aPast, aRows: PtrInt);
 var
-  w, base, first, keep, need, rows, cap, kvw: PtrInt;
+  w, base, first, keep, need, rows, cap, kvw, elem: PtrInt;
+  k, v: PAnsiChar;
 begin
   w := aCtx.fWindow[aLayer];
   kvw := aCtx.fKvW[aLayer];
   base := aCtx.fBase[aLayer];
   // both buffers: a failed SetLength may have grown only the keys
-  rows := MinPtrInt(length(aCtx.fKeys[aLayer]), length(aCtx.fValues[aLayer])) div kvw;
+  if aCtx.fKvF16 then
+  begin
+    elem := SizeOf(word);
+    rows := MinPtrInt(length(aCtx.fKeysH[aLayer]), length(aCtx.fValuesH[aLayer]));
+    k := pointer(aCtx.fKeysH[aLayer]);
+    v := pointer(aCtx.fValuesH[aLayer]);
+  end
+  else
+  begin
+    elem := SizeOf(single);
+    rows := MinPtrInt(length(aCtx.fKeys[aLayer]), length(aCtx.fValues[aLayer]));
+    k := pointer(aCtx.fKeys[aLayer]);
+    v := pointer(aCtx.fValues[aLayer]);
+  end;
+  rows := rows div kvw;
   // the new rows fit behind the kept ones - unless a large prefill left far
   // more rows than decoding needs: then they shrink back now
   if (aPast + aRows - base <= rows) and ((rows <= 4 * w) or (aRows > w)) then
@@ -2484,10 +2570,8 @@ begin
   keep := aPast - first;
   if (first > base) and (keep > 0) then
   begin
-    MoveFast(aCtx.fKeys[aLayer][(first - base) * kvw], aCtx.fKeys[aLayer][0],
-      keep * kvw * SizeOf(single));
-    MoveFast(aCtx.fValues[aLayer][(first - base) * kvw], aCtx.fValues[aLayer][0],
-      keep * kvw * SizeOf(single));
+    MoveFast(k[(first - base) * kvw * elem], k^, keep * kvw * elem);
+    MoveFast(v[(first - base) * kvw * elem], v^, keep * kvw * elem);
   end;
   aCtx.fBase[aLayer] := first;
   need := keep + aRows;
@@ -2505,11 +2589,19 @@ begin
       cap := fConfig.MaxPositions;
     if cap < need then
       cap := need;
-    if cap > (High(PtrInt) div SizeOf(single)) div kvw then
+    if cap > (High(PtrInt) div elem) div kvw then
       EInferError.RaiseUtf8('%.Forward: a KV cache of % tokens is too large for ' +
         'this process', [self, cap]);
-    SetLength(aCtx.fKeys[aLayer], cap * kvw);
-    SetLength(aCtx.fValues[aLayer], cap * kvw);
+    if aCtx.fKvF16 then
+    begin
+      SetLength(aCtx.fKeysH[aLayer], cap * kvw);
+      SetLength(aCtx.fValuesH[aLayer], cap * kvw);
+    end
+    else
+    begin
+      SetLength(aCtx.fKeys[aLayer], cap * kvw);
+      SetLength(aCtx.fValues[aLayer], cap * kvw);
+    end;
   end;
 end;
 
@@ -2584,11 +2676,18 @@ begin
   // the reference backend computes in double; a fast one splits by head and
   // row block - the cache rows start at the base position of the layer, a
   // sliding window masks the older ones (they may be gone)
-  fBackend.CausalAttention(pointer(aCtx.fQ), aRows, fConfig.Heads,
-    fConfig.Spec[aLayer].HeadDim, pointer(aCtx.fKeys[aLayer]),
-    pointer(aCtx.fValues[aLayer]), aCtx.fLength - aCtx.fBase[aLayer],
-    fConfig.Spec[aLayer].KvHeads, pointer(aCtx.fAttn), fConfig.Spec[aLayer].Window,
-    fLayer[aLayer].Sinks, fConfig.AttentionScale);
+  if aCtx.fKvF16 then
+    fBackend.CausalAttentionF16(pointer(aCtx.fQ), aRows, fConfig.Heads,
+      fConfig.Spec[aLayer].HeadDim, pointer(aCtx.fKeysH[aLayer]),
+      pointer(aCtx.fValuesH[aLayer]), aCtx.fLength - aCtx.fBase[aLayer],
+      fConfig.Spec[aLayer].KvHeads, pointer(aCtx.fAttn), fConfig.Spec[aLayer].Window,
+      fLayer[aLayer].Sinks, fConfig.AttentionScale)
+  else
+    fBackend.CausalAttention(pointer(aCtx.fQ), aRows, fConfig.Heads,
+      fConfig.Spec[aLayer].HeadDim, pointer(aCtx.fKeys[aLayer]),
+      pointer(aCtx.fValues[aLayer]), aCtx.fLength - aCtx.fBase[aLayer],
+      fConfig.Spec[aLayer].KvHeads, pointer(aCtx.fAttn), fConfig.Spec[aLayer].Window,
+      fLayer[aLayer].Sinks, fConfig.AttentionScale);
 end;
 
 /// a[i] := a[i] * sigmoid(gate[i]), the sigmoid rounded to single before the
@@ -2625,7 +2724,7 @@ end;
 procedure TDecoderModel.AttentionBlock(aCtx: TDecoderContext;
   aLayer, aRows, aPast: PtrInt; const aOnState: TOnDecoderState);
 var
-  n, h, hd, kvh, qw, kvw, r, rot: PtrInt;
+  n, h, hd, kvh, qw, kvw, r, rot, i: PtrInt;
   ly: ^TDecoderLayer;
   sp: ^TDecoderLayerSpec;
   cs, sn: PSingleArray;
@@ -2685,10 +2784,30 @@ begin
   end;
   if aCtx.fWindow[aLayer] > 0 then
     Slide(aCtx, aLayer, aPast, n);
-  MoveFast(pointer(aCtx.fK)^, aCtx.fKeys[aLayer][(aPast - aCtx.fBase[aLayer]) * kvw],
-    n * kvw * SizeOf(single));
-  MoveFast(pointer(aCtx.fV)^, aCtx.fValues[aLayer][(aPast - aCtx.fBase[aLayer]) * kvw],
-    n * kvw * SizeOf(single));
+  if aCtx.fKvF16 then
+  begin
+    // rounded to nearest even; a value without a finite half fails here,
+    // before any attention computes with infinity
+    i := InferF32ToHalfRow(pointer(aCtx.fK), n * kvw,
+      @aCtx.fKeysH[aLayer][(aPast - aCtx.fBase[aLayer]) * kvw]);
+    if i <> 0 then
+      EInferError.RaiseUtf8('%.Forward: layer %, position %: a key (bits %) ' +
+        'has no half float (KvF16)', [self, aLayer, aPast + (i - 1) div kvw,
+        PCardinalArray(aCtx.fK)^[i - 1]]);
+    i := InferF32ToHalfRow(pointer(aCtx.fV), n * kvw,
+      @aCtx.fValuesH[aLayer][(aPast - aCtx.fBase[aLayer]) * kvw]);
+    if i <> 0 then
+      EInferError.RaiseUtf8('%.Forward: layer %, position %: a value (bits %) ' +
+        'has no half float (KvF16)', [self, aLayer, aPast + (i - 1) div kvw,
+        PCardinalArray(aCtx.fV)^[i - 1]]);
+  end
+  else
+  begin
+    MoveFast(pointer(aCtx.fK)^, aCtx.fKeys[aLayer][(aPast - aCtx.fBase[aLayer]) * kvw],
+      n * kvw * SizeOf(single));
+    MoveFast(pointer(aCtx.fV)^, aCtx.fValues[aLayer][(aPast - aCtx.fBase[aLayer]) * kvw],
+      n * kvw * SizeOf(single));
+  end;
   Attention(aCtx, aLayer, n);
   if sp^.OutputGate then
     GateBySigmoid(pointer(aCtx.fAttn), pointer(aCtx.fGateQ), n * qw);

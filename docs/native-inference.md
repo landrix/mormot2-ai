@@ -1820,6 +1820,79 @@ Think-Id, auf Vulkan kein K-Bias und immer die Head-Norm, auf CUDA kein Bias und
 Head-Norm) - alle scheitern. Review: Claude-Finder und Codex ohne Befund; der Finder vermisste den Test
 für leere Argumente (`{}`), jetzt da.
 
+**Langer Kontext 2c: KV-Cache in Halbfloats auf der CPU (2026-11-30).** Anlass: Abschluss
+Inferenz, Punkt 2 (Konzept mit Fable- und Codex-Review, Backlog B22 2c). Der Decode bei langem
+Kontext war bandbreitengebunden: bei 8.000 Tokens liest Qwen3-0.6B je Token rund 1,8 GB K und V.
+
+- *Schalter:* `TDecoderModel.KvF16` (Vorgabe aus), `TDecoderContext.KvF16` sagt, was der Kontext
+  hält (das Feld ist aus den CUDA- und Vulkan-Kontexten in die Basisklasse gewandert; deren
+  `KvF16` am Gerät, Vorgabe an, bleibt davon getrennt). Ein leerer Kontext übernimmt die
+  Einstellung beim nächsten `Forward`, einer mit Tokens behält sein Format (`Reset` zum
+  Wechseln). Nur wo das Backend es ankündigt: `Supports(ioCausalAttention, idtF16)` ist im
+  Fast-Backend `not Exact`, in der Referenz false - `Exact` behält F32, wie im Backlog
+  festgelegt. `CausalAttentionF16` gibt es trotzdem in beiden (ein Cache, der vor dem
+  Einschalten von `Exact` in Halbfloats geschrieben wurde, rechnet im double-Pfad über
+  `INFER_HALF`, bitgleich zur Referenz).
+- *Rechnung:* kein neuer Rechenkernel. Die Pfade weiten Halbfloats auf und rufen die
+  bestehenden F32-Kernel - Aufweiten ist exakt, also gibt `CausalAttentionF16` die Bits von
+  `CausalAttention` über die Singles, für die die Halbfloats stehen, auf jedem Pfad. Prefill:
+  die Schlüssel einer Kachel einmal je Kachel, die Werte einmal je Kachelindex über die
+  Spanne der Zeilen (höchstens 128 + 15 Schlüssel), in den Scratch je Worker. Decode, Zeilenpfad
+  und „Pool besetzt“: in Stücken von 16 KB auf dem Stack (L1), im Decode einmal für die
+  Query-Köpfe eines KV-Kopfs, im Zeilenpfad je Kopf - kein geteilter Puffer, auch der zweite Aufrufer bei besetztem Pool braucht keinen.
+  Dots sind je Schlüssel unabhängig, Axpy läuft in Schlüsselreihenfolge in dieselbe Teilsumme:
+  das Stückeln ändert kein Bit. Ein Kopf über 4.096 nimmt eine Zeile aus dem Heap.
+- *Kernel (`mormot.ai.infer.kernels`):* `InferHalfRowsToF32` (NEON `fcvtl`/`fcvtl2`, AVX2
+  `vcvtph2ps` als Bytes) und `InferF32ToHalfRow` (zuerst die Bereichsprüfung auf den Bits,
+  |x| < 65520, dann NEON `fcvtn` bzw. AVX2 `vcvtps2ph` mit Immediate 0 - zum nächsten geraden
+  Wert wie `InferSingleToHalf`). Ein Block außerhalb des Bereichs bricht vor der Wandlung ab,
+  auf beiden Architekturen: Delphi maskiert den Überlauf in MXCSR nicht, FPC setzt auf aarch64
+  Traps in FPCR - die erste Fassung wandelte auf NEON trotzdem und stürzte auf dem M5 Pro am
+  signalisierenden NaN des Tests ab (Fable hatte es vermutet).
+- *Anhängen:* `InferF32ToHalfRow` statt `MoveFast`. Ein Schlüssel oder Wert ohne endlichen
+  Halbfloat (NaN, unendlich, 65520 und mehr) bricht `Forward` mit `EInferError` ab (Schicht,
+  Position, Bits) statt mit Unendlich zu rechnen - der Cache hält nur endliche Halbfloats,
+  deshalb braucht das Aufweiten keinen NaN-Fall. Wie bei jeder Ausnahme in den Schichten steht
+  `Length` danach am Anfang des Teils, der scheiterte (siehe `Forward`: mit Restore-Punkten
+  rechnet ein Aufruf in Teilen); ein Gleitfenster kann weitergerückt sein, auch in der
+  scheiternden Schicht (`Slide` läuft vor dem Einengen) - `Restorable` sagt es.
+- *Gemessen (`llm-bench`, `LAI_KV_F16=1`, Qwen3-0.6B Q8_0 CPU, zweimal im Wechsel, F32 → F16):*
+  i9-14900K Decode 61,6 → 68,0 / 25,0 → 35,0 / 7,9 → 13,1 Tokens/s bei 1.000 / 8.000 /
+  32.000 Tokens Kontext, Prefill 1,24 → 1,22 / 20,0 → 18,8 / 278 → 228 s, KV-Speicher nach
+  einem Prefill von 32.000 Tokens (`Grow` legt 40.000 Zeilen an) 8.750 → 4.375 MiB. M5 Pro Decode 110 → 121 / 48 → 58 / 8,5-15,9 → 20,4
+  Tokens/s, Prefill 32.000 Tokens 390 → 272 s. Die Vorgabe bleibt aus (Umstellung nur mit
+  Entscheidung).
+- *Genauigkeit:* CPU-F16 gegen CPU-F32, letzte Logits, Kosinus 0,9993 bis 0,9998 auf sechs
+  Prompts; `chat_tool` (193 Tokens) 0,9990 auf dem i9, 0,984 auf ARM. Eine Sonde mit CUDA auf
+  demselben Prompt: CUDA-F16 gegen CUDA-F32 0,999997 - F16 selbst kostet fast nichts, die CPU
+  verstärkt jede Störung über die Q8_0-Aktivierungen (eine umkippende int8-Rundung in der
+  nächsten Schicht, wie bei `Qwen3Q8AgainstReference` beschrieben). Auf dem i9 liegt `chat_tool`
+  mit F16 sogar näher an der Referenz (0,993 statt 0,989). `Qwen3Q8KvF16` hält die Grenzen von
+  Q8_0 bis auf `chat_tool` (Kosinus 0,95, Maximalfehler 4,5; ARM gemessen 0,964 / 3,81).
+- *Tests:* `HalfConversions` (alle 63.488 endlichen Halbfloats aufgeweitet; Zeilen beliebiger
+  Breite mit Polster und Wächter; Einengen gleich `InferSingleToHalf` für jeden Halbfloat, die
+  Mittelpunkte zwischen Nachbarn und ein ulp daneben; der erste Wert außerhalb wird überall
+  gefunden), `CausalAttentionF16MatchesF32` (22 Fälle: Decode, Prefill, Zeilen, Exact, Referenz,
+  ein Backend ohne Pool; Köpfe 8 bis 4112; dieselbe Pfadwahl wie F32; die ungesehenen Zeilen
+  eines Fensters halten ein signalisierendes NaN und werden nie aufgeweitet), ein zweiter
+  Aufrufer mit `CausalAttentionF16` bei besetztem Pool, `KvF16Cache` (Token für Token = ganzer
+  Durchlauf bitgleich, Formatübernahme und -erhalt, kein F16 auf der Referenz, ein Wert über dem
+  Bereich wird abgewiesen und der nächste `Forward` geht), `SlidingWindowCache` zusätzlich mit
+  Fast-Backend und `KvF16` (alle Vergleiche bitgleich), `Qwen3Q8KvF16`.
+- *Gegenprobe (Snapdragon X):* `fcvtl2` durch `fcvtl` ersetzt (63 / 1.639), Wertespanne im
+  Prefill eine Zeile zu kurz (16 / 201), `Slide` verschiebt ab einer Zeile zu früh (132 / 745),
+  Einengen kippt ein Bit (6 / 1.438); echt 0.
+- *Review:* Konzept von Fable und Codex (umgesetzt: Stack-Stücke statt Scratch-Vertrag außerhalb
+  des Prefill, Ablehnung beim Anhängen statt Unendlich, Vektor-Kernel für das Einengen,
+  `Exact` bleibt F32, die Timing-Wrapper der Demos, Tests für den zweiten Aufrufer und die
+  Formatwechsel). Code: Fable (nur Kleinigkeiten, darunter der NEON-Trap), Codex (umgesetzt:
+  negative Längen, Bits statt Single in der Fehlermeldung, Abbruch vor `fcvtn`, Stack-Puffer nur
+  auf dem F16-Pfad, Köpfe über 4.096, `CachedRows` als Minimum beider Längen, Testgrenze nur für
+  `chat_tool`; dokumentiert statt geändert: ein abgebrochenes `Forward` kann Fenster früherer
+  Schichten weitergerückt haben - das gilt für jede Ausnahme in den Schichten).
+- *Nebenbei:* `embed-bench` baute nicht mehr (die `Rope`-Signatur mit `aRotDim` fehlte).
+- *Läufe:* RTX (i9-14900K, Windows x64) FPC und Delphi 13 je 1 / 20.992, Delphi 7 1 / 9.163 (je die BPE-Prüfung „vocab.json und merges.txt“: die beiden Dateien fehlten in den Testdaten der RTX; nachkopiert, BPE-Suite mit allen drei Compilern 0 / 281); Mac M5 Pro Fast 0 / 2.683, Qwen3 (KvF16-Tests) 0 / 794; Snapdragon X Fast 0 / 2.685, GGUF 0 / 277, Qwen3 0 / 4.642, Qwen35 0 / 1.950, LlmNative 0 / 299.
+
 **Langer Kontext 2f: Kernel für vier Queries in der CPU-Prefill-Attention (2026-11-23).**
 Anlass: Abschluss Inferenz, Punkt 2 (Konzept mit Fable-Review, Backlog B22 2f). Nach 2d und 2b
 hingen die Kacheln an den Zeilen-Kerneln: `InferDotsF32` lud die Schlüsselzeile für jede Query
