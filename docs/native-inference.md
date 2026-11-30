@@ -1820,6 +1820,99 @@ Think-Id, auf Vulkan kein K-Bias und immer die Head-Norm, auf CUDA kein Bias und
 Head-Norm) - alle scheitern. Review: Claude-Finder und Codex ohne Befund; der Finder vermisste den Test
 für leere Argumente (`{}`), jetzt da.
 
+**Langer Kontext 2e: GPU-Decode-Attention (2026-11-30).** Anlass: Abschluss Inferenz, Punkt 2
+(Konzept mit Fable- und Codex-Review, Backlog B22 2e). Ausgangspunkt war die Vermutung aus dem
+Backlog, CUDA lasse bei `SPLIT_KEYS` 64 und Blöcken von 128 Threads die halbe Kachel leer.
+
+- *Sondierung (RTX 5090, Qwen3-0.6B Q8_0, F16-KV-Cache, Decode 256 Tokens):* `SplitKeys` 128/256
+  und `SplitGroups` 1024/4096 änderten bei 8.000 und 32.000 Schlüsseln nichts über ±2 % - die
+  Halbkachel-These ist (bei 8.000, wo sie greifen müsste) widerlegt. F32-KV halbiert die
+  Decode-Rate bei 32.000 Schlüsseln (190 → 106 Tokens/s): `attention` ist speichergebunden,
+  aber mit schlechtem Zugriff - Thread t liest die ganze Schlüsselzeile t, benachbarte Threads
+  2 KB auseinander. Ein Prototyp von `attention` mit 2 statt 8 Query-Slots (43 statt 107
+  Register, 3 statt 16 KB Shared Memory, Fable-Vorschlag) brachte nichts (+1 % kurz, −7 % bei
+  32.000). Ein Port von `attndec.comp` (ein Warp je Schlüsselbereich, Zeilen über den Warp
+  gelesen) gewann bei 32.000 Schlüsseln 14 %, verlor aber bei 1.000-4.000 bis 13 %: feste
+  Kosten von rund 10 µs je Schicht, zum großen Teil im Merge über 256 Bereiche
+  (ein `expf` je Bereich und Ausgabedimension).
+- *Änderung CUDA (`tools/cuda/ops.cu`, `mormot.ai.infer.model.qwen3.cuda`):*
+  - Neue Kernel `attndec`/`attndec16`: ein Warp je Block, 2 Queries (`DECQ`), 4 Schlüssel je
+    Durchlauf mit vorgezogenen Loads (`DECU`; 8 war langsamer), Score als
+    xor-Butterfly über den Warp (in allen Lanes bitgleich, daher ein warp-einheitlicher Zweig:
+    ein `exp` je Schlüssel, solange das Maximum nicht wächst). Kopfdimension bis 128.
+  - `attnmerge` neu: Maximum und Nenner per Blockreduktion, die Gewichte `exp(m_s − M)`
+    einmal je Bereich in Shared Memory, in Stücken von 1024 Bereichen.
+  - `Partition` liefert einen `TQwen3CuAttnPlan` (Hb, Rb, Splits, Decode) und kennt
+    Kopfdimension und Fenster. Derselbe Plan bemisst `fPart` (in Stufen von 32 Bereichen) und
+    startet jede Schicht; eine Prüfung wirft, wenn eine Schicht mehr Bereiche will als
+    bemessen. Bereiche höchstens so viele wie sichtbare Schlüssel (Fenster) und 65.535 (Gitter z).
+  - `attndec` für eine Zeile, eine GQA-Gruppe bis 2 und Köpfe bis 128. Die Bereiche haben
+    32 Schlüssel, bis es 128 Bereiche sind, darüber 64 Schlüssel. Gedeckelt wird durch
+    `SplitGroups` (2048 Blöcke).
+  - Bei Gruppe 8 (Qwen3-30B-A3B, gpt-oss) verlor ein Q=8-Prototyp 4-10 %; diese Modelle behalten
+    `attention`. Neu: `UseDecodeAttention` (Vorgabe an), `SplitGroups`, `DecodeRuns`.
+- *Änderung Vulkan (`tools/vk/attnmerge.comp`, `attndec.comp`, `model.qwen3.vulkan`):*
+  derselbe Merge. `attndec.comp -DFAST` (2 Queries, 4 Schlüssel je Durchlauf, ein `exp` je
+  Schlüssel) als `SPV_ATTNDEC2(_F16)` nur auf NVIDIA, dort ab `DecodeKeys` 4.096 sichtbaren
+  Schlüsseln (darunter ist `attention.comp` bis 9 % schneller) mit Bereichen von 32 Schlüsseln -
+  anders als unter CUDA verlor 64 bei 8.000 Schlüsseln. Apple behält den bisherigen Build
+  (256 Arbeitsgruppen, ab 512 Schlüsseln). `Plan` kennt das Fenster; Schwelle und Bereiche
+  zählen die sichtbaren Schlüssel.
+- *Ergebnis CUDA (RTX 5090, Decode 256 Tokens, Tokens/s, drei Läufe im Wechsel, gleiche
+  Greedy-Tokens):*
+
+  | Kontext | 1.000 | 4.000 | 8.000 | 16.000 | 32.000 |
+  |---|---|---|---|---|---|
+  | vorher | 531 | 471 | 377 | 280 | 189 |
+  | nur neuer Merge | 515 | 482 | 393 | 301 | 199 |
+  | 2e | 536 | 487 | 428 | 333 | 240 (+27 %) |
+
+  gpt-oss-20b (Gruppe 8, nur Merge) bei 32.000: 117 → 123; Qwen3-30B-A3B Q4_K_M: 81 → 87,5.
+- *Ergebnis Vulkan (RTX 5090):* bei 32.000 Schlüsseln 161 → 192, bei 16.000 +22 % gegen
+  `attention.comp` mit neuem Merge, bei 4.000-8.000 +2 bis +6 %, darunter unverändert.
+  M5 Pro (MoltenVK, eigener Build) bei 8.000 / 32.000 rund 130 / 53 Tokens/s.
+- *Tests:*
+  - CUDA-`OpsMatchCpu`: `attndec`/`attndec16` gegen die CPU - ein Bereich, fünf, 256 über
+    301 Schlüssel (105 leer), 9 Schlüssel in 4 Bereichen, Köpfe von 32/64/128, GQA 1,
+    Fenster (auch mehr Bereiche als Fensterschlüssel und eine Zeile, die nur sich sieht),
+    Sinks (auch riesige), Skala 0,3.
+  - Den Merge prüfen 2.200 Schlüssel in 1.100 Bereichen (zwei Stücke).
+  - `part[]` und die Cache-Zeilen nach den neuen sind NaN. Der F16-Helfer kann jetzt Fenster
+    und Sinks.
+  - `TinyQwen3MatchesCpu` dekodiert 24 Schritte: Kernelwechsel im Graphen mit und ohne Merge,
+    über die 32er-Grenze bei 320 Schlüsseln, ein Schritt mit `SplitGroups` 16. Der
+    Kopf-256-Test prüft, dass `attndec` nicht läuft.
+  - Neue Fixture `tiny-qwen3-sliding/g4` (8 Köpfe auf 2 KV-Köpfen, `make_reference_d4b.py`;
+    g16 bitgleich neu erzeugt). Die Sliding-Tests prüfen über `DecodeRuns`, dass Gruppe 2 den
+    neuen Kernel nimmt und Gruppe 4 und 16 den alten behalten (CUDA und Vulkan auf NVIDIA;
+    Apples Build hält 8 Queries und darf sie nehmen).
+  - Vulkan-`Gemma4OpsMatchCpu` prüft den FAST-Build (wo vorhanden) und den Merge in zwei Stücken.
+- *Gegenproben:*
+  - CUDA, 13 eingebaute Fehler: xor-Stufe 16 fehlt, Queries nicht skaliert, Summen nicht
+    umskaliert, m/l vertauscht, leerer Bereich ohne Schreiben, Lanes jenseits des Kopfs laden,
+    Merge-Nenner ohne letzten Bereich, Bemessung kleiner als der Plan, falscher Index im
+    zweiten Merge-Stück, Fenster ignoriert, Sink nicht im Nenner, Gruppe bis 8 freigegeben,
+    Blöcke von 128 Threads.
+  - Vulkan, 6 eingebaute Fehler: keine Umskalierung, `exp` ohne Maximum, ohne `subgroupAdd`,
+    Merge-Stückindex, Merge-Nenner, Gruppe bis 8.
+  - Alle scheitern, bis auf Blöcke von 128: Die Warps 1-3 besitzen dann keinen Slot und
+    schreiben nichts, das Ergebnis bleibt richtig. Der Merge-Stückindex fiel erst auf, nachdem
+    der Zwei-Stücke-Fall auch im zweiten Stück befüllte Bereiche hatte. Gruppe bis 8 fiel erst
+    mit der g4-Fixture auf.
+- *Reviews:*
+  - Konzept: Codex (Startgeometrie, `part[]`-Ausrichtung, leere Bereiche, Kopf 256 bei Qwen3.5)
+    und Fable (ungenutzte Query-Slots in `attention`, Risiko großer GQA-Gruppen, ein `exp` je
+    Schlüssel, Unroll).
+  - Code: Fable ohne Korrektheitsbefund. Umgesetzt wurden Testlücken (Kernelwechsel bei
+    gleicher Topologie, 32er-Grenze, `SplitGroups`-Deckel, Kopf 256), `fPart` in Stufen und
+    die Vulkan-Schwelle über sichtbare Schlüssel; auf NVIDIA wird nur noch der FAST-Build angelegt.
+  - Codex: Gitter-z-Deckel 65.535, sichtbare Schlüssel auch für `WSplits`, die
+    Subgroup-Prüfung im Test wie in der Produktion.
+- *Nebenbefund (vorbestehend, nicht 2e):* Auf der Adreno X1-85 scheitern
+  `TTestInferVulkan.Qwen25GgufMatchesCpu` (Argmax 12 von 16) und `Gemma4MatchesCpu`
+  (F32-KvF16-Prompt, relativer Fehler 0,024) - mit HEAD vor 2e identisch. Backlog B25.
+- *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) FPC und Delphi 13 je 0 / 21.495, Delphi 7 0 / 9.303; nach der zweiten Codex-Runde CUDA- und Vulkan-Suite erneut: FPC und Delphi 13 0 / 2.660 und 0 / 2.977, Delphi 7 0 / 60 und 0 / 2.749; Mac M5 Pro Vulkan 0 / 2.732; Snapdragon X Fast 0 / 2.685, Vulkan 2 / 2.768 (vorbestehend, B25).
+
 **Langer Kontext 2c: KV-Cache in Halbfloats auf der CPU (2026-11-30).** Anlass: Abschluss
 Inferenz, Punkt 2 (Konzept mit Fable- und Codex-Review, Backlog B22 2c). Der Decode bei langem
 Kontext war bandbreitengebunden: bei 8.000 Tokens liest Qwen3-0.6B je Token rund 1,8 GB K und V.

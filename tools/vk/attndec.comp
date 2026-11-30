@@ -15,19 +15,32 @@
 //   while the arithmetic of attnmerge.comp may lose it (Vulkan lets it assume
 //   operands without NaN); a sum through shared memory as fallback made the
 //   kernel a sixth to a third slower on an M2 Pro, even when not taken
-// - TQwen3Vulkan takes it on Apple GPUs only (UseDecodeAttention), from
-//   DecodeKeys cached keys on, in 256 work groups: there a work group of
+// - TQwen3Vulkan takes the plain build on Apple GPUs (UseDecodeAttention),
+//   from DecodeKeys cached keys on, in 256 work groups: there a work group of
 //   attention.comp (128 invocations, 16 KB of shared memory, about 10
 //   barriers per tile) reads 33 GB/s, this kernel 88 GB/s (M2 Pro,
-//   Qwen3-0.6B, 4000 keys: 188 instead of 489 us per layer); an RTX 5090 is
-//   twice as fast with attention.comp
-// - unrolled by 2 or 4 keys (loads first) it ran slower: registers
+//   Qwen3-0.6B, 4000 keys: 188 instead of 489 us per layer); on NVIDIA the
+//   FAST build below in many more work groups (the plain one in 256 was half
+//   as fast as attention.comp on an RTX 5090)
+// - the plain build unrolled by 2 or 4 keys (loads first) ran slower on the
+//   M2 Pro: registers of 8 queries
 // - -DKVF16: keys and values as half floats, two to a word (qkrope.comp)
+// - -DFAST (SPV_ATTNDEC2, backlog B22 2e, NVIDIA): 2 queries (a GQA group of
+//   up to 2), DECU 4 keys per pass with their loads issued first (4 key and
+//   value rows in flight per subgroup instead of 1), one exp per key unless
+//   the maximum grows - the score of subgroupAdd is the same in every
+//   invocation, so all take the same branch; an RTX 5090 decodes Qwen3-0.6B
+//   faster with it than with attention.comp, the M2 Pro keeps the plain build
 #version 450
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
+#ifdef FAST
+#define MAXQ 2
+#define DECU 4u
+#else
 #define MAXQ 8
+#endif
 #define NEG -3.402823e38
 
 layout(local_size_x = 32) in;
@@ -105,6 +118,45 @@ void main()
     }
   }
   uint kb = g * d4 + lane;
+#ifdef FAST
+  for (uint jb = lo; jb < hi; jb += DECU)
+  {
+    vec4 kvs[DECU], vvs[DECU];
+    for (uint u = 0u; u < DECU; u++)
+    {
+      kvs[u] = vec4(0.0);
+      vvs[u] = vec4(0.0);
+      if (own && (jb + u < hi))
+      {
+        kvs[u] = kv4(keys4[(jb + u) * kvw4 + kb]);
+        vvs[u] = kv4(vals4[(jb + u) * kvw4 + kb]);
+      }
+    }
+    for (uint u = 0u; u < DECU; u++)
+    {
+      uint j = jb + u;
+      for (uint i = 0u; i < MAXQ; i++)
+        if (i < nq)
+        {
+          float sc = subgroupAdd(dot(qv[i], kvs[u]));
+          // j1 <= hi: the keys of the last pass beyond hi are left out
+          if ((j >= j0[i]) && (j < j1[i]))
+          {
+            if (sc > m[i])
+            {
+              float f = exp(m[i] - sc);
+              acc[i] *= f;
+              l[i] *= f;
+              m[i] = sc;
+            }
+            float w = exp(sc - m[i]);
+            l[i] += w;
+            acc[i] += w * vvs[u];
+          }
+        }
+    }
+  }
+#else
   for (uint j = lo; j < hi; j++)
   {
     vec4 kv = vec4(0.0);
@@ -129,6 +181,7 @@ void main()
         }
       }
   }
+#endif
   if (own)
     for (uint i = 0u; i < MAXQ; i++)
       if (i < nq)

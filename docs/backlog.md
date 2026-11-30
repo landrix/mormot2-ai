@@ -30,9 +30,10 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
 Erledigt: 2a, CPU-Decode-Attention in Kacheln, 2d, CPU-Prefill-Attention in Kacheln, 2b,
-vektorisiertes Exp mit B21, 2f, Kernel für vier Queries, und 2c, KV-Cache in Halbfloats auf der
-CPU (`CHANGELOG.md`, Berichte „Langer Kontext 2a“, „2d“, „2b“, „2f“ und „2c“ in
-`native-inference.md` mit allen Messungen). Decode bei 8.000 / 32.000 Tokens Kontext mit
+vektorisiertes Exp mit B21, 2f, Kernel für vier Queries, 2c, KV-Cache in Halbfloats auf der
+CPU, und 2e, GPU-Decode-Attention (`CHANGELOG.md`, Berichte „Langer Kontext 2a“, „2d“, „2b“,
+„2f“, „2c“ und „2e“ in `native-inference.md` mit allen Messungen). GPU-Decode bei 32.000
+Tokens Kontext nach 2e: CUDA 240 Tokens/s (vorher 189), Vulkan 192 (161). Decode bei 8.000 / 32.000 Tokens Kontext mit
 `KvF16` auf dem i9 35,0 / 13,1 Tokens/s (F32 25,0 / 7,9); `KvF16` bleibt vorerst aus - die
 Vorgabe umzustellen ist eine Entscheidung des Nutzers. Prefill 8.000
 Tokens auf der CPU nach 2f: i9 20,0 s, M5 Pro 22,2 s (vor 2d 82 / 86 s); Decode bei 8.000
@@ -40,13 +41,12 @@ Tokens Kontext i9 25,1 Tokens/s.
 Ausgangsmessung (RTX-Rechner, Qwen3-0.6B Q8_0): CPU-Decode bei 8.000 Tokens Kontext nach 2a
 20,9 Tokens/s (Attention rund 76 %), M5 Pro 44;
 Prefill 8.000 Tokens auf der CPU 80 s (Attention 89 %); GPUs bei rund 60 % der Bandbreite
-(CUDA 188 Tokens/s bei 32.000). Offene Schnitte in dieser Reihenfolge:
+(CUDA 188 Tokens/s bei 32.000). Offen nur noch nach Messung:
 
-- *2e - GPU-Reste:* CUDA `SPLIT_KEYS` 64 bei Blöcken von 128 Threads lässt im Score-Teil die
-  halbe Breite leer (Knick 4.000-8.000 Schlüssel bei 0,81 TB/s) - zuerst `SPLIT_KEYS` 128 und
-  `SPLIT_GROUPS` sondieren (Attention plus Merge), dann ein Kernel „ein Warp je
-  Schlüsselzeile“; Vulkan auf NVIDIA `attention.comp` gegen `attndec.comp` bei langem
-  Kontext. M5 Pro (MoltenVK) liest bei 32.000 rund 230 GB/s - dort kein Auftrag.
+- *GPU-Decode großer GQA-Gruppen (aus 2e):* gpt-oss und Qwen3-30B-A3B (Gruppe 8) behalten
+  `attention`, ein `attndec` mit 8 Queries je Warp verlor 4-10 %; denkbar wären Warps je
+  Kopfpaar über dieselben Zeilen. Decode-Attention für 2-8 Zeilen erst mit B24 (spekulatives
+  Decoding).
 - *Nur nach Messung:* die x4-Kernel auch im Decode (2a-Items: bis zu 4 Zeilen mal die Köpfe
   eines KV-Kopfs), die Wertekachel transponiert umpacken (Fable-Vorschlag zu 2f), Split-K auf der CPU (feste Grenzen, nicht nach Threadzahl), TLB-Last
   ab 8.000 Schlüsseln auf dem i9 (Leserate fällt auf rund 40 GB/s; große Seiten oder ein
@@ -259,6 +259,49 @@ mit `config.json`, Transformers `inkling2_loop`).
 - *Nächster Schritt, falls es aufgegriffen wird:* Deutsch und Tool-Calling per API oder mit
   einem llama.cpp-Build aus dem PR prüfen; erst bei gutem Ergebnis über eine Portierung
   entscheiden (Konzept mit Review wie bei Phase D).
+
+## B24 — Spekulatives Decoding (aufgenommen 2026-11-30)
+
+Kein Auftrag für den Inferenz-Abschluss, Idee für danach (Nutzerentscheidung 2026-11-30, Anlass:
+Tencents AngelSpec).
+
+- *Prinzip:* Ein billiger Entwurf schlägt k Tokens vor, das Zielmodell prüft sie in einem
+  Durchgang von k Zeilen und übernimmt den passenden Anfang. Der Decode wird so vom
+  Speicherlesen je Token zum Prefill kleiner Blöcke - auf GPUs mit freier Rechenleistung der
+  Hebel für Einzelnutzer-Decode.
+- *Stand der Technik:* Tencent AngelSpec (arXiv 2607.25852, github.com/Tencent/AngelSpec):
+  Trainings-Framework für Draft-Modelle, MTP-Köpfe und Block-Diffusion-Drafter (DFly, auf
+  DFlash aufbauend); gemeldet 1,98-2,40-fach gegenüber autoregressivem Decoding auf Hy3-A21B
+  (Server-Durchsatz unter vLLM bei 4-64 parallelen Anfragen, nicht Einzelstrom); Drafter-Gewichte
+  u. a. für Qwen3-8B. Ein Name „DFly2" war nicht auffindbar.
+- *Was die Engine schon hat:* Forward über mehrere Zeilen mit allen Logits (`aAllLogits`), das
+  Kürzen des KV-Caches (`TDecoderContext.Truncate`; Fenster-Schichten nur, solange das Fenster
+  die Zeilen noch hält), Greedy-Argmax.
+- *Was fehlt:* zwei Modelle nebeneinander (klassisch: ein kleines derselben Familie mit gleichem
+  Tokenizer und Vokabular - etwa Qwen3-0.6B als Entwurf für Qwen3-8B, nicht für Qwen3.8-27B, dessen
+  Vokabular andere Ids hat (Codex); je Paar prüfen - keine neue Architektur), die
+  Annahme-Regel (Greedy: gleiche Argmax; Sampling: Rejection Sampling mit den Verteilungen beider
+  Modelle), Rücknahme auch für den rekurrenten Zustand der DeltaNet-Schichten (Qwen3.5/3.8:
+  Zustand je angenommener Länge sichern), auf der GPU ein Graph für k Zeilen und eine
+  Decode-Attention für 2-8 Zeilen (B22 2e deckt nur eine Zeile ab). Ein eigener Drafter wie DFly
+  oder MTP-Köpfe wären neue Bausteine und erst der zweite Schritt.
+- *Nächster Schritt, falls es aufgegriffen wird:* erst messen, ob sich der klassische Weg lohnt -
+  Annahmerate von Qwen3-0.6B gegen Qwen3-8B/27B auf typischen Gateway-Prompts (Deutsch,
+  Tool-Calls) und Kosten eines Prüfdurchgangs von 4-8 Zeilen auf CUDA/Vulkan/CPU; dann Konzept
+  mit Review. Bezug zum Gateway: spekulatives Decoding und Batching mehrerer Anfragen konkurrieren
+  um dieselbe freie Rechenleistung.
+
+## B25 — Adreno: zwei Vulkan-Vergleiche über der Toleranz (aufgenommen 2026-11-30)
+
+Befund beim 2e-Lauf auf dem Snapdragon X (Adreno X1-85), mit HEAD vor 2e identisch, also
+vorbestehend: `TTestInferVulkan.Qwen25GgufMatchesCpu` - Qwen2.5 Q4_K_M, Argmax stimmt in 12 von 16
+Schritten (verlangt 14) - und `Gemma4MatchesCpu` - Gemma 4 F32 mit F16-KV-Cache, relativer
+Fehler der Prompt-Logits 0,024. NVIDIA (RTX 5090) und Apple (M5 Pro) sind grün. Seit wann es
+so ist, ist offen (die Adreno-Vulkan-Suite lief zuletzt nicht in jeder Scheibe mit).
+
+- *Nächster Schritt:* den letzten grünen Adreno-Stand eingrenzen (ältere Commits bauen), dann
+  klären, ob Adreno-Arithmetik (F16-Rundung, `exp`) oder ein Kernel-Fehler dahintersteckt;
+  erst dann Toleranz oder Code ändern.
 
 ## Weitere Punkte nur bei Bedarf
 

@@ -1,12 +1,18 @@
-// LandrixAI - combines the key ranges of attention.comp (phase 4e of
-// docs/native-inference.md, flash-decoding)
+// LandrixAI - combines the key ranges of attention.comp and attndec.comp
+// (phase 4e of docs/native-inference.md, flash-decoding)
 // - per (head, row): M = max of the range maxima, then
 //   y = sum_s exp(m_s - M) * acc_s / sum_s exp(m_s - M) * sum_s
 // - an empty range has m = -FLT_MAX and sum 0: its weight is 0
 // - hasSinks (gpt-oss, slice D5d2): sinks[h] joins the maximum and the
 //   denominator without a value
-// - one work group of 128 per (head, row), one output dimension per invocation
+// - one work group of 128 per (head, row): M and the denominator strided over
+//   the ranges, then a tree in shared memory; the weights exp(m_s - M) of
+//   CHUNK ranges at a time in shared memory, one exp per range instead of one
+//   per range and output dimension (backlog B22 2e, as tools/cuda/ops.cu)
+// - headDim up to 4 * 128 (512); shared memory 4.5 KB
 #version 450
+
+#define CHUNK 1024u
 
 layout(local_size_x = 128) in;
 
@@ -19,6 +25,9 @@ layout(push_constant) uniform Push {
   uint hasSinks; // 1: sinks[] (binding 2)
 } p;
 
+shared float ws[CHUNK];
+shared float red[128];
+
 void main()
 {
   uint t = gl_LocalInvocationID.x;
@@ -30,18 +39,54 @@ void main()
   float mx = -3.402823e38;
   if (p.hasSinks != 0u)
     mx = sinks[h];
-  for (uint s = 0u; s < p.splits; s++)
+  for (uint s = t; s < p.splits; s += 128u)
     mx = max(mx, part[base + s * stride + d]);
+  red[t] = mx;
+  barrier();
+  for (uint w = 64u; w > 0u; w >>= 1)
+  {
+    if (t < w)
+      red[t] = max(red[t], red[t + w]);
+    barrier();
+  }
+  mx = red[0];
+  barrier(); // red is refilled by the denominator
   float den = 0.0;
-  for (uint s = 0u; s < p.splits; s++)
+  for (uint s = t; s < p.splits; s += 128u)
     den += exp(part[base + s * stride + d] - mx) * part[base + s * stride + d + 1u];
+  red[t] = den;
+  barrier();
+  for (uint w = 64u; w > 0u; w >>= 1)
+  {
+    if (t < w)
+      red[t] += red[t + w];
+    barrier();
+  }
+  den = red[0];
   if (p.hasSinks != 0u)
     den += exp(sinks[h] - mx); // a share without a value
-  for (uint k = t; k < d; k += 128u)
+  // the weighted sums, CHUNK ranges at a time; each invocation keeps the
+  // sums of its output dimensions t, t + 128 ..
+  vec4 acc = vec4(0.0);
+  for (uint c0 = 0u; c0 < p.splits; c0 += CHUNK)
   {
-    float acc = 0.0;
-    for (uint s = 0u; s < p.splits; s++)
-      acc += exp(part[base + s * stride + d] - mx) * part[base + s * stride + k];
-    y[(r * p.heads + h) * d + k] = acc / den;
+    uint cn = min(CHUNK, p.splits - c0);
+    for (uint s = t; s < cn; s += 128u)
+      ws[s] = exp(part[base + (c0 + s) * stride + d] - mx);
+    barrier();
+    for (uint c = 0u; c < 4u; c++)
+    {
+      uint k = t + c * 128u;
+      if (k < d)
+        for (uint s = 0u; s < cn; s++)
+          acc[c] += ws[s] * part[base + (c0 + s) * stride + k];
+    }
+    barrier(); // ws is refilled by the next chunk
+  }
+  for (uint c = 0u; c < 4u; c++)
+  {
+    uint k = t + c * 128u;
+    if (k < d)
+      y[(r * p.heads + h) * d + k] = acc[c] / den;
   }
 }

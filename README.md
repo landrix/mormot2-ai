@@ -467,7 +467,10 @@ driver** behind the same `ILlmClient` seam:
   `TInferVulkanBackend` as the client's backend) or `TQwen3Cuda` - the same answers, the KV
   cache on the card (half floats by default: 16-32 % faster decoding at 16000 tokens of
   context on an RTX 5090; set `KvF16` false where floats are fed back step by step, as in a
-  speech model's talker, since the rounding then adds up). On the CPU,
+  speech model's talker, since the rounding then adds up). On NVIDIA a decoded token's
+  attention runs one warp per key range for models with up to 2 query heads per KV head
+  (`UseDecodeAttention`): Qwen3-0.6B decodes at 32000 tokens of context 27 % faster with CUDA
+  and 19 % with Vulkan. On the CPU,
   `client.Model.KvF16 := true` keeps the cache of a new context in half floats too (off by
   default, not with `Exact`: 40-66 % faster decoding at 8000-32000 tokens of context on an
   i9-14900K and half the memory; the attention computes on the singles the halves stand for,

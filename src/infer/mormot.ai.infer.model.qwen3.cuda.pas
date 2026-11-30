@@ -139,6 +139,16 @@ type
     destructor Destroy; override;
   end;
 
+  /// how the attention of one layer runs (TQwen3Cuda.Partition)
+  TQwen3CuAttnPlan = record
+    /// heads of one KV head times token rows per block
+    Hb, Rb: PtrInt;
+    /// the key ranges of a row, combined by attnmerge when more than one
+    Splits: PtrInt;
+    /// attndec / attndec16 in blocks of one warp instead of attention
+    Decode: boolean;
+  end;
+
   /// the forward pass of a TQwen3Model on the device of a TInferCudaBackend
   // - a TQwen3Device: Model.Device := this instance makes Model.NewContext
   // (and so a TNativeLlmClient) decode here
@@ -160,14 +170,16 @@ type
     fExpertGate, fExpertUp, fExpertDown: array of TCuDevicePtrDynArray;
     fStrideGate, fStrideUp, fStrideDown: TInt64DynArray;
     fQkRope16, fAttention16: TCuHandle; // for a KV cache of half floats
+    fAttnDec, fAttnDec16: TCuHandle; // a decoded token (B22 2e)
+    fDecodeRuns: Int64;
     // Qwen3.5: the module and kernels of tools/cuda/deltanet.cu; a layer is
     // dmDeltaNet
     fDeltaNet: TInferCuModule;
     fDnConv, fDnPrep, fDeltaRule, fGatedNorm, fSplitGate, fGateMul: TCuHandle;
     fRecurrent: boolean;
     fEpoch: integer; // the backend's WeightEpoch of the uploaded weights
-    fSplitKeys: integer;
-    fUseGraphs, fKvF16: boolean;
+    fSplitKeys, fSplitGroups: integer;
+    fUseGraphs, fKvF16, fUseDecodeAttention: boolean;
     // Gemma 4: the kernels of heads of up to 512, GeGLU and the layer scalar;
     // the widest query and KV rows and head of all layers, and the rotary
     // factors per row of the second set (Rope2HeadDim / 2, 0 without)
@@ -202,12 +214,12 @@ type
     /// the same for one token row, the experts chosen on the device
     procedure EnqueueMoeDevice(aCtx: TQwen3CuContext; aLayer: PtrInt;
       aRouterIn, aOut: TInferCuBuffer);
-    /// how the attention of a layer whose KV heads serve aGroup heads each
-    // splits into blocks for aRows rows after aPast cached ones: aHb heads
-    // times aRb rows per block, the keys of a row in aSplits ranges (aWSplits
-    // for a layer with a sliding window, one row per block)
-    procedure Partition(aGroup, aRows, aPast: PtrInt;
-      out aHb, aRb, aSplits, aWSplits: PtrInt);
+    /// how the attention of a layer whose KV heads serve aGroup heads each,
+    // of aHeadDim and a sliding window of aWindow keys (0: none), runs for
+    // aRows rows after aPast cached ones - Chunk sizes the ranges' buffer
+    // and launches every layer with it
+    procedure Partition(aGroup, aHeadDim, aWindow, aRows, aPast: PtrInt;
+      out aPlan: TQwen3CuAttnPlan);
     /// CheckRoute: the device's choice against TDecoderModel.Route
     procedure CheckDeviceRoute(aCtx: TQwen3CuContext; aLayer: PtrInt);
     /// the dmDeltaNet mixer of layer aLayer: fDevH in, fDevTmp out, its
@@ -247,9 +259,24 @@ type
       read fBackend;
     /// the attention cuts the keys of a row into ranges of about SplitKeys
     // when there are few blocks (decoding), merged afterwards - 0: never
-    // (the tests compare both)
+    // (the tests compare both); attndec (UseDecodeAttention) takes only the
+    // 0 from it, its ranges are of DECODE_KEYS keys
     property SplitKeys: integer
       read fSplitKeys write fSplitKeys;
+    /// the blocks of all key ranges of one attention call at most (2048):
+    // more ranges run in parallel, more partial sums to merge
+    property SplitGroups: integer
+      read fSplitGroups write fSplitGroups;
+    /// a decoded token (one row) of a GQA group of up to 2 heads and a head
+    // of up to 128 runs through attndec - one warp per key range, key rows
+    // read whole by the warp - instead of attention: Qwen3-0.6B decodes at
+    // 32,000 tokens of context 241 instead of 190 tokens/s on an RTX 5090
+    // (B22 2e); default true, false for the tests of both kernels
+    property UseDecodeAttention: boolean
+      read fUseDecodeAttention write fUseDecodeAttention;
+    /// the layers launched through attndec so far (for the tests)
+    property DecodeRuns: Int64
+      read fDecodeRuns;
     /// a decode step (one token) is recorded as a CUDA graph and launched at
     // once instead of some 370 kernel launches - default true; the graph of
     // the previous step takes the new parameters (TInferCuda.CaptureEnd)
@@ -312,10 +339,39 @@ const
   // blocks in all (then attnmerge combines them); as on Vulkan
   SPLIT_KEYS = 64;
   SPLIT_GROUPS = 2048;
+  /// attndec (backlog B22 2e): the queries of one warp (tools/cuda/ops.cu
+  // DECQ) - a GQA group of up to 2 heads; at 8 (gpt-oss, Qwen3-30B-A3B) it
+  // was 4-10 % slower than attention - and the head of up to 128 (a float4
+  // slot per lane)
+  DECODE_QUERIES = 2;
+  DECODE_HEAD_DIM = 128;
+  /// attndec: ranges of DECODE_KEYS keys up to DECODE_RANGES ranges, longer
+  // ones of 2 * DECODE_KEYS (Qwen3-0.6B, RTX 5090: 543 / 499 / 433 / 338 /
+  // 241 tokens/s at 1,000 / 4,000 / 8,000 / 16,000 / 32,000 keys)
+  DECODE_KEYS = 32;
+  DECODE_RANGES = 128;
+  /// the threads of a block of attndec: one warp
+  DECODE_BLOCK = 32;
+  /// the key ranges of a row at most: the grid z of a launch (65535)
+  MAX_SPLITS = 65535;
+  /// fPart grows in steps of this many ranges: with ranges of 32 keys it
+  // would otherwise be reallocated every 32 decoded tokens
+  PART_STEP = 32;
   /// the threads of a block of tools/cuda/ops.cu
   OPS_BLOCK = 128;
   // rmsnorm and addnorm: one block of 1024 threads per row (backlog B20)
   NORM_BLOCK = 1024;
+
+/// the key ranges fPart holds for aMost ranges of aRows rows: a decoded
+// token (one row) in steps of PART_STEP, so the buffer is not reallocated
+// every few tokens; several rows exactly (a step there would multiply by the
+// rows and could pass a device's binding limit - Codex review)
+function PartRanges(aMost, aRows: PtrInt): PtrInt;
+begin
+  result := aMost;
+  if aRows = 1 then
+    result := (aMost + PART_STEP - 1) div PART_STEP * PART_STEP;
+end;
 
 /// a device buffer of at least aBytes, reallocated (content lost) when smaller
 procedure NeedDevice(aCu: TInferCuda; var aBuffer: TInferCuBuffer; aBytes: Int64);
@@ -543,6 +599,8 @@ begin
   fAttention := fOps.Kernel('attention');
   fQkRope16 := fOps.Kernel('qkrope16');
   fAttention16 := fOps.Kernel('attention16');
+  fAttnDec := fOps.Kernel('attndec');
+  fAttnDec16 := fOps.Kernel('attndec16');
   fAttention512 := fOps.Kernel('attention512');
   fAttention512_16 := fOps.Kernel('attention512_16');
   fGeGlu := fOps.Kernel('geglu');
@@ -555,6 +613,8 @@ begin
   fCombine := fOps.Kernel('moecombine');
   fRouteOnDevice := true;
   fSplitKeys := SPLIT_KEYS;
+  fSplitGroups := SPLIT_GROUPS;
+  fUseDecodeAttention := true;
   fUseGraphs := true;
   fKvF16 := true;
   fAdd := fBasic.Kernel('add');
@@ -1302,42 +1362,55 @@ begin
   fBackend.EnqueueLinear(aCtx.fDevCore, aRows, vd, ly^.LinOut, h, aCtx.fDevTmp);
 end;
 
-procedure TQwen3Cuda.Partition(aGroup, aRows, aPast: PtrInt;
-  out aHb, aRb, aSplits, aWSplits: PtrInt);
+procedure TQwen3Cuda.Partition(aGroup, aHeadDim, aWindow, aRows, aPast: PtrInt;
+  out aPlan: TQwen3CuAttnPlan);
 var
-  blocks, most: PtrInt;
+  blocks, most, visible: PtrInt;
 begin
   // hb heads of one KV head (hb divides the group) times rb rows, the keys of
   // a row cut into splits ranges unless there are enough blocks without
-  aHb := aGroup;
-  while (aHb > ATTENTION_QUERIES) or (aGroup mod aHb <> 0) do
-    dec(aHb);
-  aRb := ATTENTION_QUERIES div aHb;
-  blocks := (aRows + aRb - 1) div aRb;
-  aSplits := 1;
-  if fSplitKeys > 0 then
-    aSplits := (aPast + aRows + fSplitKeys - 1) div fSplitKeys;
-  most := SPLIT_GROUPS div ((fModel.Config.Heads div aHb) * blocks);
-  if aSplits > most then
-    aSplits := most;
-  if aSplits < 1 then
-    aSplits := 1;
+  aPlan.Hb := aGroup;
+  while (aPlan.Hb > ATTENTION_QUERIES) or (aGroup mod aPlan.Hb <> 0) do
+    dec(aPlan.Hb);
+  aPlan.Rb := ATTENTION_QUERIES div aPlan.Hb;
   // a layer with a sliding window: one token row per block, so all its
   // queries share one key range - the others' rows would sum values outside
   // their window with a weight of 0, and 0 times a NaN or infinite value is
   // NaN
-  aWSplits := aSplits;
-  if aRows > 1 then
-  begin
-    aWSplits := 1;
-    if fSplitKeys > 0 then
-      aWSplits := (aPast + aRows + fSplitKeys - 1) div fSplitKeys;
-    most := SPLIT_GROUPS div ((fModel.Config.Heads div aHb) * aRows);
-    if aWSplits > most then
-      aWSplits := most;
-    if aWSplits < 1 then
-      aWSplits := 1;
-  end;
+  if aWindow > 0 then
+    aPlan.Rb := 1;
+  blocks := (aRows + aPlan.Rb - 1) div aPlan.Rb;
+  // the keys the last row sees: more ranges than that would stay empty
+  visible := aPast + aRows;
+  if (aWindow > 0) and (visible > aWindow) then
+    visible := aWindow;
+  // a decoded token of a group of up to DECODE_QUERIES heads: attndec, one
+  // warp per range (B22 2e), the whole group in one warp
+  aPlan.Decode := fUseDecodeAttention and (aRows = 1) and
+    (aGroup <= DECODE_QUERIES) and (aHeadDim <= DECODE_HEAD_DIM) and
+    (aHeadDim and 3 = 0);
+  aPlan.Splits := 1;
+  if fSplitKeys > 0 then
+    if aPlan.Decode then
+    begin
+      // ranges of DECODE_KEYS keys up to DECODE_RANGES ranges, then ranges
+      // of 2 * DECODE_KEYS: measured best (RTX 5090, 1,000-32,000 keys)
+      aPlan.Splits := (visible + DECODE_KEYS - 1) div DECODE_KEYS;
+      if aPlan.Splits > DECODE_RANGES then
+        aPlan.Splits := MaxPtrInt(DECODE_RANGES,
+          (visible + 2 * DECODE_KEYS - 1) div (2 * DECODE_KEYS));
+    end
+    else
+      aPlan.Splits := (visible + fSplitKeys - 1) div fSplitKeys;
+  most := fSplitGroups div ((fModel.Config.Heads div aPlan.Hb) * blocks);
+  if aPlan.Splits > most then
+    aPlan.Splits := most;
+  if aPlan.Splits > visible then
+    aPlan.Splits := visible;
+  if aPlan.Splits > MAX_SPLITS then // grid z: whatever SplitKeys/SplitGroups say
+    aPlan.Splits := MAX_SPLITS;
+  if aPlan.Splits < 1 then
+    aPlan.Splits := 1;
 end;
 
 procedure TQwen3Cuda.Chunk(aCtx: TQwen3CuContext; aIds: PIntegerArray;
@@ -1345,8 +1418,8 @@ procedure TQwen3Cuda.Chunk(aCtx: TQwen3CuContext; aIds: PIntegerArray;
   aNormed: PSingleArray; aHead: PtrInt);
 var
   c: TQwen3Config;
-  n, h, qw, kvw, hd, half, past, l, outRows, hb, rb, splits, wsplits, most,
-    last: PtrInt;
+  n, h, qw, kvw, hd, half, past, l, outRows, most, last, block: PtrInt;
+  plan: TQwen3CuAttnPlan;
   ly: ^TQwen3Layer;
   p: PSingleArray;
   pq, pk, pv, pqn, pkn, pcs, pcs2, prs, pkc, pvc, pa, ppart, px, pt, psk,
@@ -1385,13 +1458,15 @@ begin
   for l := 0 to c.Layers - 1 do
     if c.Spec[l].Mixer = dmAttention then
     begin
-      Partition(c.Heads div c.Spec[l].KvHeads, n, past, hb, rb, splits, wsplits);
-      most := MaxPtrInt(most, MaxPtrInt(splits, wsplits));
+      Partition(c.Heads div c.Spec[l].KvHeads, c.Spec[l].HeadDim, c.Spec[l].Window,
+        n, past, plan);
+      most := MaxPtrInt(most, plan.Splits);
     end;
   ppart := 0;
   if most > 1 then
   begin
-    NeedDevice(fCu, aCtx.fPart, Int64(c.Heads) * n * most * (fMaxHeadDim + 2) * 4);
+    NeedDevice(fCu, aCtx.fPart, Int64(c.Heads) * n *
+      PartRanges(most, n) * (fMaxHeadDim + 2) * 4);
     ppart := aCtx.fPart.Ptr;
   end;
   // the inputs: embeddings, then the rotary factors (cos, then sin) of the
@@ -1499,15 +1574,15 @@ begin
           rot := 0;
         end;
         window := c.Spec[l].Window;
-        Partition(c.Heads div c.Spec[l].KvHeads, n, past, hb, rb, splits, wsplits);
-        nsplits := splits;
-        hblock := hb;
-        rblock := rb;
-        if window > 0 then
-        begin
-          nsplits := wsplits;
-          rblock := 1;
-        end;
+        Partition(c.Heads div c.Spec[l].KvHeads, hd, window, n, past, plan);
+        // the same plan sized fPart above: never more ranges than it holds -
+        // cannot fire as the code is, kept as an assertion (a device overrun)
+        if plan.Splits > most then
+          raise EInferCuda.CreateUtf8('%.Chunk: % key ranges in layer % - % sized',
+            [self, plan.Splits, l, most]);
+        nsplits := plan.Splits;
+        hblock := plan.Hb;
+        rblock := plan.Rb;
         pqn := 0;
         pkn := 0;
         if ly^.QNorm <> nil then
@@ -1527,9 +1602,18 @@ begin
         att := attention;
         if hd > 256 then
           att := attention512;
+        block := OPS_BLOCK;
+        if plan.Decode then
+        begin
+          att := fAttnDec;
+          if aCtx.fKvF16 then
+            att := fAttnDec16;
+          block := DECODE_BLOCK; // one warp: the kernel sums over its lanes
+          inc(fDecodeRuns);
+        end;
         fCu.Enqueue(att, [@pq, @pkc, @pvc, @pa, @ppart, @rows, @heads,
           @headDim, @kvHeads, @ppast, @nsplits, @hblock, @rblock, @window, @psk,
-          @ascale], c.Heads div hb, OPS_BLOCK,
+          @ascale], c.Heads div plan.Hb, block,
           (n + PtrInt(rblock) - 1) div PtrInt(rblock), nsplits);
         if nsplits > 1 then
           fCu.Enqueue(fMerge, [@ppart, @pa, @rows, @heads, @headDim, @nsplits, @psk],

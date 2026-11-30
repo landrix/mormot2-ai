@@ -581,38 +581,285 @@ extern "C" __global__ void attention512_16(const float* q,
     kvHeads, past, splits, headBlock, rowBlock, window, sinks, scale);
 }
 
-// combines the key ranges of attention (flash-decoding), the CUDA form of
-// tools/vk/attnmerge.comp: per (head: grid x, row: grid y) M = max of the
-// range maxima, y = sum_s exp(m_s - M) * acc_s / sum_s exp(m_s - M) * l_s
+// causal attention for a decoded token (one row) in one warp per block - the
+// CUDA form of tools/vk/attndec.comp (backlog B22 2e): no shared memory, no
+// barrier, the same parameters and output as attention (y, or the part[]
+// ranges of attnmerge)
+// - a block of 32 per (head block: grid x, row block: grid y, split: grid z);
+//   lane l keeps float4 slot l of the DECQ queries (headBlock heads of one KV
+//   head, pre-scaled) and reads slot l of each key and value row: one key row
+//   of 128 half floats is 256 consecutive bytes over the warp, where
+//   attention reads one row per thread, 2 KB apart (Qwen3-0.6B)
+// - the score is the xor butterfly sum over the warp: every lane gets the
+//   same bits, so the online softmax runs alike in all lanes; one exp per key
+//   unless the maximum grows
+// - DECU keys per pass, their loads issued first: a warp has DECU key and
+//   value rows in flight instead of one (4: +6 to +12 % at 8,000-32,000 keys
+//   on an RTX 5090 against 1; 8 was slower)
+// - headDim a multiple of 4 up to 128 (lane l < headDim / 4 owns a slot, the
+//   others load nothing but join every shuffle); headBlock * rowBlock queries
+//   at most DECQ: TQwen3Cuda takes it for one row and a GQA group of up to 2
+//   only - at 8 queries per warp (gpt-oss, Qwen3-30B-A3B) it lost 4-10 %
+//   against attention
+// - window > 0: the ranges cover the visible keys past + 1 - window .. past
+//   only; splits = 1: y normalized, the sink in the maximum and the
+//   denominator; splits > 1: part[] for attnmerge, an empty range writes
+//   sums 0, m = -FLT_MAX and l = 0; scale 0 for 1 / sqrt(headDim)
+// - part[] records are headDim + 2 floats: scalar stores, not float4
+#define DECQ 2u
+#define DECU 4u
+
+template <typename T>
+__device__ __forceinline__ void attndecT(const float* q, const T* keys,
+  const T* vals, float* y, float* part, unsigned int rows,
+  unsigned int heads, unsigned int headDim, unsigned int kvHeads,
+  unsigned int past, unsigned int splits, unsigned int headBlock,
+  unsigned int rowBlock, unsigned int window, const float* sinks, float scale)
+{
+  unsigned int lane = threadIdx.x;
+  unsigned int hb = headBlock;
+  unsigned int h0 = blockIdx.x * hb;
+  unsigned int r0 = blockIdx.y * rowBlock;
+  unsigned int s = blockIdx.z;
+  unsigned int d = headDim;
+  unsigned long long kw4 = ((unsigned long long)kvHeads * d) >> 2;
+  unsigned long long qw = (unsigned long long)heads * d;
+  unsigned int g = h0 / (heads / kvHeads);
+  unsigned int nq = hb * min(rowBlock, rows - r0);
+  bool own = lane < (d >> 2);
+  if (scale == 0.0f)
+    scale = rsqrtf(float(d));
+  float4 qv[DECQ], acc[DECQ];
+  float m[DECQ], l[DECQ];
+  unsigned int j0[DECQ], j1[DECQ];
+  unsigned int lo = 0xffffffffu;
+  unsigned int hi = 0u;
+#pragma unroll
+  for (unsigned int i = 0u; i < DECQ; i++)
+  {
+    qv[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    acc[i] = qv[i];
+    m[i] = NEG;
+    l[i] = 0.0f;
+    j0[i] = 0u;
+    j1[i] = 0u;
+    if (i < nq)
+    {
+      if (own)
+      {
+        unsigned long long qb = (r0 + i / hb) * qw + (h0 + i % hb) * d + 4u * lane;
+        qv[i] = make_float4(q[qb] * scale, q[qb + 1u] * scale,
+          q[qb + 2u] * scale, q[qb + 3u] * scale);
+      }
+      unsigned int total = past + r0 + i / hb + 1u;
+      // a sliding window: the keys before the last window ones are not read
+      unsigned int first = (window != 0u) && (total > window) ? total - window : 0u;
+      unsigned int chunk = (total - first + splits - 1u) / splits;
+      j0[i] = min(total, first + s * chunk);
+      j1[i] = min(total, j0[i] + chunk);
+      lo = min(lo, j0[i]);
+      hi = max(hi, j1[i]);
+    }
+  }
+  unsigned long long kb = (((unsigned long long)g * d) >> 2) + lane;
+  for (unsigned int jb = lo; jb < hi; jb += DECU)
+  {
+    float4 kvs[DECU], vvs[DECU];
+#pragma unroll
+    for (unsigned int u = 0u; u < DECU; u++)
+    {
+      kvs[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      vvs[u] = kvs[u];
+      if (own && (jb + u < hi))
+      {
+        kvs[u] = load4(keys, (jb + u) * kw4 + kb);
+        vvs[u] = load4(vals, (jb + u) * kw4 + kb);
+      }
+    }
+#pragma unroll
+    for (unsigned int u = 0u; u < DECU; u++)
+    {
+      unsigned int j = jb + u;
+#pragma unroll
+      for (unsigned int i = 0u; i < DECQ; i++)
+        if (i < nq)
+        {
+          float sc = qv[i].x * kvs[u].x + qv[i].y * kvs[u].y +
+            qv[i].z * kvs[u].z + qv[i].w * kvs[u].w;
+          sc += __shfl_xor_sync(0xffffffffu, sc, 16);
+          sc += __shfl_xor_sync(0xffffffffu, sc, 8);
+          sc += __shfl_xor_sync(0xffffffffu, sc, 4);
+          sc += __shfl_xor_sync(0xffffffffu, sc, 2);
+          sc += __shfl_xor_sync(0xffffffffu, sc, 1);
+          // j1 <= hi: the keys of the last pass beyond hi are left out
+          if ((j >= j0[i]) && (j < j1[i]))
+          {
+            if (sc > m[i])
+            {
+              float f = expf(m[i] - sc);
+              acc[i].x *= f;
+              acc[i].y *= f;
+              acc[i].z *= f;
+              acc[i].w *= f;
+              l[i] *= f;
+              m[i] = sc;
+            }
+            float w = expf(sc - m[i]);
+            l[i] += w;
+            acc[i].x += w * vvs[u].x;
+            acc[i].y += w * vvs[u].y;
+            acc[i].z += w * vvs[u].z;
+            acc[i].w += w * vvs[u].w;
+          }
+        }
+    }
+  }
+  if (own)
+#pragma unroll
+    for (unsigned int i = 0u; i < DECQ; i++)
+      if (i < nq)
+      {
+        unsigned int h = h0 + i % hb;
+        unsigned int r = r0 + i / hb;
+        float4 a = acc[i];
+        if (splits == 1u)
+        {
+          unsigned long long yb = r * qw + (unsigned long long)h * d + 4u * lane;
+          // the sink joins the maximum, as in attention
+          float f = 1.0f;
+          float den = l[i];
+          if (sinks != 0)
+          {
+            float mm = fmaxf(m[i], sinks[h]);
+            f = expf(m[i] - mm);
+            den = l[i] * f + expf(sinks[h] - mm); // a share without a value
+          }
+          y[yb] = a.x * f / den;
+          y[yb + 1u] = a.y * f / den;
+          y[yb + 2u] = a.z * f / den;
+          y[yb + 3u] = a.w * f / den;
+        }
+        else
+        {
+          unsigned long long pb = (((unsigned long long)h * rows + r) * splits + s) * (d + 2u);
+          part[pb + 4u * lane] = a.x;
+          part[pb + 4u * lane + 1u] = a.y;
+          part[pb + 4u * lane + 2u] = a.z;
+          part[pb + 4u * lane + 3u] = a.w;
+          if (lane == 0u)
+          {
+            part[pb + d] = m[i];
+            part[pb + d + 1u] = l[i];
+          }
+        }
+      }
+}
+
+extern "C" __global__ void attndec(const float* q, const float* keys,
+  const float* vals, float* y, float* part, unsigned int rows,
+  unsigned int heads, unsigned int headDim, unsigned int kvHeads,
+  unsigned int past, unsigned int splits, unsigned int headBlock,
+  unsigned int rowBlock, unsigned int window, const float* sinks, float scale)
+{
+  attndecT<float>(q, keys, vals, y, part, rows, heads, headDim, kvHeads,
+    past, splits, headBlock, rowBlock, window, sinks, scale);
+}
+
+extern "C" __global__ void attndec16(const float* q,
+  const unsigned short* keys, const unsigned short* vals, float* y,
+  float* part, unsigned int rows, unsigned int heads, unsigned int headDim,
+  unsigned int kvHeads, unsigned int past, unsigned int splits,
+  unsigned int headBlock, unsigned int rowBlock, unsigned int window,
+  const float* sinks, float scale)
+{
+  attndecT<unsigned short>(q, keys, vals, y, part, rows, heads, headDim,
+    kvHeads, past, splits, headBlock, rowBlock, window, sinks, scale);
+}
+
+// combines the key ranges of attention and attndec (flash-decoding), the
+// CUDA form of tools/vk/attnmerge.comp: per (head: grid x, row: grid y) M =
+// max of the range maxima, y = sum_s exp(m_s - M) * acc_s / sum_s exp(m_s -
+// M) * l_s
+// - the block finds M and the denominator together (strided over the ranges,
+//   then a tree in shared memory) and keeps the weights exp(m_s - M) of
+//   MERGE_CHUNK ranges at a time in shared memory: one exp per range instead
+//   of one per range and output dimension (B22 2e: +3 to +8 % decode at
+//   4,000-32,000 keys with 125-256 ranges, Qwen3-0.6B and Qwen3-30B-A3B)
 // - an empty range has m = -FLT_MAX and l = 0: its weight is 0
-// - sinks: [heads] logits added to the denominator (gpt-oss), 0 for none
+// - sinks: [heads] logits added to the denominator (gpt-oss), 0 for none -
+//   part of the maximum, so exp(sink - M) cannot overflow
+// - headDim up to 4 * BLOCK (512)
+#define MERGE_CHUNK 1024u
+
 extern "C" __global__ void attnmerge(const float* part, float* y,
   unsigned int rows, unsigned int heads, unsigned int headDim,
   unsigned int splits, const float* sinks)
 {
+  __shared__ float ws[MERGE_CHUNK];
+  __shared__ float red[BLOCK];
   unsigned int t = threadIdx.x;
   unsigned int h = blockIdx.x;
   unsigned int r = blockIdx.y;
   unsigned int d = headDim;
   unsigned int stride = d + 2u;
   const float* b = part + ((unsigned long long)h * rows + r) * splits * stride;
-  // the sink joins the maximum: exp(sink - mx) cannot overflow
   float mx = NEG;
   if (sinks != 0)
     mx = sinks[h];
-  for (unsigned int s = 0u; s < splits; s++)
-    mx = fmaxf(mx, b[s * stride + d]);
+  for (unsigned int s = t; s < splits; s += BLOCK)
+    mx = fmaxf(mx, b[(unsigned long long)s * stride + d]);
+  red[t] = mx;
+  __syncthreads();
+  for (unsigned int w = BLOCK >> 1; w > 0u; w >>= 1)
+  {
+    if (t < w)
+      red[t] = fmaxf(red[t], red[t + w]);
+    __syncthreads();
+  }
+  mx = red[0];
+  __syncthreads(); // red is refilled by the denominator
   float den = 0.0f;
-  for (unsigned int s = 0u; s < splits; s++)
-    den += expf(b[s * stride + d] - mx) * b[s * stride + d + 1u];
+  for (unsigned int s = t; s < splits; s += BLOCK)
+  {
+    unsigned long long sb = (unsigned long long)s * stride + d;
+    den += expf(b[sb] - mx) * b[sb + 1u];
+  }
+  red[t] = den;
+  __syncthreads();
+  for (unsigned int w = BLOCK >> 1; w > 0u; w >>= 1)
+  {
+    if (t < w)
+      red[t] += red[t + w];
+    __syncthreads();
+  }
+  den = red[0];
   if (sinks != 0)
     den += expf(sinks[h] - mx); // a share without a value
-  for (unsigned int k = t; k < d; k += BLOCK)
+  // the weighted sums, MERGE_CHUNK ranges at a time; each thread keeps the
+  // sums of its output dimensions t, t + BLOCK ..
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (unsigned int c0 = 0u; c0 < splits; c0 += MERGE_CHUNK)
   {
-    float acc = 0.0f;
-    for (unsigned int s = 0u; s < splits; s++)
-      acc += expf(b[s * stride + d] - mx) * b[s * stride + k];
-    y[((unsigned long long)r * heads + h) * d + k] = acc / den;
+    unsigned int cn = min(MERGE_CHUNK, splits - c0);
+    for (unsigned int s = t; s < cn; s += BLOCK)
+      ws[s] = expf(b[(unsigned long long)(c0 + s) * stride + d] - mx);
+    __syncthreads();
+#pragma unroll
+    for (unsigned int c = 0u; c < 4u; c++)
+    {
+      unsigned int k = t + c * BLOCK;
+      if (k < d)
+        for (unsigned int s = 0u; s < cn; s++)
+          acc[c] += ws[s] * b[(unsigned long long)(c0 + s) * stride + k];
+    }
+    __syncthreads(); // ws is refilled by the next chunk
+  }
+#pragma unroll
+  for (unsigned int c = 0u; c < 4u; c++)
+  {
+    unsigned int k = t + c * BLOCK;
+    if (k < d)
+      y[((unsigned long long)r * heads + h) * d + k] = acc[c] / den;
   }
 }
 

@@ -943,6 +943,7 @@ var
   e: double;
   id: integer;
   flash, f16: boolean;
+  runs: Int64;
 begin
   if not HasDevice then
     exit;
@@ -1012,8 +1013,20 @@ begin
         vk.SplitKeys := i and 1;
         vk.UseDecodeAttention := vk.HasDecodeAttention and (i >= 2);
         id := ids[i];
+        runs := vk.DecodeRuns;
         model.Forward(c1, @id, 1, pointer(d1));
         vk.Forward(c2, @id, 1, pointer(d2));
+        // attndec.comp ran where it is on - for a GQA group of up to 2 on any
+        // device that has it (NVIDIA: the FAST build for those only)
+        if not vk.UseDecodeAttention then
+          CheckUtf8(vk.DecodeRuns = runs, '% attndec off in decode step %', [aName, i])
+        else if model.Config.Heads div model.Config.KvHeads <= 2 then
+          CheckUtf8(vk.DecodeRuns > runs, '% attndec ran in decode step %', [aName, i])
+        else if fVk.VendorId = $10DE then
+          // NVIDIA: the FAST build holds 2 queries, a larger group keeps
+          // attention.comp
+          CheckUtf8(vk.DecodeRuns = runs, '% % attndec not for a group of % (step %)',
+            [aName, aSub, model.Config.Heads div model.Config.KvHeads, i]);
         e := RelError(pointer(d2), pointer(d1), v);
         CheckUtf8(e <= TOL[f16],
           '% KvF16=% SplitKeys=% attndec=% decode step %: relative error %',
@@ -1918,6 +1931,8 @@ begin
   // 16 query heads on one KV head: a flash.comp prefill groups 16 heads, the
   // window layer must fall back to attention.comp's 8 (make_reference_d4b.py)
   CheckAttentionRanges('tiny-qwen3-sliding', 'g16');
+  // 8 on 2: a GQA group of 4, which attndec.comp -DFAST does not take (B22 2e)
+  CheckAttentionRanges('tiny-qwen3-sliding', 'g4');
 end;
 
 
@@ -3669,6 +3684,7 @@ type
 var
   ref: TInferCpuBackend;
   pQk, pQk16, pAtt, pAtt16, pAtt512, pAtt512_16, pMerge, pGeGlu, pScale: TInferVkPipeline;
+  pDec2, pDec2_16: TInferVkPipeline; // attndec.comp -DFAST (NVIDIA)
 
   function Up(const v: TSingleDynArray): TInferVkBuffer;
   begin
@@ -3689,12 +3705,14 @@ var
   // those rows over the whole cache, against the CPU - as the CUDA test; aF16:
   // the cache in half floats (its new rows within the rounding of a half
   // float, the attention over the halves as stored)
+  // - aDecode (B22 2e): attndec.comp -DFAST for one row (scale 0); aSinks: a
+  // sink per head; part[] and the cache rows after the new ones are NaN
   procedure AttentionCase(aRows, aHeads, aKvHeads, aHeadDim, aPast, aHeadBlock,
     aSplits, aRot, aWindow: PtrInt; aVNorm, aKIsV: boolean; aScale: single;
-    aF16: boolean);
+    aF16: boolean; aDecode: boolean = false; aSinks: boolean = false);
   var
     q, k, v, qn, kn, cs, cosv, sinv, keys, values, y, qc, yc, ones, kc,
-      vc: TSingleDynArray;
+      vc, sk, nan: TSingleDynArray;
     kh, vh: TWordDynArray;
     bq, bk, bv, bqn, bkn, bcs, bkc, bvc, by, bpart, bsk: TInferVkBuffer;
     qk: TQkPush;
@@ -3738,6 +3756,12 @@ var
       PCardinal(@keys[i])^ := $7fc00000;
       PCardinal(@values[i])^ := $7fc00000;
     end;
+    // the rows after the new ones: NaN - a read past the last key would show
+    for i := (aPast + aRows) * kvw to cp * kvw - 1 do
+    begin
+      PCardinal(@keys[i])^ := $7fc00000;
+      PCardinal(@values[i])^ := $7fc00000;
+    end;
     es := 4;
     if aF16 then
       es := 2;
@@ -3759,6 +3783,11 @@ var
     end;
     if aWindow > 0 then
       rb := 1; // a layer with a window: one row per work group
+    if aDecode then
+      if aF16 then
+        att0 := pDec2_16
+      else
+        att0 := pDec2;
     bq := Up(q);
     bk := Up(k);
     bv := Up(v);
@@ -3771,8 +3800,21 @@ var
     by := Up(y);
     bpart := TInferVkBuffer.Create(fVk, aHeads * aRows * aSplits * (aHeadDim + 2) * 4 + 4,
       true);
-    bsk := Up(cs); // no sinks: any buffer
+    sk := nil;
+    if aSinks then
+    begin
+      Fill(sk, aHeads, 58, 2);
+      sk[0] := 30;
+      bsk := Up(sk);
+    end
+    else
+      bsk := Up(cs); // no sinks: any buffer
     try
+      // every range written, the empty ones too: NaN left would show
+      SetLength(nan, aHeads * aRows * aSplits * (aHeadDim + 2));
+      for i := 0 to high(nan) do
+        PCardinal(@nan[i])^ := $7fc00000;
+      fVk.Upload(bpart, 0, pointer(nan), length(nan) * 4);
       if aF16 then
       begin
         SetLength(kh, cp * kvw);
@@ -3813,7 +3855,7 @@ var
       att.HeadBlock := aHeadBlock;
       att.RowBlock := rb;
       att.Window := aWindow;
-      att.HasSinks := 0;
+      att.HasSinks := ord(aSinks);
       att.Scale := aScale;
       fVk.Run(att0, [bq, bkc, bvc, by, bpart, bsk], @att, aHeads div aHeadBlock,
         (aRows + rb - 1) div rb, aSplits);
@@ -3823,7 +3865,7 @@ var
         mp.Heads := aHeads;
         mp.HeadDim := aHeadDim;
         mp.Splits := aSplits;
-        mp.HasSinks := 0;
+        mp.HasSinks := ord(aSinks);
         fVk.Run(pMerge, [bpart, by, bsk], @mp, aHeads, aRows);
       end;
       SetLength(qc, length(q));
@@ -3882,10 +3924,11 @@ var
       [aHeadDim, aPast, aVNorm, aKIsV, aF16]));
     // the attention over the cache as stored (the NaN rows are not read)
     ref.CausalAttention(pointer(qc), aRows, aHeads, aHeadDim, pointer(kc),
-      pointer(vc), aPast, aKvHeads, pointer(y), aWindow, nil, aScale);
+      pointer(vc), aPast, aKvHeads, pointer(y), aWindow, pointer(sk), aScale);
     Near(yc, y, 2e-5, FormatUtf8('attention % rows after %, % heads / % KV heads ' +
-      'of %, % per block, % splits, window %, scale %, F16 %', [aRows, aPast, aHeads,
-      aKvHeads, aHeadDim, aHeadBlock, aSplits, aWindow, aScale, aF16]));
+      'of %, % per block, % splits, window %, scale %, F16 %, decode %, sinks %',
+      [aRows, aPast, aHeads, aKvHeads, aHeadDim, aHeadBlock, aSplits, aWindow, aScale,
+      aF16, aDecode, aSinks]));
   end;
 
   procedure GeGluAndScale(aCount: PtrInt);
@@ -3943,6 +3986,23 @@ begin
   pGeGlu := TInferVkPipeline.Create(fVk, @SPV_GEGLU, length(SPV_GEGLU), 2, 4);
   pScale := TInferVkPipeline.Create(fVk, @SPV_SCALE, length(SPV_SCALE), 1,
     SizeOf(TScalePush));
+  // attndec.comp -DFAST where TQwen3Vulkan runs it: NVIDIA, subgroups of 32
+  // with arithmetic in compute shaders (TInferVulkanBackend.SubgroupLinear)
+  pDec2 := nil;
+  pDec2_16 := nil;
+  if (fVk.VendorId = $10DE) and (fVk.SubgroupSize = 32) and
+     (fVk.ApiVersion >= VK_API_VERSION_1_1) and
+     (fVk.SubgroupStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
+     (fVk.SubgroupOperations and (VK_SUBGROUP_FEATURE_BASIC_BIT or
+       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT or VK_SUBGROUP_FEATURE_CLUSTERED_BIT) =
+       VK_SUBGROUP_FEATURE_BASIC_BIT or VK_SUBGROUP_FEATURE_ARITHMETIC_BIT or
+       VK_SUBGROUP_FEATURE_CLUSTERED_BIT) then
+  begin
+    pDec2 := TInferVkPipeline.Create(fVk, @SPV_ATTNDEC2, length(SPV_ATTNDEC2), 6,
+      SizeOf(TAttPush));
+    pDec2_16 := TInferVkPipeline.Create(fVk, @SPV_ATTNDEC2_F16,
+      length(SPV_ATTNDEC2_F16), 6, SizeOf(TAttPush));
+  end;
   try
     GeGluAndScale(100003);
     // heads of 512: 16 of 2 KV heads, K=V and a quarter rotating, as the full
@@ -3964,7 +4024,30 @@ begin
     AttentionCase(2, 4, 4, 384, 5, 1, 1, 0, 0, false, false, 0.3, false);
     // the plain heads as before (vnorm 0, scale 0)
     AttentionCase(3, 8, 2, 128, 20, 4, 2, 0, 0, false, false, 0, true);
+    // B22 2e: attnmerge.comp over more ranges than its chunk of weights (1024):
+    // 2,200 keys in 1,100 ranges of 2, with sinks
+    AttentionCase(1, 16, 8, 128, 2199, 2, 1100, 0, 0, false, false, 0, false, false,
+      true);
+    // attndec.comp -DFAST: one range, five, 256 over 301 keys (105 empty), a
+    // head of 64 (lanes 16-31 idle, the row after the last key NaN), GQA 1,
+    // a window, sinks (one range, several), the merge in two chunks
+    if pDec2 <> nil then
+    begin
+      AttentionCase(1, 16, 8, 128, 300, 2, 1, 0, 0, false, false, 0, false, true);
+      AttentionCase(1, 16, 8, 128, 300, 2, 5, 0, 0, false, false, 0, true, true);
+      AttentionCase(1, 16, 8, 128, 300, 2, 256, 0, 0, false, false, 0, true, true);
+      AttentionCase(1, 16, 8, 64, 300, 2, 5, 0, 0, false, false, 0, false, true);
+      AttentionCase(1, 8, 8, 128, 300, 1, 7, 0, 0, false, false, 0, true, true);
+      AttentionCase(1, 16, 8, 128, 300, 2, 5, 0, 64, false, false, 0, true, true,
+        true);
+      AttentionCase(1, 16, 8, 128, 300, 2, 1, 0, 0, false, false, 0, false, true,
+        true);
+      AttentionCase(1, 16, 8, 128, 2199, 2, 1100, 0, 0, false, false, 0, true, true,
+        true);
+    end;
   finally
+    pDec2_16.Free;
+    pDec2.Free;
     pScale.Free;
     pGeGlu.Free;
     pMerge.Free;

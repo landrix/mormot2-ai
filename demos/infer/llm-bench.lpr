@@ -18,6 +18,12 @@
 //     floats (TDecoderModel.KvF16; not with ref or exact)
 //   - LAI_ATTN_ROWS=1: the CPU attention without the tiled prefill path
 //     (TInferCpuFastBackend.TiledAttention false), for A/B measurements
+//   - LAI_SPLIT_KEYS, LAI_SPLIT_GROUPS (vulkan, cuda): SplitKeys and
+//     SplitGroups of the device; LAI_DECODE_ATTN=0/1 (vulkan, cuda):
+//     UseDecodeAttention; LAI_DECODE_GROUPS, LAI_DECODE_KEYS (vulkan):
+//     DecodeGroups and DecodeKeys - for
+//     tuning; the device decode prints a hash of the greedy tokens (after 16
+//     steps / all), to see that two settings decode alike
 //   - LAI_ROUTE_HOST=1: a model with experts chooses them on the host in
 //     every decode step too (RouteOnDevice false), for comparison
 //   e.g.   llm-bench vendor/models/qwen3-0.6b 200 32
@@ -106,6 +112,12 @@ constructor TTimedBackend.Create(aInner: TInferBackend);
 begin
   inherited Create;
   fInner := aInner;
+end;
+
+/// an integer from the environment, aDefault when it is not set
+function EnvInt(const aName: string; aDefault: integer): integer;
+begin
+  result := StrToIntDef(GetEnvironmentVariable(aName), aDefault);
 end;
 
 function TTimedBackend.Supports(aOp: TInferOp; aWeights: TInferDType): boolean;
@@ -368,6 +380,7 @@ var
   dctx: TQwen3Context;
   logits: TSingleDynArray;
   id: integer;
+  hash16, hashAll: cardinal; // the greedy tokens of the first 16 / all steps
   t0, t1, prefillUs, decodeUs: Int64;
   mode: RawUtf8;
   weights: TInferDType;
@@ -463,6 +476,16 @@ begin
           dev := TQwen3Vulkan.Create(model, gpu);
           TQwen3Vulkan(dev).KvF16 := GetEnvironmentVariable('LAI_KV_F32') <> '1';
           TQwen3Vulkan(dev).RouteOnDevice := GetEnvironmentVariable('LAI_ROUTE_HOST') <> '1';
+          TQwen3Vulkan(dev).SplitKeys := EnvInt('LAI_SPLIT_KEYS', TQwen3Vulkan(dev).SplitKeys);
+          TQwen3Vulkan(dev).SplitGroups := EnvInt('LAI_SPLIT_GROUPS', TQwen3Vulkan(dev).SplitGroups);
+          TQwen3Vulkan(dev).DecodeGroups := EnvInt('LAI_DECODE_GROUPS', TQwen3Vulkan(dev).DecodeGroups);
+          if GetEnvironmentVariable('LAI_DECODE_ATTN') <> '' then
+            TQwen3Vulkan(dev).UseDecodeAttention := GetEnvironmentVariable('LAI_DECODE_ATTN') = '1';
+          TQwen3Vulkan(dev).DecodeKeys := EnvInt('LAI_DECODE_KEYS', TQwen3Vulkan(dev).DecodeKeys);
+          ConsoleWrite('attention: split keys %, split groups %, attndec.comp % ' +
+            '(% groups, from % keys)', [TQwen3Vulkan(dev).SplitKeys,
+            TQwen3Vulkan(dev).SplitGroups, TQwen3Vulkan(dev).UseDecodeAttention,
+            TQwen3Vulkan(dev).DecodeGroups, TQwen3Vulkan(dev).DecodeKeys]);
           ConsoleWrite('KV cache in half floats: %, experts chosen on the device: %',
             [TQwen3Vulkan(dev).KvF16, TQwen3Vulkan(dev).RouteOnDevice and
              TQwen3Vulkan(dev).DeviceRoutable]);
@@ -474,6 +497,13 @@ begin
           dev := TQwen3Cuda.Create(model, cu);
           TQwen3Cuda(dev).KvF16 := GetEnvironmentVariable('LAI_KV_F32') <> '1';
           TQwen3Cuda(dev).RouteOnDevice := GetEnvironmentVariable('LAI_ROUTE_HOST') <> '1';
+          TQwen3Cuda(dev).SplitKeys := EnvInt('LAI_SPLIT_KEYS', TQwen3Cuda(dev).SplitKeys);
+          TQwen3Cuda(dev).SplitGroups := EnvInt('LAI_SPLIT_GROUPS', TQwen3Cuda(dev).SplitGroups);
+          if GetEnvironmentVariable('LAI_DECODE_ATTN') <> '' then
+            TQwen3Cuda(dev).UseDecodeAttention := GetEnvironmentVariable('LAI_DECODE_ATTN') = '1';
+          ConsoleWrite('attention: split keys %, split groups %, attndec %',
+            [TQwen3Cuda(dev).SplitKeys, TQwen3Cuda(dev).SplitGroups,
+             TQwen3Cuda(dev).UseDecodeAttention]);
           ConsoleWrite('KV cache in half floats: %, experts chosen on the device: %',
             [TQwen3Cuda(dev).KvF16, TQwen3Cuda(dev).RouteOnDevice and
              TQwen3Cuda(dev).DeviceRoutable]);
@@ -507,20 +537,28 @@ begin
           gpu.Vulkan.ProfileReset;
         end;
         n := 0;
+        hashAll := 0;
+        hash16 := 0;
         QueryPerformanceMicroSeconds(t0);
         for i := 1 to newTokens do
         begin
           id := InferArgMax(pointer(logits), model.Config.VocabSize);
+          hashAll := hashAll * 31 + cardinal(id);
+          if i = 16 then
+            hash16 := hashAll;
           dev.Forward(dctx, @id, 1, pointer(logits));
           inc(n);
         end;
         QueryPerformanceMicroSeconds(t1);
+        if newTokens < 16 then
+          hash16 := hashAll;
         decodeUs := t1 - t0;
         ConsoleWrite('decode: % tokens in % ms = % tokens/s (% ms/token)',
           [n, decodeUs div 1000, n * 1000000 / decodeUs, decodeUs / 1000 / n]);
         if (gpu <> nil) and gpu.Vulkan.Profile then
           ConsoleWrite('  %', [gpu.Vulkan.ProfileText]);
-        ConsoleWrite('context: % tokens, peak % MB', [dctx.Length, PeakRssMB]);
+        ConsoleWrite('context: % tokens, peak % MB, tokens hash % / %',
+          [dctx.Length, PeakRssMB, hash16, hashAll]);
       finally
         dctx.Free;
         dev.Free;

@@ -972,7 +972,7 @@ var
   ops: TInferCuModule;
   ref: TInferCpuBackend;
   kNorm, kAdd, kSwi, kQk, kAtt, kMerge, kAtt512, kGeGlu, kScale, kQk16, kAtt16,
-    kAtt512_16: TCuHandle;
+    kAtt512_16, kDec, kDec16: TCuHandle;
   bufs: array of TInferCuBuffer;
 
   // a device copy of v (freed at the end)
@@ -1106,11 +1106,15 @@ var
   // Gemma 4 (D6e1): aVNorm the value norm, aKIsV the raw keys as values, aScale
   // the factor of the scores (0: 1 / sqrt(aHeadDim)); a head of more than 256
   // values through attention512
+  // aDecode (B22 2e): attndec in blocks of one warp (one row, aHeadBlock
+  // heads of up to 2, a head of up to 128)
+  // - part[] and the cache rows after the new ones are NaN: a range left
+  // unwritten or a read past the last key would show
   procedure AttentionCase(aRows, aHeads, aKvHeads, aHeadDim, aPast, aHeadBlock,
     aSplits: PtrInt; aNorm: boolean = true; aWindow: PtrInt = 0;
     aRope: boolean = true; aSinks: boolean = false; aHuge: boolean = false;
     aRot: PtrInt = 0; aVNorm: boolean = false; aKIsV: boolean = false;
-    aScale: single = 0);
+    aScale: single = 0; aDecode: boolean = false);
   var
     q, k, v, qn, kn, cs, cosv, sinv, keys, values, y, kc, vc, qc, yc,
       part, sk, ones: TSingleDynArray;
@@ -1118,7 +1122,7 @@ var
     rows, heads, kvHeads, headDim, past, splits, hb, rb, norm, rope,
       window, rot, vnorm: cardinal;
     eps: single;
-    half, kvw, cp, r, i: PtrInt;
+    half, kvw, cp, r, i, block: PtrInt;
     att: TCuHandle;
   begin
     half := aHeadDim shr 1;
@@ -1161,6 +1165,11 @@ var
         PCardinal(@keys[i])^ := $7fc00000;
         PCardinal(@values[i])^ := $7fc00000;
       end;
+    for i := (aPast + aRows) * kvw to cp * kvw - 1 do
+    begin
+      PCardinal(@keys[i])^ := $7fc00000;
+      PCardinal(@values[i])^ := $7fc00000;
+    end;
     pq := Up(q);
     pk := Up(k);
     pv := Up(v);
@@ -1188,11 +1197,19 @@ var
     att := kAtt;
     if aHeadDim > 256 then
       att := kAtt512;
+    block := 128;
+    if aDecode then
+    begin
+      att := kDec;
+      block := 32;
+    end;
     // every buffer up first: the two kernels then run back to back, with no
     // copy (which waits for the stream) between them
     SetLength(y, aRows * aHeads * aHeadDim);
     py := Up(y);
     SetLength(part, aHeads * aRows * aSplits * (aHeadDim + 2));
+    for i := 0 to high(part) do
+      PCardinal(@part[i])^ := $7fc00000;
     ppart := Up(part);
     sk := nil;
     psk := 0;
@@ -1210,7 +1227,7 @@ var
       128, aRows);
     fCu.Enqueue(att, [@pq, @pkc, @pvc, @py, @ppart, @rows, @heads, @headDim,
       @kvHeads, @past, @splits, @hb, @rb, @window, @psk, @aScale],
-      aHeads div aHeadBlock, 128, (aRows + PtrInt(rb) - 1) div PtrInt(rb), aSplits);
+      aHeads div aHeadBlock, block, (aRows + PtrInt(rb) - 1) div PtrInt(rb), aSplits);
     if aSplits > 1 then
       fCu.Enqueue(kMerge, [@ppart, @py, @rows, @heads, @headDim, @splits, @psk],
         aHeads, 128, aRows);
@@ -1246,15 +1263,17 @@ var
     MoveFast(pointer(v)^, values[aPast * kvw], aRows * kvw * 4);
     Near(qc, q, 1e-5, FormatUtf8('qkrope q % rows, % heads of %',
       [aRows, aHeads, aHeadDim]));
-    // the NaN rows before a window: not compared (NaN is never near)
+    // the NaN rows before a window and after the new rows: not compared (NaN
+    // is never near)
     i := 0;
     if aWindow > 0 then
       i := MaxPtrInt(aPast - aWindow + 1, 0) * kvw;
-    Near(copy(kc, i, length(kc) - i), copy(keys, i, length(keys) - i), 1e-5,
-      FormatUtf8('qkrope keys after %', [aPast]));
+    Near(copy(kc, i, (aPast + aRows) * kvw - i), copy(keys, i, (aPast + aRows) * kvw - i),
+      1e-5, FormatUtf8('qkrope keys after %', [aPast]));
     if aVNorm then
       // the NaN rows before a window: not compared (i from the keys above)
-      Near(copy(vc, i, length(vc) - i), copy(values, i, length(values) - i), 1e-5,
+      Near(copy(vc, i, (aPast + aRows) * kvw - i),
+        copy(values, i, (aPast + aRows) * kvw - i), 1e-5,
         FormatUtf8('qkrope normed values after %', [aPast]))
     else
       Check(CompareMem(pointer(vc), pointer(values), length(values) * 4),
@@ -1264,26 +1283,29 @@ var
     // huge sinks: the weights of the keys are subnormal floats on both sides
     Near(yc, y, 2e-5 + ord(aHuge) * 1e-4, FormatUtf8(
       'attention % rows after %, % heads / % KV heads of %, % per block, % ' +
-      'splits, window %, rope %, sinks % (huge %), vnorm %, K=V %, scale %',
+      'splits, window %, rope %, sinks % (huge %), vnorm %, K=V %, scale %, decode %',
       [aRows, aPast, aHeads, aKvHeads, aHeadDim, aHeadBlock, aSplits, aWindow, aRope,
-      aSinks, aHuge, aVNorm, aKIsV, aScale]));
+      aSinks, aHuge, aVNorm, aKIsV, aScale, aDecode]));
   end;
 
   // the cache in half floats (qkrope16, attention16 / attention512_16): the
   // new rows of the cache against the CPU's within the rounding of a half
   // float, the attention against the CPU's over the halves the device stored
+  // - aWindow, aSinks and aDecode as AttentionCase: the cached halves before
+  // a window and after the new rows NaN, part[] NaN
   procedure Attention16Case(aRows, aHeads, aKvHeads, aHeadDim, aPast, aHeadBlock,
-    aSplits: PtrInt; aRot: PtrInt; aVNorm, aKIsV: boolean; aScale: single);
+    aSplits: PtrInt; aRot: PtrInt; aVNorm, aKIsV: boolean; aScale: single;
+    aWindow: PtrInt = 0; aSinks: boolean = false; aDecode: boolean = false);
   var
     q, k, v, qn, kn, cs, cosv, sinv, keys, values, y, qc, yc, part, ones,
-      kc, vc: TSingleDynArray;
+      kc, vc, sk: TSingleDynArray;
     kh, vh: TWordDynArray;
     bk, bv: TInferCuBuffer;
     pq, pk, pv, pqn, pkn, pcs, pkc, pvc, py, ppart, psk: TCuDevicePtr;
     rows, heads, kvHeads, headDim, past, splits, hb, rb, norm, rope, window,
       rot, vnorm: cardinal;
     eps: single;
-    half, kvw, cp, r, i: PtrInt;
+    half, kvw, cp, r, i, block, first: PtrInt;
     att: TCuHandle;
   begin
     half := aHeadDim shr 1;
@@ -1319,6 +1341,20 @@ var
       kh[i] := InferSingleToHalf(keys[i]);
       vh[i] := InferSingleToHalf(values[i]);
     end;
+    // the rows no query sees, and the rows after the new ones: NaN
+    first := 0;
+    if aWindow > 0 then
+      first := MaxPtrInt(aPast - aWindow + 1, 0);
+    for i := 0 to first * kvw - 1 do
+    begin
+      kh[i] := $7e00;
+      vh[i] := $7e00;
+    end;
+    for i := (aPast + aRows) * kvw to cp * kvw - 1 do
+    begin
+      kh[i] := $7e00;
+      vh[i] := $7e00;
+    end;
     bk := TInferCuBuffer.Create(fCu, cp * kvw * 2);
     bv := TInferCuBuffer.Create(fCu, cp * kvw * 2);
     try
@@ -1345,23 +1381,39 @@ var
       eps := 1e-6;
       norm := 1;
       rope := 1;
-      window := 0;
+      window := aWindow;
       rot := aRot;
       vnorm := ord(aVNorm);
       att := kAtt16;
       if aHeadDim > 256 then
         att := kAtt512_16;
+      block := 128;
+      if aDecode then
+      begin
+        att := kDec16;
+        block := 32;
+      end;
       SetLength(y, aRows * aHeads * aHeadDim);
       py := Up(y);
       SetLength(part, aHeads * aRows * aSplits * (aHeadDim + 2));
+      for i := 0 to high(part) do
+        PCardinal(@part[i])^ := $7fc00000;
       ppart := Up(part);
       psk := 0;
+      sk := nil;
+      if aSinks then
+      begin
+        Fill(sk, aHeads, 38, 2);
+        sk[0] := 30;
+        psk := Up(sk);
+      end;
       fCu.Enqueue(kQk16, [@pq, @pk, @pv, @pqn, @pkn, @pcs, @pkc, @pvc, @rows, @heads,
         @kvHeads, @headDim, @past, @eps, @norm, @rope, @rot, @vnorm],
         aHeads + aKvHeads, 128, aRows);
       fCu.Enqueue(att, [@pq, @pkc, @pvc, @py, @ppart, @rows, @heads, @headDim,
         @kvHeads, @past, @splits, @hb, @rb, @window, @psk, @aScale],
-        aHeads div aHeadBlock, 128, (aRows + PtrInt(rb) - 1) div PtrInt(rb), aSplits);
+        aHeads div aHeadBlock, block, (aRows + PtrInt(rb) - 1) div PtrInt(rb),
+        aSplits);
       if aSplits > 1 then
         fCu.Enqueue(kMerge, [@ppart, @py, @rows, @heads, @headDim, @splits, @psk],
           aHeads, 128, aRows);
@@ -1402,8 +1454,8 @@ var
     Near(copy(vc, aPast * kvw, aRows * kvw), v, 1e-3,
       FormatUtf8('qkrope16 values of % after % (vnorm %, K=V %)',
       [aHeadDim, aPast, aVNorm, aKIsV]));
-    // the cached rows untouched
-    for i := 0 to aPast * kvw - 1 do
+    // the cached rows untouched (the NaN ones before a window not compared)
+    for i := first * kvw to aPast * kvw - 1 do
       if (kc[i] <> InferHalfToSingle(InferSingleToHalf(keys[i]))) or
          (vc[i] <> InferHalfToSingle(InferSingleToHalf(values[i]))) then
       begin
@@ -1412,10 +1464,10 @@ var
       end;
     // the attention over the halves as stored
     ref.CausalAttention(pointer(qc), aRows, aHeads, aHeadDim, pointer(kc),
-      pointer(vc), aPast, aKvHeads, pointer(y), 0, nil, aScale);
+      pointer(vc), aPast, aKvHeads, pointer(y), aWindow, pointer(sk), aScale);
     Near(yc, y, 2e-5, FormatUtf8('attention16 % rows after %, % heads / % KV heads ' +
-      'of %, % splits, scale %', [aRows, aPast, aHeads, aKvHeads, aHeadDim, aSplits,
-      aScale]));
+      'of %, % splits, scale %, window %, sinks %, decode %', [aRows, aPast, aHeads,
+      aKvHeads, aHeadDim, aSplits, aScale, aWindow, aSinks, aDecode]));
   end;
 
   // GeGLU (Gemma) and the layer scalar against the CPU
@@ -1467,6 +1519,8 @@ begin
     kQk16 := ops.Kernel('qkrope16');
     kAtt16 := ops.Kernel('attention16');
     kAtt512_16 := ops.Kernel('attention512_16');
+    kDec := ops.Kernel('attndec');
+    kDec16 := ops.Kernel('attndec16');
     NormAndAdd(5, 1024, 128);
     NormAndAdd(3, 100, 128); // no multiple of the block
     NormAndAdd(1, 5120, 1024); // a decode step as TQwen3Cuda runs it
@@ -1524,6 +1578,56 @@ begin
     Attention16Case(1, 16, 2, 512, 300, 8, 5, 128, true, true, 1);
     Attention16Case(5, 16, 8, 256, 40, 2, 1, 0, true, false, 1);
     Attention16Case(3, 8, 2, 128, 20, 4, 2, 0, false, false, 0);
+    // B22 2e: attndec, a decoded row in blocks of one warp - one range, five,
+    // 256 ranges over 301 keys (chunks of 2: 105 ranges empty), 9 keys in 4
+    // ranges, a head of 64 (lanes 16-31 idle, the row after the last key
+    // NaN), of 32, GQA 1, windows, sinks (one range, several, huge), a scale
+    AttentionCase(1, 16, 8, 128, 300, 2, 1, true, 0, true, false, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 16, 8, 128, 300, 2, 5, true, 0, true, false, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 16, 8, 128, 300, 2, 256, true, 0, true, false, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 4, 4, 64, 8, 1, 4, true, 0, true, false, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 16, 8, 64, 300, 2, 5, true, 0, true, false, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 4, 2, 32, 40, 2, 3, true, 0, true, false, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 8, 8, 128, 300, 1, 7, true, 0, true, false, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 16, 8, 128, 300, 2, 5, true, 64, true, false, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 16, 8, 128, 300, 2, 100, true, 64, true, false, false, 0,
+      false, false, 0, true); // more ranges than the window has keys
+    AttentionCase(1, 16, 8, 128, 300, 2, 1, true, 400, true, false, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 4, 2, 64, 130, 2, 1, true, 1, true, false, false, 0, false,
+      false, 0, true); // a row that sees itself only
+    AttentionCase(1, 16, 8, 128, 300, 2, 1, false, 0, true, true, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 16, 8, 128, 300, 2, 5, false, 0, true, true, false, 0, false,
+      false, 0, true);
+    AttentionCase(1, 16, 8, 128, 300, 2, 5, false, 0, true, true, true, 0, false,
+      false, 0, true);
+    AttentionCase(1, 16, 8, 128, 300, 2, 1, false, 0, true, true, true, 0, false,
+      false, 0, true);
+    AttentionCase(1, 4, 4, 64, 20, 1, 3, true, 0, true, false, false, 0, false,
+      false, 0.3, true);
+    Attention16Case(1, 16, 8, 128, 300, 2, 1, 0, false, false, 0, 0, false, true);
+    Attention16Case(1, 16, 8, 128, 300, 2, 5, 0, false, false, 0, 0, false, true);
+    Attention16Case(1, 16, 8, 128, 300, 2, 256, 0, false, false, 0, 0, false, true);
+    Attention16Case(1, 16, 8, 64, 300, 2, 5, 0, false, false, 0, 0, false, true);
+    Attention16Case(1, 16, 8, 128, 300, 2, 5, 0, false, false, 0, 64, true, true);
+    Attention16Case(1, 16, 8, 128, 300, 2, 1, 0, false, false, 0, 64, true, true);
+    Attention16Case(1, 4, 4, 64, 20, 1, 3, 0, false, false, 0.3, 0, false, true);
+    // the old kernel over a half cache with a window and sinks (the helper
+    // takes them now)
+    Attention16Case(3, 8, 2, 128, 300, 2, 4, 0, false, false, 0, 64, true);
+    // attnmerge over more ranges than its chunk of weights (1024): 2,200 keys
+    // in 1,100 ranges of 2, every one of the second chunk holding keys
+    AttentionCase(1, 16, 8, 128, 2199, 2, 1100, true, 0, true, true, false, 0, false,
+      false, 0, true);
   finally
     for i := 0 to high(bufs) do
       bufs[i].Free;
@@ -1555,6 +1659,7 @@ var
   cmp: TInferCompare;
   id: integer;
   out1, out2: TIntegerDynArray;
+  runs: Int64;
 begin
   if not HasDevice then
     exit;
@@ -1607,15 +1712,31 @@ begin
         CheckUtf8(cmp.Cosine >= 0.999, 'Q8_0 prompt logits: %',
           [InferCompareText(cmp)]);
       end;
-      // decoding, one token at a time - the keys of a row in one range or
-      // cut into ranges of 64; kernel by kernel, then as a graph
-      for i := 0 to 4 do
+      // decoding, one token at a time - the keys of a row in one range
+      // (SplitKeys 0, steps 4 and 5) or cut into ranges; kernel by kernel
+      // (steps 0, 1), then as a graph; through attndec (group 2, heads of 32)
+      // but in steps 3 and 5 (B22 2e):
+      // - the graph changes its attention kernel with the merge (2-3) and
+      //   without it (4-5: one range, the same topology)
+      // - steps 6-23 cross 320 keys: attndec's ranges of 32 grow from 10 to
+      //   11 inside the graph; step 22 caps them with SplitGroups 16 (2 head
+      //   blocks: 8 ranges)
+      for i := 0 to 23 do
       begin
         id := ids[i];
-        vk.SplitKeys := (i and 1) * 64;
+        vk.SplitKeys := 64;
+        if (i = 4) or (i = 5) then
+          vk.SplitKeys := 0;
+        vk.SplitGroups := 2048;
+        if i = 22 then
+          vk.SplitGroups := 16;
         vk.UseGraphs := i >= 2;
+        vk.UseDecodeAttention := (i <> 3) and (i <> 5);
+        runs := vk.DecodeRuns;
         model.Forward(c1, @id, 1, pointer(l1));
         vk.Forward(c2, @id, 1, pointer(l2));
+        CheckUtf8((vk.DecodeRuns > runs) = vk.UseDecodeAttention,
+          'attndec ran in decode step %: %', [i, vk.DecodeRuns - runs]);
         if k and 1 = 0 then
         begin
           e := RelError(pointer(l2), pointer(l1), v);
@@ -1629,6 +1750,7 @@ begin
             [i, InferCompareText(cmp)]);
         end;
       end;
+      vk.SplitGroups := 2048;
       // a reused prefix: the cache cut back, then other tokens
       Check(vk.Reuse(c2, pointer(ids), 100) = 99, 'reuse');
       c1.Truncate(99);
@@ -1915,6 +2037,9 @@ begin
         CheckUtf8(e <= TOL[f16],
           'head dimension 256 (KvF16 %), decode step %: relative error %', [f16, i, e]);
       end;
+      // a head of 256: never attndec (its lanes hold 128 values, B22 2e)
+      CheckUtf8(cu.DecodeRuns = 0, 'head dimension 256: % layers through attndec',
+        [cu.DecodeRuns]);
     end;
   finally
     c2.Free;
@@ -2562,10 +2687,11 @@ end;
 
 procedure TTestInferCuda.SlidingWindowMatchesCpu;
 const
-  NAMES: array[0..2] of RawUtf8 = ('tiny-qwen3-sliding', 'tiny-smollm3',
-    'tiny-qwen3-sliding');
-  /// the third: 16 query heads on one KV head (make_reference_d4b.py)
-  SUBS: array[0..2] of TFileName = ('', '', 'g16');
+  NAMES: array[0..3] of RawUtf8 = ('tiny-qwen3-sliding', 'tiny-smollm3',
+    'tiny-qwen3-sliding', 'tiny-qwen3-sliding');
+  /// the third: 16 query heads on one KV head, the fourth 8 on 2 - a GQA
+  // group of 4, which attndec does not take (make_reference_d4b.py)
+  SUBS: array[0..3] of TFileName = ('', '', 'g16', 'g4');
   PROMPT = 300; // more than one chunk of the device (256)
   TOL: array[boolean] of double = (1e-4, 4e-3);
 var
@@ -2582,6 +2708,7 @@ var
   seed: cardinal;
   e: double;
   id: integer;
+  runs: Int64;
 begin
   if not HasDevice then
     exit;
@@ -2635,11 +2762,17 @@ begin
         for i := 0 to 3 do
         begin
           id := ids[i];
+          runs := dev.DecodeRuns;
           model.Forward(c1, @id, 1, pointer(b1));
           dev.Forward(c2, @id, 1, pointer(b2));
           e := RelError(pointer(b2), pointer(b1), v);
           CheckUtf8(e <= TOL[k >= 2], '% KvF16=% SplitKeys=% decode step %: ' +
             'relative error %', [NAMES[m], k >= 2, k and 1, i, e]);
+          // attndec for a GQA group of up to 2 only (B22 2e)
+          CheckUtf8((dev.DecodeRuns > runs) =
+            (model.Config.Heads div model.Config.KvHeads <= 2),
+            '% % attndec in decode step %: % layers', [NAMES[m], SUBS[m], i,
+            dev.DecodeRuns - runs]);
         end;
         c1.Truncate(PROMPT);
         // back to 3 tokens, behind the window: the device keeps every row

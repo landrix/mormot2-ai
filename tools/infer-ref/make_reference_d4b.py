@@ -5,6 +5,9 @@ on layer 1) with 16 query heads on one KV head - a GQA group of 16, more than th
 of attention.comp, which a window layer of a flash.comp prefill must still respect. Random
 BF16 weights (seeded); the tests compare the GPU with the CPU on this model, so no
 transformers output is stored.
+tests/data/infer-ref/tiny-qwen3-sliding/g4 (backlog B22 2e): the same with 8 query heads
+on 2 KV heads - a GQA group of 4, beyond the 2 queries of the decode kernels attndec
+(CUDA) and attndec.comp -DFAST (Vulkan on NVIDIA), which the devices must not take for it.
 
     python tools/infer-ref/make_reference_d4b.py
 """
@@ -16,9 +19,10 @@ import numpy as np
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 SRC = os.path.join(ROOT, "tests", "data", "infer-ref", "tiny-qwen3-sliding")
-OUT = os.path.join(SRC, "g16")
+# the variants: folder, query heads, KV heads, seed
+VARIANTS = [("g16", 16, 1, 20261019), ("g4", 8, 2, 20261130)]
 
-HIDDEN, HEADS, KV, HD, FFN, VOCAB, LAYERS = 64, 16, 1, 16, 160, 96, 2
+HIDDEN, HD, FFN, VOCAB, LAYERS = 64, 16, 160, 96, 2
 
 
 def bf16(a):
@@ -27,8 +31,9 @@ def bf16(a):
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
 
 
-def main():
-    rng = np.random.default_rng(20261019)
+def make(name, HEADS, KV, seed):
+    OUT = os.path.join(SRC, name)
+    rng = np.random.default_rng(seed)
     cfg = json.load(open(os.path.join(SRC, "config.json"), encoding="utf-8"))
     cfg["num_attention_heads"] = HEADS
     cfg["num_key_value_heads"] = KV
@@ -67,6 +72,11 @@ def main():
         json.dump(cfg, f, indent=1)
         f.write("\n")
     print("written:", OUT, offset, "bytes of weights")
+
+
+def main():
+    for v in VARIANTS:
+        make(*v)
 
 
 if __name__ == "__main__":

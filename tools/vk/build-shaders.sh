@@ -32,6 +32,10 @@ ARGS+=("SPV_LINEAR8_IDS=$TMP/linear8_ids.spv" "SPV_LINEAR8_IDS_SG=$TMP/linear8_i
 "$GLSLANG" -V --target-env vulkan1.1 -Os -o "$TMP/attndec.spv" attndec.comp > "$TMP/attndec.log" || { cat "$TMP/attndec.log"; exit 1; }
 "$GLSLANG" -V --target-env vulkan1.1 -Os -DKVF16 -o "$TMP/attndec_f16.spv" attndec.comp > "$TMP/attndec_f16.log" || { cat "$TMP/attndec_f16.log"; exit 1; }
 ARGS+=("SPV_ATTNDEC=$TMP/attndec.spv" "SPV_ATTNDEC_F16=$TMP/attndec_f16.spv")
+# attndec.comp -DFAST (NVIDIA, B22 2e): 2 queries, 4 keys per pass
+"$GLSLANG" -V --target-env vulkan1.1 -Os -DFAST -o "$TMP/attndec2.spv" attndec.comp > "$TMP/attndec2.log" || { cat "$TMP/attndec2.log"; exit 1; }
+"$GLSLANG" -V --target-env vulkan1.1 -Os -DFAST -DKVF16 -o "$TMP/attndec2_f16.spv" attndec.comp > "$TMP/attndec2_f16.log" || { cat "$TMP/attndec2_f16.log"; exit 1; }
+ARGS+=("SPV_ATTNDEC2=$TMP/attndec2.spv" "SPV_ATTNDEC2_F16=$TMP/attndec2_f16.spv")
 # variants: the KV cache in half floats (TQwen3Vulkan.KvF16)
 for n in qkrope attention flash; do
   "$GLSLANG" -V --target-env vulkan1.0 -Os -DKVF16 -o "$TMP/${n}_f16.spv" $n.comp > "$TMP/${n}_f16.log" || { cat "$TMP/${n}_f16.log"; exit 1; }

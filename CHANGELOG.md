@@ -9,6 +9,18 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-11
 
+- **2026-11-30 - B22 (long context) 2e: GPU decode attention.** A decoded token's attention runs
+  one warp per key range on NVIDIA (`attndec`/`attndec16` in `tools/cuda/ops.cu`, the
+  `-DFAST` build of `tools/vk/attndec.comp`): key and value rows read whole by the warp, two
+  queries, four keys per pass, one exp per key unless the maximum grows - for a GQA group of up
+  to 2 and heads of up to 128 (a group of 8 lost with it and keeps `attention`). `attnmerge`
+  (CUDA and Vulkan) computes the weights of the ranges once per block. `TQwen3Cuda.Partition`
+  returns one plan for sizing and launching (`TQwen3CuAttnPlan`); new `UseDecodeAttention`,
+  `SplitGroups`, `DecodeRuns`. Qwen3-0.6B Q8_0 decode on an RTX 5090 at 1,000 / 8,000 /
+  32,000 tokens of context: CUDA 531 -> 536 / 377 -> 428 / 189 -> 240 tokens/s, Vulkan at
+  32,000 161 -> 192; gpt-oss-20b at 32,000 (merge only) 117 -> 123. Raising `SPLIT_KEYS` did
+  nothing (measured, not taken). New fixture `tiny-qwen3-sliding/g4` (a GQA group of 4).
+  Runs: RTX (i9-14900K, RTX 5090, Windows x64) FPC and Delphi 13 0 / 21,495 each, Delphi 7 0 / 9,303; after the second Codex round CUDA / Vulkan suites again: FPC and Delphi 13 0 / 2,660 and 0 / 2,977, Delphi 7 0 / 60 and 0 / 2,749; Mac M5 Pro Vulkan 0 / 2,732; Snapdragon X Fast 0 / 2,685, Vulkan 2 / 2,768 (pre-existing, B25).
 - **2026-11-30 - B22 (long context) 2c: KV cache in half floats on the CPU.**
   `TDecoderModel.KvF16` (off by default) keeps the keys and values of a CPU context as IEEE
   halves: half the memory and half the reading of a long context. The paths widen the halves

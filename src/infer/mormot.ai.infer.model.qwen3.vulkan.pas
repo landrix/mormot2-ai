@@ -187,13 +187,16 @@ type
     fQkRope16, fAttention16, fFlash16: TInferVkPipeline;
     // attndec.comp, for a float or a half-float cache
     fDecode, fDecode16: TInferVkPipeline;
+    // attndec.comp -DFAST (NVIDIA, B22 2e): 2 queries, 4 keys per pass
+    fDecode2, fDecode2_16: TInferVkPipeline;
+    fDecodeRuns: Int64;
     fUseFlash, fKvF16, fUseDecode: boolean;
     fDecodeKeys: integer;
     fEpoch: integer; // the backend's WeightEpoch of the uploaded weights
     // the vocabulary rows of the head per binding (LinearPart): below
     // VocabSize, the head runs in parts
     fHeadPart: PtrInt;
-    fSplitKeys: integer;
+    fSplitKeys, fSplitGroups, fDecodeGroups: integer;
     // Gemma 4: attention.comp for heads of up to 512, GeGLU, the layer scalar;
     // the widest query and KV rows and head of all layers, and the rotary
     // factors per row of the second set (Rope2HeadDim / 2, 0 without)
@@ -203,7 +206,7 @@ type
     function Vector(v: PSingleArray; aCount: PtrInt): TInferVkBuffer;
     /// the attention of a layer whose KV heads serve aGroup heads each, its
     // heads of aHeadDim values, for aRows rows after aPast cached ones
-    procedure Plan(aCtx: TQwen3VkContext; aGroup, aHeadDim, aRows, aPast: PtrInt;
+    procedure Plan(aCtx: TQwen3VkContext; aGroup, aHeadDim, aWindow, aRows, aPast: PtrInt;
       out aPlan: TVkAttentionPlan);
     /// SwiGLU or GeGLU (Config.Activation) of aCount values
     procedure RecordGlu(aGate, aUp: TInferVkBuffer; aCount: PtrInt);
@@ -290,6 +293,13 @@ type
     // and tuning, the default (64) suits a discrete GPU
     property SplitKeys: integer
       read fSplitKeys write fSplitKeys;
+    /// the blocks of all key ranges of an attention call at most (2048)
+    property SplitGroups: integer
+      read fSplitGroups write fSplitGroups;
+    /// the work groups of the plain attndec.comp build in all (Apple, 256);
+    // the FAST build on NVIDIA cuts ranges of DECODE2_KEYS keys instead
+    property DecodeGroups: integer
+      read fDecodeGroups write fDecodeGroups;
     /// the attention of FLASH_ROWS token rows or more (prefill) through the
     // tiled flash.comp instead of attention.comp - possible with a head
     // dimension up to 128, work groups of 256 and 27 KB of shared memory, by
@@ -305,20 +315,28 @@ type
     // experts when each has its own, 0 for a dense layer - for tests
     function ExpertBuffers(aLayer: PtrInt): PtrInt;
     /// the attention of a decoded token (one row) from DecodeKeys cached keys
-    // on through attndec.comp - one subgroup per work group, no shared memory,
-    // 256 work groups - instead of attention.comp: by default on an Apple GPU
-    // (VendorId $106B) only, where Qwen3-0.6B decodes with 4000 tokens of
-    // context 2.6 times as fast in the attention, while an RTX 5090 is twice
-    // as fast with attention.comp; needs HasDecodeAttention
+    // on through attndec.comp - one subgroup per work group, no shared memory -
+    // instead of attention.comp; default true where HasDecodeAttention
+    // - an Apple GPU (VendorId $106B): the plain build in 256 work groups,
+    // Qwen3-0.6B decodes with 4000 tokens of context 2.6 times as fast in the
+    // attention
+    // - NVIDIA ($10DE): the FAST build (2 queries, 4 keys per pass) for a GQA
+    // group of up to 2, in ranges of 32-64 keys - the plain one in 256 work
+    // groups was half as fast as attention.comp on an RTX 5090 (B22 2e)
     property UseDecodeAttention: boolean
       read fUseDecode write fUseDecode;
-    /// UseDecodeAttention from this many keys (default 512: below, both
-    // kernels take about as long) - 0: always, for tests
+    /// UseDecodeAttention from this many keys (default 512 on Apple: below,
+    // both kernels take about as long; 4096 on NVIDIA, see DECODE2_MIN_KEYS)
+    // - 0: always, for tests
     property DecodeKeys: integer
       read fDecodeKeys write fDecodeKeys;
+    /// the layers recorded through attndec.comp so far (for the tests)
+    property DecodeRuns: Int64
+      read fDecodeRuns;
     /// true when the device runs attndec.comp: an Apple or NVIDIA GPU (a work
     // group of 32 is one subgroup there), subgroups of 32 with arithmetic
-    // (TInferVulkanBackend.SubgroupLinear), a head dimension up to 128
+    // (TInferVulkanBackend.SubgroupLinear), a head dimension up to 128 - the
+    // plain build on Apple, the FAST one (a GQA group of up to 2) on NVIDIA
     function HasDecodeAttention: boolean;
     /// the KV cache in half floats (default) instead of floats: half the
     // memory, and half the bytes the attention reads per decoded token -
@@ -442,6 +460,20 @@ const
   /// attndec.comp: the work groups of a decoded token's attention (head
   // blocks times key ranges), and the keys from which it is taken
   DECODE_GROUPS = 256;
+  /// attndec.comp -DFAST (NVIDIA): the queries of a work group (a GQA group
+  // of up to 2), ranges of DECODE2_KEYS keys - unlike CUDA, more ranges of
+  // 32 keys beat fewer of 64 at 8,000 keys on an RTX 5090 (B22 2e)
+  DECODE2_QUERIES = 2;
+  DECODE2_KEYS = 32;
+  /// DecodeKeys on NVIDIA: below about 3,500 keys attention.comp is faster
+  // (RTX 5090, Qwen3-0.6B: -9 % at 1,000-3,000 keys, +2 / +5 / +25 % at
+  // 4,000 / 8,000 / 12,000)
+  DECODE2_MIN_KEYS = 4096;
+  /// the key ranges of a row at most: the work groups in z every Vulkan
+  // device takes (maxComputeWorkGroupCount[2] >= 65535)
+  MAX_SPLITS = 65535;
+  /// fPart grows in steps of this many ranges (as TQwen3Cuda)
+  PART_STEP = 32;
   DECODE_KEYS = 512;
   /// the shared memory of flash.comp in bytes: queries, a tile of keys or
   // values, the scores and three floats per query
@@ -459,6 +491,17 @@ const
   // the residual, the layer scalar and the next input norm
   DENSEMOE_TAIL = 8;
   EXPERT_ROOM = 8;
+
+/// the key ranges fPart holds for aMost ranges of aRows rows: a decoded
+// token (one row) in steps of PART_STEP, so the buffer is not reallocated
+// every few tokens; several rows exactly (a step there would multiply by the
+// rows and could pass a device's binding limit - Codex review)
+function PartRanges(aMost, aRows: PtrInt): PtrInt;
+begin
+  result := aMost;
+  if aRows = 1 then
+    result := (aMost + PART_STEP - 1) div PART_STEP * PART_STEP;
+end;
 
 /// a device buffer of at least aBytes, reallocated (content lost) when smaller
 procedure NeedDevice(aVk: TInferVulkan; var aBuffer: TInferVkBuffer;
@@ -706,6 +749,8 @@ begin
   fModel := aModel;
   fBackend := aBackend;
   fSplitKeys := SPLIT_KEYS;
+  fSplitGroups := SPLIT_GROUPS;
+  fDecodeGroups := DECODE_GROUPS;
   fKvF16 := true;
   fVk := aBackend.Vulkan;
   // the row norms with work groups of 1024 or 512 where the device has them:
@@ -755,15 +800,29 @@ begin
      ((fVk.VendorId = $106B) or (fVk.VendorId = $10DE)) and
      (fMaxHeadDim <= 128) and (aModel.Config.AttentionScale = 0) then
   begin
-    fDecode := TInferVkPipeline.Create(fVk, @SPV_ATTNDEC, length(SPV_ATTNDEC), 6,
-      SizeOf(TAttentionPush));
-    fDecode.Name := 'attndec';
-    fDecode16 := TInferVkPipeline.Create(fVk, @SPV_ATTNDEC_F16,
-      length(SPV_ATTNDEC_F16), 6, SizeOf(TAttentionPush));
-    fDecode16.Name := 'attndec';
-    fUseDecode := fVk.VendorId = $106B; // Apple
+    if fVk.VendorId <> $10DE then // Apple: the plain build
+    begin
+      fDecode := TInferVkPipeline.Create(fVk, @SPV_ATTNDEC, length(SPV_ATTNDEC), 6,
+        SizeOf(TAttentionPush));
+      fDecode.Name := 'attndec';
+      fDecode16 := TInferVkPipeline.Create(fVk, @SPV_ATTNDEC_F16,
+        length(SPV_ATTNDEC_F16), 6, SizeOf(TAttentionPush));
+      fDecode16.Name := 'attndec';
+    end
+    else // NVIDIA: the FAST build only
+    begin
+      fDecode2 := TInferVkPipeline.Create(fVk, @SPV_ATTNDEC2, length(SPV_ATTNDEC2),
+        6, SizeOf(TAttentionPush));
+      fDecode2.Name := 'attndec2';
+      fDecode2_16 := TInferVkPipeline.Create(fVk, @SPV_ATTNDEC2_F16,
+        length(SPV_ATTNDEC2_F16), 6, SizeOf(TAttentionPush));
+      fDecode2_16.Name := 'attndec2';
+    end;
+    fUseDecode := true;
   end;
   fDecodeKeys := DECODE_KEYS;
+  if fDecode2 <> nil then
+    fDecodeKeys := DECODE2_MIN_KEYS;
   fAdd := TInferVkPipeline.Create(fVk, @SPV_ADD, length(SPV_ADD), 3, 4);
   fFill0 := TInferVkPipeline.Create(fVk, @SPV_FILL0, length(SPV_FILL0), 1, 4);
   fGather := TInferVkPipeline.Create(fVk, @SPV_GATHERROWS, length(SPV_GATHERROWS), 3,
@@ -864,7 +923,7 @@ end;
 
 function TQwen3Vulkan.HasDecodeAttention: boolean;
 begin
-  result := fDecode <> nil;
+  result := (fDecode <> nil) or (fDecode2 <> nil);
 end;
 
 destructor TQwen3Vulkan.Destroy;
@@ -898,6 +957,8 @@ begin
   fAdd.Free;
   fFlash16.Free;
   fFlash.Free;
+  fDecode2_16.Free;
+  fDecode2.Free;
   fDecode16.Free;
   fDecode.Free;
   fMerge.Free;
@@ -1719,10 +1780,10 @@ begin
   fBackend.RecordLinear(aCtx.fDevCore, aRows, vd, ly^.LinOut, h, aCtx.fDevTmp);
 end;
 
-procedure TQwen3Vulkan.Plan(aCtx: TQwen3VkContext; aGroup, aHeadDim, aRows,
+procedure TQwen3Vulkan.Plan(aCtx: TQwen3VkContext; aGroup, aHeadDim, aWindow, aRows,
   aPast: PtrInt; out aPlan: TVkAttentionPlan);
 var
-  queries, blocks, most, group: PtrInt;
+  queries, blocks, most, group, visible: PtrInt;
   f16: boolean;
 begin
   f16 := aCtx.fKvF16;
@@ -1759,24 +1820,49 @@ begin
     dec(aPlan.Hb);
   aPlan.Rb := queries div aPlan.Hb;
   blocks := (aRows + aPlan.Rb - 1) div aPlan.Rb;
+  // the keys the last row sees: more ranges than that would stay empty
+  visible := aPast + aRows;
+  if (aWindow > 0) and (visible > aWindow) then
+    visible := aWindow;
   aPlan.Splits := 1;
   if fSplitKeys > 0 then
-    aPlan.Splits := (aPast + aRows + fSplitKeys - 1) div fSplitKeys;
-  most := SPLIT_GROUPS div ((fModel.Config.Heads div aPlan.Hb) * blocks);
+    aPlan.Splits := (visible + fSplitKeys - 1) div fSplitKeys;
+  most := fSplitGroups div ((fModel.Config.Heads div aPlan.Hb) * blocks);
   if aPlan.Splits > most then
     aPlan.Splits := most;
-  // a decoded token: attndec.comp in DECODE_GROUPS work groups
-  if (aHeadDim <= 256) and fUseDecode and (fDecode <> nil) and (aRows = 1) and
-     (aPast + aRows >= fDecodeKeys) then
-  begin
-    aPlan.Att := fDecode;
-    if f16 then
-      aPlan.Att := fDecode16;
-    if fSplitKeys > 0 then // else one range, as attention.comp
-      aPlan.Splits := DECODE_GROUPS div (fModel.Config.Heads div aPlan.Hb);
-    if aPlan.Splits > aPast + aRows then
-      aPlan.Splits := aPast + aRows;
-  end;
+  if fUseDecode and (aRows = 1) and (visible >= fDecodeKeys) then
+    if fDecode2 <> nil then
+    begin
+      // NVIDIA: the FAST build for a GQA group of up to 2 (more queries per
+      // subgroup lost against attention.comp on CUDA), ranges of
+      // DECODE2_KEYS keys up to SplitGroups work groups (B22 2e)
+      if group <= DECODE2_QUERIES then
+      begin
+        aPlan.Att := fDecode2;
+        if f16 then
+          aPlan.Att := fDecode2_16;
+        if fSplitKeys > 0 then // else one range, as attention.comp
+        begin
+          aPlan.Splits := (visible + DECODE2_KEYS - 1) div DECODE2_KEYS;
+          most := fSplitGroups div (fModel.Config.Heads div aPlan.Hb);
+          if aPlan.Splits > most then
+            aPlan.Splits := most;
+        end;
+      end;
+    end
+    else if fDecode <> nil then
+    begin
+      // Apple: attndec.comp in DECODE_GROUPS work groups
+      aPlan.Att := fDecode;
+      if f16 then
+        aPlan.Att := fDecode16;
+      if fSplitKeys > 0 then // else one range, as attention.comp
+        aPlan.Splits := fDecodeGroups div (fModel.Config.Heads div aPlan.Hb);
+    end;
+  if aPlan.Splits > visible then
+    aPlan.Splits := visible;
+  if aPlan.Splits > MAX_SPLITS then // the least maxComputeWorkGroupCount[2]
+    aPlan.Splits := MAX_SPLITS;
   if aPlan.Splits < 1 then
     aPlan.Splits := 1;
   // a layer with a sliding window: one token row per work group, so all its
@@ -1808,10 +1894,14 @@ begin
       dec(aPlan.WHb);
     aPlan.WSplits := 1;
     if fSplitKeys > 0 then
-      aPlan.WSplits := (aPast + aRows + fSplitKeys - 1) div fSplitKeys;
-    most := SPLIT_GROUPS div ((fModel.Config.Heads div aPlan.WHb) * aRows);
+      aPlan.WSplits := (visible + fSplitKeys - 1) div fSplitKeys;
+    most := fSplitGroups div ((fModel.Config.Heads div aPlan.WHb) * aRows);
     if aPlan.WSplits > most then
       aPlan.WSplits := most;
+    if aPlan.WSplits > visible then
+      aPlan.WSplits := visible;
+    if aPlan.WSplits > MAX_SPLITS then
+      aPlan.WSplits := MAX_SPLITS;
     if aPlan.WSplits < 1 then
       aPlan.WSplits := 1;
   end;
@@ -1891,12 +1981,14 @@ begin
   for l := 0 to c.Layers - 1 do
     if c.Spec[l].Mixer = dmAttention then
     begin
-      Plan(aCtx, c.Heads div c.Spec[l].KvHeads, c.Spec[l].HeadDim, n, past, pl);
+      Plan(aCtx, c.Heads div c.Spec[l].KvHeads, c.Spec[l].HeadDim, c.Spec[l].Window,
+        n, past, pl);
       most := MaxPtrInt(most, MaxPtrInt(pl.Splits, pl.WSplits));
     end;
   if most > 1 then
   begin
-    NeedDevice(fVk, aCtx.fPart, Int64(c.Heads) * n * most * (fMaxHeadDim + 2) * 4);
+    NeedDevice(fVk, aCtx.fPart, Int64(c.Heads) * n *
+      PartRanges(most, n) * (fMaxHeadDim + 2) * 4);
     part := aCtx.fPart;
   end
   else
@@ -1972,7 +2064,7 @@ begin
         att.HeadDim := hd;
         att.KvHeads := c.Spec[l].KvHeads;
         merge.HeadDim := hd;
-        Plan(aCtx, c.Heads div c.Spec[l].KvHeads, hd, n, past, pl);
+        Plan(aCtx, c.Heads div c.Spec[l].KvHeads, hd, c.Spec[l].Window, n, past, pl);
         // attention block: the three projections side by side (no barrier
         // between them: they only read fDevH), then per head the norms, rotary
         // positions and the store of k and v into the cache
@@ -2031,6 +2123,9 @@ begin
           att.RowBlock := 1;
           merge.Splits := pl.WSplits;
         end;
+        if (layerAtt = fDecode) or (layerAtt = fDecode16) or (layerAtt = fDecode2) or
+           (layerAtt = fDecode2_16) then
+          inc(fDecodeRuns);
         if ly^.QNorm <> nil then
         begin
           qn := Vector(ly^.QNorm, hd);
