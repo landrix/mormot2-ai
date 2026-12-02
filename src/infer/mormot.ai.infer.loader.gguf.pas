@@ -515,7 +515,10 @@ begin
     if shape[0] mod INFER_DTYPE_BLOCK[ti^.DType] <> 0 then
       EInferError.RaiseUtf8('%: % rows of % are no whole % blocks',
         [self, ti^.Name, shape[0], INFER_DTYPE_NAME[ti^.DType]]);
-    if not InferShapeCount(ti^.Shape, fFile.Size, count) or
+    // the values are bounded by the bits of the file (a block type packs
+    // fewer bytes than values: a Q4_0 table may hold more values than the
+    // file has bytes), the bytes by its size - below, with the offset
+    if not InferShapeCount(ti^.Shape, fFile.Size * 8, count) or
        not InferDTypeBytes(ti^.DType, count, bytes) then
       EInferError.RaiseUtf8('%: % shape % exceeds the file',
         [self, ti^.Name, InferShapeText(ti^.Shape)]);

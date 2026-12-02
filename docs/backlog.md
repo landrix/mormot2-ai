@@ -82,7 +82,7 @@ Qwen3.5 und Qwen3.8).
 | Modell | Lizenz | Aufbau | neue Bausteine | Stand |
 |---|---|---|---|---|
 | gpt-oss-20b (120b) | Apache 2.0 | 20b: MoE 32 Experten top-4, 24 Layer (120b: 128 Experten, 36 Layer), abwechselnd Fenster 128 und voll | MoE, Sliding Window, Attention-Sinks, YaRN, Bias, begrenzte SwiGLU, MXFP4, o200k-Tokenizer, Harmony-Chatformat | erledigt (D5) |
-| Gemma 4 26B-A4B, 31B, 12B (E2B, E4B) | Apache 2.0 | 26B: 30 Layer, 5 lokal (Fenster 1024) : 1 global, 128 Experten top-8 + dichter Parallelzweig; global 2 KV-Köpfe mit Dimension 512; 31B dicht | Kopfdimension 512 auf der GPU, GELU-tanh, Logit-Softcap, teilweise RoPE, K=V, eigener Tokenizer; nur E2B/E4B zusätzlich Per-Layer Embeddings und geteilter KV | erledigt bis auf E2B/E4B (D6) |
+| Gemma 4 26B-A4B, 31B, 12B (E2B, E4B) | Apache 2.0 | 26B: 30 Layer, 5 lokal (Fenster 1024) : 1 global, 128 Experten top-8 + dichter Parallelzweig; global 2 KV-Köpfe mit Dimension 512; 31B dicht | Kopfdimension 512 auf der GPU, GELU-tanh, Logit-Softcap, teilweise RoPE, K=V, eigener Tokenizer; nur E2B/E4B zusätzlich Per-Layer Embeddings und geteilter KV | erledigt (D6), E2B/E4B auf der CPU (8a), offen GPU (8b) und echte Modelle (8c) |
 | Qwen3.8-27B (`model_type` `qwen3_5`, wie Qwen3.5) | Apache 2.0 | 64 Layer = 16 × (3 Gated DeltaNet + 1 volle Attention mit Ausgangsgate) | Gated DeltaNet mit rekurrentem Zustand und Convolution-Puffer; Bildteil zunächst nicht | erledigt (D7) |
 | Kolibri-1 (Aleph Alpha) | Apache 2.0, nur Gewichte und Konfiguration | MoE 78B / 3,46B aktiv, 50 Layer, 4 Fenster (513) : 1 voll, NoPE in den vollen Layern, 384 Experten top-6 mit Sigmoid-Router + 1 geteilter | FP8 E4M3 in 128×128-Blöcken, safetensors in Teilen, Router mit Bias-Korrektur; GGUF nur von Dritten (Q4_K_M 47,5 GB) | zurückgestellt (D8, Vergleich 2026-11-16) |
 | Nemotron 3.5 Bolt | OpenMDW-1.1 | 74B-A9B, Mamba-2/Transformer-Hybrid, LatentMoE | Mamba-2, LatentMoE, IQ2_XXS (Experten) und NVFP4 (Mamba-Projektionen) | gestrichen (D9) |
@@ -116,8 +116,21 @@ safetensors in Teilen. Auf dem RTX-Rechner: Experten im RAM (CPU), Attention und
 auf der GPU. Gate: Tiny-Kolibri mit Router-Bias und 513er-Fenster gegen `transformers`;
 echtes Modell auf dem RTX-Rechner mit gemessenem Speicherbedarf.
 
-**Gemma 4 E2B/E4B:** Einbettungen je Layer (Per-Layer Embeddings) und geteilter KV-Cache.
-Gate wie D6: Tiny-Modelle aus transformers, dann die echten Modelle auf CPU und GPU.
+**Gemma 4 E2B/E4B:** auf der CPU erledigt (8a, 2026-12-02: Per-Layer Embeddings, geteilter
+KV, doppelt breites MLP, kleines Chat-Template; `CHANGELOG.md`, Bericht „Gemma 4 E2B/E4B,
+Scheibe 8a“ in `native-inference.md`). Offen:
+
+- *8b - CUDA und Vulkan:* die Tabelle bleibt auf dem Host (eine Zeile je Token hochladen wie
+  `Embed`), die Projektion je Layer als Teilmatrix; geteilte Layer ohne K/V-Upload, ein
+  Q-only-Lauf von `qkrope` (nur die `Heads`-Gruppen), Attention auf den Puffern der Quelle,
+  Caches nur für die Quellen; Vulkan braucht gültige Deskriptoren und eine Barriere nach Q;
+  Puffer nach `fMaxFfn` und `Layer * P`, im CUDA-Graphen die PLE-Zeile vor dem Capture.
+- *8c - echte Modelle:* E2B/E4B gegen transformers (Ordner BF16, GGUF Q8_0/Q4_0, CPU und GPU,
+  RTX und M5 Pro), der E2B-Tokenizer (andere Merges als 26B: eigene Fälle wie beim 12B),
+  Tempo, die Beschneidung des Prefills (geteilte Layer schreiben keinen Cache: nur die
+  Ausgabezeile rechnen, ohne bei `aAllLogits`/`aOnState`).
+- `ggml-org/gemma-4-E2B-it-GGUF` liefert auch `mtp-*.gguf` (Köpfe für Multi-Token-
+  Prediction) - ein Kandidat für B24.
 
 **Gemma 4, kleinere Reste:** `suppress_tokens` des 12B (`generation_config.json`, im GGUF
 `tokenizer.ggml.suppress_tokens`: `<image|>`, `<audio|>`) wendet der Client nicht an -

@@ -4097,6 +4097,32 @@ begin
   dir := FindInferRefDir('tiny-gemma4');
   if CheckFailed(dir <> '', 'tiny-gemma4 found') then
     exit;
+  // E2B / E4B: per-layer inputs and shared KV layers are not computed here yet
+  // (slice 8b) - refused, not computed wrongly
+  for k := 0 to 1 do
+  begin
+    gpu := TInferVulkanBackend.Create;
+    ref := TInferCpuFastBackend.Create;
+    model := nil;
+    try
+      if k = 0 then
+        model := NewDecoderModel(MakePath([dir, 'ple']), ref)
+      else
+        model := NewDecoderModelFromGguf(MakePath([dir, 'gguf', 'ple32-q4_0.gguf']), ref);
+      quant := false;
+      try
+        TQwen3Vulkan.Create(model, gpu).Free;
+      except
+        on E: EInferError do
+          quant := PosEx('does not', StringToUtf8(E.Message)) > 0;
+      end;
+      CheckUtf8(quant, 'E2B / E4B refused (%)', [k]);
+    finally
+      model.Free;
+      gpu.Free;
+      ref.Free;
+    end;
+  end;
   // 0, 1: tiny-gemma4 (sliding layers with a window of 5 and heads of 16, full
   // ones with heads of 32, K=V and a quarter rotating, the dense block beside
   // 8 experts, the layer scalars, the softcap) in F32, the cache in floats and

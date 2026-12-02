@@ -66,7 +66,14 @@ LAYER_NAMES = [
     ("router.per_expert_scale", "ffn_down_exps.scale"),
     ("experts.gate_up_proj", "ffn_gate_up_exps.weight"),
     ("experts.down_proj", "ffn_down_exps.weight"),
+    ("per_layer_input_gate.weight", "inp_gate.weight"),
+    ("per_layer_projection.weight", "proj.weight"),
+    ("post_per_layer_input_norm.weight", "post_norm.weight"),
 ]
+# what a shared KV layer of E2B / E4B keeps in the published safetensors and the
+# converter drops (the GGUF files of ggml-org have none of them)
+STALE_KV = ("self_attn.k_proj.weight", "self_attn.v_proj.weight",
+            "self_attn.k_norm.weight")
 
 
 def text_settings(conf):
@@ -115,14 +122,18 @@ def gguf_tensors(g, t, sd, matrix):
     or 'q8', as llama-quantize Q8_0 writes token_embd and the experts too)"""
     ts = []
 
-    def put(name, a):
+    def put(name, a, keep=False):
         a = np.ascontiguousarray(a, np.float32)
         ne = list(reversed(a.shape))
         f32 = a.ndim <= 1 or name.endswith("_norm.weight") or \
             name.endswith("ffn_gate_inp.weight") or not name.endswith(".weight")
         if f32:
             ts.append((name, 0, ne, a.tobytes()))
-        elif matrix == "q8":
+        elif matrix == "q4" and not keep and name != "token_embd.weight":
+            # the Q4_0 files of ggml-org: every matrix Q4_0, token_embd Q8_0
+            rows = a.reshape(-1, a.shape[-1])
+            ts.append((name, 2, ne, b"".join(g.quant_q4(r) for r in rows)))
+        elif matrix in ("q8", "q4") and not keep:
             rows = a.reshape(-1, a.shape[-1])
             ts.append((name, 8, ne, b"".join(g.quant_ref(r) for r in rows)))
         else:
@@ -135,12 +146,35 @@ def gguf_tensors(g, t, sd, matrix):
     full = t["full_head_dim"]
     rot = int(full * t["rope_full"]["partial_rotary_factor"] / 2)
     put("rope_freqs.weight", np.array([1.0] * rot + [1e30] * (full // 2 - rot), np.float32))
+    # E2B / E4B: the per-layer table and its projection (BF16 in the Q8_0 and Q4_0
+    # files of ggml-org too: llama-quantize leaves it), the norm of the projection
+    if "model.embed_tokens_per_layer.weight" in sd:
+        put("per_layer_token_embd.weight", sd["model.embed_tokens_per_layer.weight"])
+        put("per_layer_model_proj.weight", sd["model.per_layer_model_projection.weight"],
+            keep=True)
+        put("per_layer_proj_norm.weight", sd["model.per_layer_projection_norm.weight"])
+    first = t["num_hidden_layers"] - (t.get("num_kv_shared_layers") or 0)
     for i in range(t["num_hidden_layers"]):
         p = f"model.layers.{i}."
         for hf, gg in LAYER_NAMES:
+            if i >= first and hf in STALE_KV:
+                continue
             if p + hf in sd:
                 put(f"blk.{i}.{gg}", sd[p + hf])
     return ts
+
+
+def ff_length(t):
+    """feed_forward_length: one number, or one per layer when the shared layers
+    have the double-wide MLP (as the converter writes E2B)"""
+    a = "gemma4."
+    ff = t["intermediate_size"]
+    n = t["num_hidden_layers"]
+    shared = t.get("num_kv_shared_layers") or 0
+    if t.get("use_double_wide_mlp") and shared:
+        return (a + "feed_forward_length", "arr",
+                ("i32", [ff] * (n - shared) + [2 * ff] * shared))
+    return (a + "feed_forward_length", "u32", ff)
 
 
 def gguf_kvs(t, name):
@@ -153,7 +187,7 @@ def gguf_kvs(t, name):
            (a + "block_count", "u32", n),
            (a + "context_length", "u32", t.get("max_position_embeddings", 131072)),
            (a + "embedding_length", "u32", t["hidden_size"]),
-           (a + "feed_forward_length", "u32", t["intermediate_size"]),
+           ff_length(t),
            (a + "attention.head_count", "u32", t["num_attention_heads"])]
     kv = t["num_key_value_heads"]
     if t["full_kv_heads"] is not None:
@@ -221,9 +255,10 @@ def tiny_gemma4_gguf():
     n = moe["num_hidden_layers"]
     files["bad-arch.gguf"] = (kv(km, "general.architecture", "str", "gemma3"), head)
     files["bad-ple.gguf"] = (kv(km, a + "embedding_length_per_layer_input", "u32", 8), head)
-    files["bad-shared.gguf"] = (kv(km, a + "attention.shared_kv_layers", "u32", 2), head)
+    # 3 of 4 layers shared: llama.cpp needs 2 layers before them
+    files["bad-shared.gguf"] = (kv(km, a + "attention.shared_kv_layers", "u32", 3), head)
     files["bad-ffn.gguf"] = (kv(km, a + "feed_forward_length", "arr",
-                                ("u32", [moe["intermediate_size"]] * n)), head)
+                                ("u32", [moe["intermediate_size"]] * (n - 1))), head)
     files["bad-scaling.gguf"] = (km + [(a + "rope.scaling.type", "str", "yarn")], head)
     files["bad-rope.gguf"] = (kv(km, a + "rope.dimension_count_swa", "u32", 8), head)
     files["bad-pattern.gguf"] = (kv(km, a + "attention.sliding_window_pattern", "arr",
@@ -297,12 +332,50 @@ def tiny_gemma4_gguf():
                 ("tokenizer.ggml.scores", "arr", ("f32", [-1000.0] * (len(tokens) + 1))),
                 ("tokenizer.ggml.token_type", "arr", ("i32", types + [6]))]
         files[name] = (bad, [])
+    # E2B / E4B: the per-layer inputs and the shared layers (tiny-gemma4/ple in BF16,
+    # tiny-gemma4/ple32 in Q8_0 with its projection in BF16); ple-k reads other
+    # layers than llama.cpp would: refused, as is a shared layer with its stale K
+    pl, psd = source("ple")
+    p32, p32sd = source("ple32")
+    pk, pksd = source("ple-k")
+    pb = gguf_tensors(g, pl, psd, "bf16")
+    files["ple-bf16.gguf"] = (gguf_kvs(pl, "tiny-gemma4-ple"), pb)
+    files["ple32-q8_0.gguf"] = (gguf_kvs(p32, "tiny-gemma4-ple32"),
+                                gguf_tensors(g, p32, p32sd, "q8"))
+    files["bad-kvsource.gguf"] = (gguf_kvs(pk, "tiny-gemma4-ple-k"),
+                                  gguf_tensors(g, pk, pksd, "bf16"))
+    files["bad-stale.gguf"] = (gguf_kvs(pl, "tiny-gemma4-ple"), pb + [
+        ("blk.5.attn_k.weight",) + tuple(x[1:]) for x in pb if x[0] == "blk.3.attn_k.weight"])
+    # the table of ple32-q8_0 with an infinite scale in the first block of row 7:
+    # loads (the table is not read at load), refused where token 7 is read
+    q8 = files["ple32-q8_0.gguf"]
+    row = (p32["num_hidden_layers"] * p32["hidden_size_per_layer_input"] // 32) * 34
+    inf = []
+    for x in q8[1]:
+        if x[0] == "per_layer_token_embd.weight":
+            b = bytearray(x[3])
+            b[7 * row:7 * row + 2] = (0x7c00).to_bytes(2, "little")
+            x = (x[0], x[1], x[2], bytes(b))
+        inf.append(x)
+    files["bad-plescale.gguf"] = (q8[0], inf)
+    # as ggml-org writes the Q4_0 file of E2B: the table and the matrices Q4_0,
+    # token_embd Q8_0, per_layer_model_proj BF16
+    files["ple32-q4_0.gguf"] = (gguf_kvs(p32, "tiny-gemma4-ple32"),
+                                gguf_tensors(g, p32, p32sd, "q4"))
+    # one Q4_0 tensor of more values than the file has bytes (the reader once
+    # bounded the values by the bytes of the file): any architecture, read as
+    # a GGUF only
+    big = (0.08 * rng.standard_normal((128, 1024))).astype(np.float32)
+    files["q4-values.gguf"] = ([("general.architecture", "str", "none")],
+                               [("x.weight", 2, [1024, 128],
+                                 b"".join(g.quant_q4(r) for r in big))])
     for name, (k, t) in files.items():
         mr.gguf_write(os.path.join(folder, name), k, t)
     manifest = {"dataset": "tiny-gemma4/gguf", "environment": mr.environment(),
                 "ggml": {"dir": os.path.relpath(mr.GGML_DIR, mr.ROOT), "sha256": g.libs},
                 "llama_cpp_commit": LLAMA_CPP_COMMIT,
-                "source": "tiny-gemma4, tiny-gemma4/dense",
+                "source": "tiny-gemma4, tiny-gemma4/dense, tiny-gemma4/ple, "
+                          "tiny-gemma4/ple32, tiny-gemma4/ple-k",
                 "note": "tiny-gemma4 (bf16, q8_0) and tiny-gemma4/dense (dense-bf16, "
                         "dense-q8_0) as llama.cpp's converter writes gemma4, with the "
                         "keys of ggml-org/gemma-4-26B-A4B-it-GGUF: head_count_kv an "
@@ -321,8 +394,9 @@ def tiny_gemma4_gguf():
                         "and the experts too). The expected values are those of the "
                         "source folders. bad-* (the first nine with the embedding, the "
                         "last norm and rope_freqs only): another architecture, "
-                        "per-layer embeddings, shared KV layers, a feed-forward width "
-                        "per layer, a rope scaling, a sliding rotary count of 8, a "
+                        "per-layer inputs without their tensors, 3 of 4 layers "
+                        "shared, feed_forward_length with 3 values for 4 layers, a "
+                        "rope scaling, a sliding rotary count of 8, a "
                         "sliding_window_pattern of 3 layers, rope_freqs with a rotating "
                         "pair after one that does not, an output.weight (an untied "
                         "head), a missing blk.1.ffn_down_exps.scale, an extra "
@@ -333,7 +407,18 @@ def tiny_gemma4_gguf():
                         "29.999... in double). tokenizer: a gemma4 tokenizer alone (the "
                         "five controls, the 256 byte tokens, a, b, ab, U+2581, U+2581a, "
                         "<|turn>; merges a b, U+2581 a); bad-tokenizer, bad-tokenizer-x: "
-                        "one more byte token <0xZZ>, <0X41> (the decoder reads <0x only)",
+                        "one more byte token <0xZZ>, <0X41> (the decoder reads <0x only). "
+                        "8a: ple-bf16 (tiny-gemma4/ple: per-layer inputs, 3 shared layers, "
+                        "feed_forward_length per layer, the stale K/V of the shared layers "
+                        "dropped as the converter drops them), ple32-q8_0 (tiny-gemma4/ple32 "
+                        "in Q8_0, per_layer_model_proj kept in BF16 as in the files of "
+                        "ggml-org), bad-kvsource (tiny-gemma4/ple-k: sources llama.cpp "
+                        "computes otherwise), bad-stale (ple-bf16 with an attn_k in shared "
+                        "layer 5), bad-plescale (ple32-q8_0 with an infinite scale in the "
+                        "first block of table row 7), ple32-q4_0 (tiny-gemma4/ple32 as "
+                        "the Q4_0 files of ggml-org: matrices and table Q4_0, token_embd "
+                        "Q8_0, per_layer_model_proj BF16). q4-values: one Q4_0 tensor "
+                        "[128, 1024] of more values than the file has bytes",
                 "files": {n: mr.sha256_file(os.path.join(folder, n)) for n in sorted(files)}}
     with open(os.path.join(folder, "manifest.json"), "w", encoding="utf-8",
               newline="\n") as f:

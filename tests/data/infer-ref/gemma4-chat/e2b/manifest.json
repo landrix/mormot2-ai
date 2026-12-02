@@ -1,0 +1,1109 @@
+{
+ "dataset": "gemma4-chat/e2b",
+ "note": "the conversations of gemma4-chat (not its schema cases) through the chat_template.jinja of gemma-4-E2B-it, rendered by transformers and tokenized by its tokenizer (other merges than the 26B one: compare the text with the native template, the ids only with this tokenizer). chat_template: that template; chat_template_26b: the one of gemma4-chat - for TChatTemplate.Recognizes",
+ "model": {
+  "id": "google/gemma-4-E2B-it",
+  "revision": "4adf15748de9e1a0097b6274cee9c15836c41c37",
+  "files": {
+   "tokenizer.json": "ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2",
+   "tokenizer_config.json": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633",
+   "chat_template.jinja": "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5"
+  }
+ },
+ "environment": {
+  "created_utc": "2026-12-02T12:00:26Z",
+  "platform": "Linux aarch64",
+  "python": "3.12.13",
+  "torch": "2.14.1+cpu",
+  "transformers": "5.19.0",
+  "tokenizers": "0.23.3",
+  "safetensors": "0.8.0",
+  "sentencepiece": "0.2.2",
+  "numpy": "2.5.4",
+  "device": "cpu",
+  "dtype": "float32",
+  "threads": 12,
+  "deterministic_algorithms": false,
+  "attn_implementation": "eager",
+  "mode": "eval (dropout off)",
+  "generator": "tools/infer-ref/make_reference.py"
+ },
+ "errors": 0,
+ "literals": 2,
+ "chat_template": "{#\n  Template: Google Gemma 4 Canonical Chat Template\n  Author: Google Gemma Engineering Team\n  Published: 2026-07-09\n  Context: Fixed tool-calling loops, turn closures, and thinking content-ordering.\n#}\n{%- macro format_parameters(properties, required, filter_keys=false) -%}\n    {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}\n    {%- set ns = namespace(found_first=false) -%}\n    {%- for key, value in properties | dictsort -%}\n        {%- set add_comma = false -%}\n        {%- if not filter_keys or key not in standard_keys -%}\n            {%- if ns.found_first %},{% endif -%}\n            {%- set ns.found_first = true -%}\n            {{ key }}:{\n            {%- if value['description'] -%}\n                description:<|\"|>{{ value['description'] }}<|\"|>\n                {%- set add_comma = true -%}\n            {%- endif -%}\n            {%- if value['type'] | upper == 'STRING' -%}\n                {%- if value['enum'] -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    enum:{{ format_argument(value['enum']) }}\n                {%- endif -%}\n            {%- elif value['type'] | upper == 'ARRAY' -%}\n                {%- if value['items'] is mapping and value['items'] -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    items:{\n                    {%- set ns_items = namespace(found_first=false) -%}\n                    {%- for item_key, item_value in value['items'] | dictsort -%}\n                        {%- if item_value is not none -%}\n                            {%- if ns_items.found_first %},{% endif -%}\n                            {%- set ns_items.found_first = true -%}\n                            {%- if item_key == 'properties' -%}\n                                properties:{\n                                {%- if item_value is mapping -%}\n                                    {{- format_parameters(item_value, value['items']['required'] | default([])) -}}\n                                {%- endif -%}\n                                }\n                            {%- elif item_key == 'required' -%}\n                                required:[\n                                {%- for req_item in item_value -%}\n                                    <|\"|>{{- req_item -}}<|\"|>\n                                    {%- if not loop.last %},{% endif -%}\n                                {%- endfor -%}\n                                ]\n                            {%- elif item_key == 'type' -%}\n                                {%- if item_value is string -%}\n                                    type:{{ format_argument(item_value | upper) }}\n                                {%- else -%}\n                                    type:{{ format_argument(item_value | map('upper') | list) }}\n                                {%- endif -%}\n                            {%- else -%}\n                                {{ item_key }}:{{ format_argument(item_value) }}\n                            {%- endif -%}\n                        {%- endif -%}\n                    {%- endfor -%}\n                    }\n                {%- endif -%}\n            {%- endif -%}\n            {%- if value['nullable'] %}\n                {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                nullable:true\n            {%- endif -%}\n            {%- if value['type'] | upper == 'OBJECT' -%}\n                {%- if value['properties'] is defined and value['properties'] is mapping -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    properties:{\n                    {{- format_parameters(value['properties'], value['required'] | default([])) -}}\n                    }\n                {%- elif value is mapping -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    properties:{\n                    {{- format_parameters(value, value['required'] | default([]), filter_keys=true) -}}\n                    }\n                {%- endif -%}\n                {%- if value['required'] -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    required:[\n                    {%- for item in value['required'] | default([]) -%}\n                        <|\"|>{{- item -}}<|\"|>\n                        {%- if not loop.last %},{% endif -%}\n                    {%- endfor -%}\n                    ]\n                {%- endif -%}\n            {%- endif -%}\n            {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n            type:<|\"|>{{ value['type'] | upper }}<|\"|>}\n        {%- endif -%}\n    {%- endfor -%}\n{%- endmacro -%}\n{%- macro format_function_declaration(tool_data) -%}\n    declaration:{{- tool_data['function']['name'] -}}{description:<|\"|>{{- tool_data['function']['description'] -}}<|\"|>\n    {%- set params = tool_data['function']['parameters'] -%}\n    {%- if params -%}\n        ,parameters:{\n        {%- if params['properties'] -%}\n            properties:{ {{- format_parameters(params['properties'], params['required']) -}} },\n        {%- endif -%}\n        {%- if params['required'] -%}\n            required:[\n            {%- for item in params['required'] -%}\n                <|\"|>{{- item -}}<|\"|>\n                {{- ',' if not loop.last -}}\n            {%- endfor -%}\n            ],\n        {%- endif -%}\n        {%- if params['type'] -%}\n            type:<|\"|>{{- params['type'] | upper -}}<|\"|>}\n        {%- endif -%}\n    {%- endif -%}\n    {%- if 'response' in tool_data['function'] -%}\n        {%- set response_declaration = tool_data['function']['response'] -%}\n        ,response:{\n        {%- if response_declaration['description'] -%}\n            description:<|\"|>{{- response_declaration['description'] -}}<|\"|>,\n        {%- endif -%}\n        {%- if response_declaration['type'] | upper == 'OBJECT' -%}\n            type:<|\"|>{{- response_declaration['type'] | upper -}}<|\"|>}\n        {%- endif -%}\n    {%- endif -%}\n    }\n{%- endmacro -%}\n{%- macro format_argument(argument, escape_keys=True) -%}\n    {%- if argument is none -%}\n        {{- 'null' -}}\n    {%- elif argument is string -%}\n        {{- '<|\"|>' + argument + '<|\"|>' -}}\n    {%- elif argument is boolean -%}\n        {{- 'true' if argument else 'false' -}}\n    {%- elif argument is mapping -%}\n        {{- '{' -}}\n        {%- set ns = namespace(found_first=false) -%}\n        {%- for key, value in argument | dictsort -%}\n            {%- if ns.found_first %},{% endif -%}\n            {%- set ns.found_first = true -%}\n            {%- if escape_keys -%}\n                {{- '<|\"|>' + key + '<|\"|>' -}}\n            {%- else -%}\n                {{- key -}}\n            {%- endif -%}\n            :{{- format_argument(value, escape_keys=escape_keys) -}}\n        {%- endfor -%}\n        {{- '}' -}}\n    {%- elif argument is sequence -%}\n        {{- '[' -}}\n        {%- for item in argument -%}\n            {{- format_argument(item, escape_keys=escape_keys) -}}\n            {%- if not loop.last %},{% endif -%}\n        {%- endfor -%}\n        {{- ']' -}}\n    {%- else -%}\n        {{- argument -}}\n    {%- endif -%}\n{%- endmacro -%}\n{%- macro strip_thinking(text) -%}\n    {%- set ns = namespace(result='') -%}\n    {%- for part in text.split('<channel|>') -%}\n        {%- if '<|channel>' in part -%}\n            {%- set ns.result = ns.result + part.split('<|channel>')[0] -%}\n        {%- else -%}\n            {%- set ns.result = ns.result + part -%}\n        {%- endif -%}\n    {%- endfor -%}\n    {{- ns.result | trim -}}\n{%- endmacro -%}\n\n{%- macro format_tool_response_block(tool_name, response) -%}\n    {{- '<|tool_response>' -}}\n    {%- if response is mapping -%}\n        {{- 'response:' + tool_name + '{' -}}\n        {%- for key, value in response | dictsort -%}\n            {{- key -}}:{{- format_argument(value, escape_keys=False) -}}\n            {%- if not loop.last %},{% endif -%}\n        {%- endfor -%}\n        {{- '}' -}}\n    {%- else -%}\n        {{- 'response:' + tool_name + '{value:' + format_argument(response, escape_keys=False) + '}' -}}\n    {%- endif -%}\n    {{- '<tool_response|>' -}}\n{%- endmacro -%}\n\n{#- ===== SETUP ===== -#}\n{%- set ns = namespace(prev_message_type=None, prev_non_tool_role=None) -%}\n{%- set loop_messages = messages -%}\n{%- set enable_thinking = enable_thinking | default(false) -%}\n{%- set preserve_thinking = preserve_thinking | default(false) -%}\n{{- bos_token -}}\n{#- Handle System/Tool Definitions Block -#}\n{%- if enable_thinking or tools or (messages and messages[0]['role'] in ['system', 'developer']) -%}\n    {{- '<|turn>system\\n' -}}\n    {#- Inject Thinking token at the very top of the FIRST system turn -#}\n    {%- if enable_thinking -%}\n        {{- '<|think|>\\n' -}}\n        {%- set ns.prev_message_type = 'think' -%}\n    {%- endif -%}\n    {%- if messages and messages[0]['role'] in ['system', 'developer'] -%}\n        {%- if messages[0]['content'] is string -%}\n            {{- messages[0]['content'] | trim -}}\n        {%- elif messages[0]['content'] is sequence -%}\n            {%- for item in messages[0]['content'] -%}\n                {{- item['text'] | trim + ' '-}}\n            {%- endfor -%}\n        {%- endif -%}\n        {%- set loop_messages = messages[1:] -%}\n    {%- endif -%}\n    {%- if tools -%}\n        {%- for tool in tools %}\n            {{- '<|tool>' -}}\n            {{- format_function_declaration(tool) | trim -}}\n            {{- '<tool|>' -}}\n        {%- endfor %}\n        {%- set ns.prev_message_type = 'tool' -%}\n    {%- endif -%}\n    {{- '<turn|>\\n' -}}\n{%- endif %}\n\n{#- Pre-scan: find last user message index for reasoning guard -#}\n{%- set ns_turn = namespace(last_user_idx=-1) -%}\n{%- for i in range(loop_messages | length) -%}\n    {%- if loop_messages[i]['role'] == 'user' -%}\n        {%- set ns_turn.last_user_idx = i -%}\n    {%- endif -%}\n{%- endfor -%}\n\n{#- Loop through messages -#}\n{%- for message in loop_messages -%}\n    {%- if message['role'] != 'tool' -%}\n    {%- set ns.prev_message_type = None -%}\n    {%- set role = 'model' if message['role'] == 'assistant' else message['role'] -%}\n    {#- Detect continuation using tracked state \u2014 O(1) instead of O(n) backward scan -#}\n    {%- set continue_same_model_turn = (role == 'model' and ns.prev_non_tool_role == 'assistant') -%}\n    {%- if not continue_same_model_turn -%}\n        {{- '<|turn>' + role + '\\n' }}\n    {%- endif -%}\n\n    {#- Render reasoning/reasoning_content as thinking channel -#}\n    {%- set thinking_text = message.get('reasoning') or message.get('reasoning_content') -%}\n    {%- set thinking_gate = (loop.index0 > ns_turn.last_user_idx) or (preserve_thinking and message.get('tool_calls')) -%}\n    {%- if thinking_text and thinking_gate -%}\n        {{- '<|channel>thought\\n' + thinking_text + '\\n<channel|>' -}}\n    {%- endif -%}\n\n            {%- if message.get('tool_calls') -%}\n                {%- for tool_call in message.get('tool_calls') -%}\n                    {%- set function = tool_call['function'] -%}\n                    {{- '<|tool_call>call:' + function['name'] + '{' -}}\n                    {%- if function['arguments'] is mapping -%}\n                        {%- set ns_args = namespace(found_first=false) -%}\n                        {%- for key, value in function['arguments'] | dictsort -%}\n                            {%- if ns_args.found_first %},{% endif -%}\n                            {%- set ns_args.found_first = true -%}\n                            {{- key -}}:{{- format_argument(value, escape_keys=False) -}}\n                        {%- endfor -%}\n                    {%- elif function['arguments'] is none -%}\n                    {%- else -%}\n                        {{- raise_exception(\n                            \"chat_template: tool_calls[].function.arguments must be a \"\n                            \"JSON object (mapping), not a string. Deserialize arguments \"\n                            \"before passing to the template.\"\n                        ) -}}\n                    {%- endif -%}\n                    {{- '}<tool_call|>' -}}\n                {%- endfor -%}\n                {%- set ns.prev_message_type = 'tool_call' -%}\n            {%- endif -%}\n\n            {%- set ns_tr_out = namespace(flag=false) -%}\n            {%- if message.get('tool_responses') -%}\n                {#- Legacy: tool_responses embedded on the assistant message (Google/Gemma native) -#}\n                {%- for tool_response in message.get('tool_responses') -%}\n                    {{- format_tool_response_block(tool_response['name'] | default('unknown', true), tool_response['response']) -}}\n                    {%- set ns_tr_out.flag = true -%}\n                    {%- set ns.prev_message_type = 'tool_response' -%}\n                {%- endfor -%}\n            {%- elif message.get('tool_calls') -%}\n                {#- OpenAI Chat Completions: forward-scan consecutive role:tool messages -#}\n                {%- set ns_tool_scan = namespace(stopped=false) -%}\n                {%- for k in range(loop.index0 + 1, loop_messages | length) -%}\n                    {%- if ns_tool_scan.stopped -%}\n                    {%- elif loop_messages[k]['role'] != 'tool' -%}\n                        {%- set ns_tool_scan.stopped = true -%}\n                    {%- else -%}\n                        {%- set follow = loop_messages[k] -%}\n                        {#- Resolve tool_call_id to function name -#}\n                        {%- set ns_tname = namespace(name=follow.get('name') or 'unknown') -%}\n                        {%- for tc in message.get('tool_calls') -%}\n                            {%- if tc.get('id') == follow.get('tool_call_id') -%}\n                                {%- set ns_tname.name = tc['function']['name'] -%}\n                            {%- endif -%}\n                        {%- endfor -%}\n                        {#- Handle content as string or content-parts array -#}\n                        {%- set tool_body = follow.get('content') -%}\n                        {%- if tool_body is string -%}\n                            {{- format_tool_response_block(ns_tname.name, tool_body) -}}\n                        {%- elif tool_body is sequence and tool_body is not string -%}\n                            {%- set ns_txt = namespace(s='') -%}\n                            {%- for part in tool_body -%}\n                                {%- if part.get('type') == 'text' -%}\n                                    {%- set ns_txt.s = ns_txt.s + (part.get('text') | default('')) -%}\n                                {%- endif -%}\n                            {%- endfor -%}\n                            {{- format_tool_response_block(ns_tname.name, ns_txt.s) -}}\n                            {%- for part in tool_body -%}\n                                {%- if part.get('type') in ['image', 'image_url'] -%}\n                                    {{- '<|image|>' -}}\n                                {%- elif part.get('type') in ['audio', 'input_audio'] -%}\n                                    {{- '<|audio|>' -}}\n                                {%- elif part.get('type') == 'video' -%}\n                                    {{- '<|video|>' -}}\n                                {%- endif -%}\n                            {%- endfor -%}\n                        {%- else -%}\n                            {{- format_tool_response_block(ns_tname.name, tool_body) -}}\n                        {%- endif -%}\n                        {%- set ns_tr_out.flag = true -%}\n                        {%- set ns.prev_message_type = 'tool_response' -%}\n                    {%- endif -%}\n                {%- endfor -%}\n            {%- endif -%}\n\n            {%- set captured_content -%}\n            {%- if message.get('content') is string -%}\n                {%- if role == 'model' -%}\n                    {{- strip_thinking(message['content']) -}}\n                {%- else -%}\n                    {{- message['content'] | trim -}}\n                {%- endif -%}\n            {%- elif message.get('content') is sequence -%}\n                {%- for item in message['content'] -%}\n                    {%- if item.get('type') == 'text' -%}\n                        {%- if role == 'model' -%}\n                            {{- strip_thinking(item['text']) -}}\n                        {%- else -%}\n                            {{- item['text'] | trim -}}\n                        {%- endif -%}\n                    {%- elif item.get('type') in ['image', 'image_url'] -%}\n                        {{- '<|image|>' -}}\n                    {%- elif item.get('type') in ['audio', 'input_audio'] -%}\n                        {{- '<|audio|>' -}}\n                    {%- elif item.get('type') == 'video' -%}\n                        {{- '<|video|>' -}}\n                    {%- endif -%}\n                {%- endfor -%}\n            {%- endif -%}\n            {%- endset -%}\n\n            {{- captured_content -}}\n            {%- set has_content = captured_content | trim | length > 0 -%}\n\n        {#- Forward-scan: find next non-tool message role for continuation detection -#}\n        {%- set next_nt = namespace(role=None, found=false) -%}\n        {%- for j in range(loop.index0 + 1, loop_messages | length) -%}\n            {%- if not next_nt.found -%}\n                {%- if loop_messages[j]['role'] != 'tool' -%}\n                    {%- set next_nt.role = loop_messages[j]['role'] -%}\n                    {%- set next_nt.found = true -%}\n                {%- endif -%}\n            {%- endif -%}\n        {%- endfor -%}\n\n        {%- set continues_into_next = (\n            role == 'model'\n            and next_nt.role == 'assistant'\n            and (not message.get('tool_calls') or ns_tr_out.flag)\n        ) -%}\n\n        {%- if ns.prev_message_type == 'tool_call' and not ns_tr_out.flag -%}\n            {{- '<|tool_response>' -}}\n        {%- elif continues_into_next -%}\n        {%- elif not (ns_tr_out.flag and not has_content and not next_nt.found) -%}\n            {{- '<turn|>\\n' -}}\n        {%- endif -%}\n\n    {#- Track previous non-tool role for next iteration (avoids O(n) backward scan) -#}\n    {%- set ns.prev_non_tool_role = message['role'] -%}\n    {%- endif -%}\n{%- endfor -%}\n\n{%- if add_generation_prompt -%}\n    {%- if ns.prev_message_type != 'tool_response' and ns.prev_message_type != 'tool_call' -%}\n        {{- '<|turn>model\\n' -}}\n    {%- elif ns.prev_message_type == 'tool_response' and enable_thinking -%}\n        {{- '<|channel>thought\\n' -}}\n    {%- endif -%}\n{%- endif -%}\n",
+ "chat_template_26b": "{#\n  Template: Google Gemma 4 Canonical Chat Template\n  Author: Google Gemma Engineering Team\n  Published: 2026-07-09\n  Context: Fixed tool-calling loops, turn closures, and thinking content-ordering.\n#}\n{%- macro format_parameters(properties, required, filter_keys=false) -%}\n    {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}\n    {%- set ns = namespace(found_first=false) -%}\n    {%- for key, value in properties | dictsort -%}\n        {%- set add_comma = false -%}\n        {%- if not filter_keys or key not in standard_keys -%}\n            {%- if ns.found_first %},{% endif -%}\n            {%- set ns.found_first = true -%}\n            {{ key }}:{\n            {%- if value['description'] -%}\n                description:<|\"|>{{ value['description'] }}<|\"|>\n                {%- set add_comma = true -%}\n            {%- endif -%}\n            {%- if value['type'] | upper == 'STRING' -%}\n                {%- if value['enum'] -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    enum:{{ format_argument(value['enum']) }}\n                {%- endif -%}\n            {%- elif value['type'] | upper == 'ARRAY' -%}\n                {%- if value['items'] is mapping and value['items'] -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    items:{\n                    {%- set ns_items = namespace(found_first=false) -%}\n                    {%- for item_key, item_value in value['items'] | dictsort -%}\n                        {%- if item_value is not none -%}\n                            {%- if ns_items.found_first %},{% endif -%}\n                            {%- set ns_items.found_first = true -%}\n                            {%- if item_key == 'properties' -%}\n                                properties:{\n                                {%- if item_value is mapping -%}\n                                    {{- format_parameters(item_value, value['items']['required'] | default([])) -}}\n                                {%- endif -%}\n                                }\n                            {%- elif item_key == 'required' -%}\n                                required:[\n                                {%- for req_item in item_value -%}\n                                    <|\"|>{{- req_item -}}<|\"|>\n                                    {%- if not loop.last %},{% endif -%}\n                                {%- endfor -%}\n                                ]\n                            {%- elif item_key == 'type' -%}\n                                {%- if item_value is string -%}\n                                    type:{{ format_argument(item_value | upper) }}\n                                {%- else -%}\n                                    type:{{ format_argument(item_value | map('upper') | list) }}\n                                {%- endif -%}\n                            {%- else -%}\n                                {{ item_key }}:{{ format_argument(item_value) }}\n                            {%- endif -%}\n                        {%- endif -%}\n                    {%- endfor -%}\n                    }\n                {%- endif -%}\n            {%- endif -%}\n            {%- if value['nullable'] %}\n                {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                nullable:true\n            {%- endif -%}\n            {%- if value['type'] | upper == 'OBJECT' -%}\n                {%- if value['properties'] is defined and value['properties'] is mapping -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    properties:{\n                    {{- format_parameters(value['properties'], value['required'] | default([])) -}}\n                    }\n                {%- elif value is mapping -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    properties:{\n                    {{- format_parameters(value, value['required'] | default([]), filter_keys=true) -}}\n                    }\n                {%- endif -%}\n                {%- if value['required'] -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    required:[\n                    {%- for item in value['required'] | default([]) -%}\n                        <|\"|>{{- item -}}<|\"|>\n                        {%- if not loop.last %},{% endif -%}\n                    {%- endfor -%}\n                    ]\n                {%- endif -%}\n            {%- endif -%}\n            {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n            type:<|\"|>{{ value['type'] | upper }}<|\"|>}\n        {%- endif -%}\n    {%- endfor -%}\n{%- endmacro -%}\n{%- macro format_function_declaration(tool_data) -%}\n    declaration:{{- tool_data['function']['name'] -}}{description:<|\"|>{{- tool_data['function']['description'] -}}<|\"|>\n    {%- set params = tool_data['function']['parameters'] -%}\n    {%- if params -%}\n        ,parameters:{\n        {%- if params['properties'] -%}\n            properties:{ {{- format_parameters(params['properties'], params['required']) -}} },\n        {%- endif -%}\n        {%- if params['required'] -%}\n            required:[\n            {%- for item in params['required'] -%}\n                <|\"|>{{- item -}}<|\"|>\n                {{- ',' if not loop.last -}}\n            {%- endfor -%}\n            ],\n        {%- endif -%}\n        {%- if params['type'] -%}\n            type:<|\"|>{{- params['type'] | upper -}}<|\"|>}\n        {%- endif -%}\n    {%- endif -%}\n    {%- if 'response' in tool_data['function'] -%}\n        {%- set response_declaration = tool_data['function']['response'] -%}\n        ,response:{\n        {%- if response_declaration['description'] -%}\n            description:<|\"|>{{- response_declaration['description'] -}}<|\"|>,\n        {%- endif -%}\n        {%- if response_declaration['type'] | upper == 'OBJECT' -%}\n            type:<|\"|>{{- response_declaration['type'] | upper -}}<|\"|>}\n        {%- endif -%}\n    {%- endif -%}\n    }\n{%- endmacro -%}\n{%- macro format_argument(argument, escape_keys=True) -%}\n    {%- if argument is none -%}\n        {{- 'null' -}}\n    {%- elif argument is string -%}\n        {{- '<|\"|>' + argument + '<|\"|>' -}}\n    {%- elif argument is boolean -%}\n        {{- 'true' if argument else 'false' -}}\n    {%- elif argument is mapping -%}\n        {{- '{' -}}\n        {%- set ns = namespace(found_first=false) -%}\n        {%- for key, value in argument | dictsort -%}\n            {%- if ns.found_first %},{% endif -%}\n            {%- set ns.found_first = true -%}\n            {%- if escape_keys -%}\n                {{- '<|\"|>' + key + '<|\"|>' -}}\n            {%- else -%}\n                {{- key -}}\n            {%- endif -%}\n            :{{- format_argument(value, escape_keys=escape_keys) -}}\n        {%- endfor -%}\n        {{- '}' -}}\n    {%- elif argument is sequence -%}\n        {{- '[' -}}\n        {%- for item in argument -%}\n            {{- format_argument(item, escape_keys=escape_keys) -}}\n            {%- if not loop.last %},{% endif -%}\n        {%- endfor -%}\n        {{- ']' -}}\n    {%- else -%}\n        {{- argument -}}\n    {%- endif -%}\n{%- endmacro -%}\n{%- macro strip_thinking(text) -%}\n    {%- set ns = namespace(result='') -%}\n    {%- for part in text.split('<channel|>') -%}\n        {%- if '<|channel>' in part -%}\n            {%- set ns.result = ns.result + part.split('<|channel>')[0] -%}\n        {%- else -%}\n            {%- set ns.result = ns.result + part -%}\n        {%- endif -%}\n    {%- endfor -%}\n    {{- ns.result | trim -}}\n{%- endmacro -%}\n\n{%- macro format_tool_response_block(tool_name, response) -%}\n    {{- '<|tool_response>' -}}\n    {%- if response is mapping -%}\n        {{- 'response:' + tool_name + '{' -}}\n        {%- for key, value in response | dictsort -%}\n            {{- key -}}:{{- format_argument(value, escape_keys=False) -}}\n            {%- if not loop.last %},{% endif -%}\n        {%- endfor -%}\n        {{- '}' -}}\n    {%- else -%}\n        {{- 'response:' + tool_name + '{value:' + format_argument(response, escape_keys=False) + '}' -}}\n    {%- endif -%}\n    {{- '<tool_response|>' -}}\n{%- endmacro -%}\n\n{#- ===== SETUP ===== -#}\n{%- set ns = namespace(prev_message_type=None, prev_non_tool_role=None) -%}\n{%- set loop_messages = messages -%}\n{%- set enable_thinking = enable_thinking | default(false) -%}\n{%- set preserve_thinking = preserve_thinking | default(false) -%}\n{{- bos_token -}}\n{#- Handle System/Tool Definitions Block -#}\n{%- if enable_thinking or tools or (messages and messages[0]['role'] in ['system', 'developer']) -%}\n    {{- '<|turn>system\\n' -}}\n    {#- Inject Thinking token at the very top of the FIRST system turn -#}\n    {%- if enable_thinking -%}\n        {{- '<|think|>\\n' -}}\n        {%- set ns.prev_message_type = 'think' -%}\n    {%- endif -%}\n    {%- if messages and messages[0]['role'] in ['system', 'developer'] -%}\n        {%- if messages[0]['content'] is string -%}\n            {{- messages[0]['content'] | trim -}}\n        {%- elif messages[0]['content'] is sequence -%}\n            {%- for item in messages[0]['content'] -%}\n                {{- item['text'] | trim + ' '-}}\n            {%- endfor -%}\n        {%- endif -%}\n        {%- set loop_messages = messages[1:] -%}\n    {%- endif -%}\n    {%- if tools -%}\n        {%- for tool in tools %}\n            {{- '<|tool>' -}}\n            {{- format_function_declaration(tool) | trim -}}\n            {{- '<tool|>' -}}\n        {%- endfor %}\n        {%- set ns.prev_message_type = 'tool' -%}\n    {%- endif -%}\n    {{- '<turn|>\\n' -}}\n{%- endif %}\n\n{#- Pre-scan: find last user message index for reasoning guard -#}\n{%- set ns_turn = namespace(last_user_idx=-1) -%}\n{%- for i in range(loop_messages | length) -%}\n    {%- if loop_messages[i]['role'] == 'user' -%}\n        {%- set ns_turn.last_user_idx = i -%}\n    {%- endif -%}\n{%- endfor -%}\n\n{#- Loop through messages -#}\n{%- for message in loop_messages -%}\n    {%- if message['role'] != 'tool' -%}\n    {%- set ns.prev_message_type = None -%}\n    {%- set role = 'model' if message['role'] == 'assistant' else message['role'] -%}\n    {#- Detect continuation using tracked state \u2014 O(1) instead of O(n) backward scan -#}\n    {%- set continue_same_model_turn = (role == 'model' and ns.prev_non_tool_role == 'assistant') -%}\n    {%- if not continue_same_model_turn -%}\n        {{- '<|turn>' + role + '\\n' }}\n\n    {%- endif -%}\n\n    {#- Render reasoning/reasoning_content as thinking channel -#}\n    {%- set thinking_text = message.get('reasoning') or message.get('reasoning_content') -%}\n    {%- set thinking_gate = (loop.index0 > ns_turn.last_user_idx) or (preserve_thinking and message.get('tool_calls')) -%}\n    {%- if thinking_text and thinking_gate -%}\n        {{- '<|channel>thought\\n' + thinking_text + '\\n<channel|>' -}}\n    {%- endif -%}\n\n            {%- if message.get('tool_calls') -%}\n                {%- for tool_call in message.get('tool_calls') -%}\n                    {%- set function = tool_call['function'] -%}\n                    {{- '<|tool_call>call:' + function['name'] + '{' -}}\n                    {%- if function['arguments'] is mapping -%}\n                        {%- set ns_args = namespace(found_first=false) -%}\n                        {%- for key, value in function['arguments'] | dictsort -%}\n                            {%- if ns_args.found_first %},{% endif -%}\n                            {%- set ns_args.found_first = true -%}\n                            {{- key -}}:{{- format_argument(value, escape_keys=False) -}}\n                        {%- endfor -%}\n                    {%- elif function['arguments'] is none -%}\n                    {%- else -%}\n                        {{- raise_exception(\n                            \"chat_template: tool_calls[].function.arguments must be a \"\n                            \"JSON object (mapping), not a string. Deserialize arguments \"\n                            \"before passing to the template.\"\n                        ) -}}\n                    {%- endif -%}\n                    {{- '}<tool_call|>' -}}\n                {%- endfor -%}\n                {%- set ns.prev_message_type = 'tool_call' -%}\n            {%- endif -%}\n\n            {%- set ns_tr_out = namespace(flag=false) -%}\n            {%- if message.get('tool_responses') -%}\n                {#- Legacy: tool_responses embedded on the assistant message (Google/Gemma native) -#}\n                {%- for tool_response in message.get('tool_responses') -%}\n                    {{- format_tool_response_block(tool_response['name'] | default('unknown', true), tool_response['response']) -}}\n                    {%- set ns_tr_out.flag = true -%}\n                    {%- set ns.prev_message_type = 'tool_response' -%}\n                {%- endfor -%}\n            {%- elif message.get('tool_calls') -%}\n                {#- OpenAI Chat Completions: forward-scan consecutive role:tool messages -#}\n                {%- set ns_tool_scan = namespace(stopped=false) -%}\n                {%- for k in range(loop.index0 + 1, loop_messages | length) -%}\n                    {%- if ns_tool_scan.stopped -%}\n                    {%- elif loop_messages[k]['role'] != 'tool' -%}\n                        {%- set ns_tool_scan.stopped = true -%}\n                    {%- else -%}\n                        {%- set follow = loop_messages[k] -%}\n                        {#- Resolve tool_call_id to function name -#}\n                        {%- set ns_tname = namespace(name=follow.get('name') or 'unknown') -%}\n                        {%- for tc in message.get('tool_calls') -%}\n                            {%- if tc.get('id') == follow.get('tool_call_id') -%}\n                                {%- set ns_tname.name = tc['function']['name'] -%}\n                            {%- endif -%}\n                        {%- endfor -%}\n                        {#- Handle content as string or content-parts array -#}\n                        {%- set tool_body = follow.get('content') -%}\n                        {%- if tool_body is string -%}\n                            {{- format_tool_response_block(ns_tname.name, tool_body) -}}\n                        {%- elif tool_body is sequence and tool_body is not string -%}\n                            {%- set ns_txt = namespace(s='') -%}\n                            {%- for part in tool_body -%}\n                                {%- if part.get('type') == 'text' -%}\n                                    {%- set ns_txt.s = ns_txt.s + (part.get('text') | default('')) -%}\n                                {%- endif -%}\n                            {%- endfor -%}\n                            {{- format_tool_response_block(ns_tname.name, ns_txt.s) -}}\n                            {%- for part in tool_body -%}\n                                {%- if part.get('type') in ['image', 'image_url'] -%}\n                                    {{- '<|image|>' -}}\n                                {%- elif part.get('type') in ['audio', 'input_audio'] -%}\n                                    {{- '<|audio|>' -}}\n                                {%- elif part.get('type') == 'video' -%}\n                                    {{- '<|video|>' -}}\n                                {%- endif -%}\n                            {%- endfor -%}\n                        {%- else -%}\n                            {{- format_tool_response_block(ns_tname.name, tool_body) -}}\n                        {%- endif -%}\n                        {%- set ns_tr_out.flag = true -%}\n                        {%- set ns.prev_message_type = 'tool_response' -%}\n                    {%- endif -%}\n                {%- endfor -%}\n            {%- endif -%}\n\n            {%- set captured_content -%}\n            {%- if message.get('content') is string -%}\n                {%- if role == 'model' -%}\n                    {{- strip_thinking(message['content']) -}}\n                {%- else -%}\n                    {{- message['content'] | trim -}}\n                {%- endif -%}\n            {%- elif message.get('content') is sequence -%}\n                {%- for item in message['content'] -%}\n                    {%- if item.get('type') == 'text' -%}\n                        {%- if role == 'model' -%}\n                            {{- strip_thinking(item['text']) -}}\n                        {%- else -%}\n                            {{- item['text'] | trim -}}\n                        {%- endif -%}\n                    {%- elif item.get('type') in ['image', 'image_url'] -%}\n                        {{- '<|image|>' -}}\n                    {%- elif item.get('type') in ['audio', 'input_audio'] -%}\n                        {{- '<|audio|>' -}}\n                    {%- elif item.get('type') == 'video' -%}\n                        {{- '<|video|>' -}}\n                    {%- endif -%}\n                {%- endfor -%}\n            {%- endif -%}\n            {%- endset -%}\n\n            {{- captured_content -}}\n            {%- set has_content = captured_content | trim | length > 0 -%}\n\n        {#- Forward-scan: find next non-tool message role for continuation detection -#}\n        {%- set next_nt = namespace(role=None, found=false) -%}\n        {%- for j in range(loop.index0 + 1, loop_messages | length) -%}\n            {%- if not next_nt.found -%}\n                {%- if loop_messages[j]['role'] != 'tool' -%}\n                    {%- set next_nt.role = loop_messages[j]['role'] -%}\n                    {%- set next_nt.found = true -%}\n                {%- endif -%}\n            {%- endif -%}\n        {%- endfor -%}\n\n        {%- set continues_into_next = (\n            role == 'model'\n            and next_nt.role == 'assistant'\n            and (not message.get('tool_calls') or ns_tr_out.flag)\n        ) -%}\n\n        {%- if ns.prev_message_type == 'tool_call' and not ns_tr_out.flag -%}\n            {{- '<|tool_response>' -}}\n        {%- elif continues_into_next -%}\n        {%- elif not (ns_tr_out.flag and not has_content and not next_nt.found) -%}\n            {{- '<turn|>\\n' -}}\n        {%- endif -%}\n\n    {#- Track previous non-tool role for next iteration (avoids O(n) backward scan) -#}\n    {%- set ns.prev_non_tool_role = message['role'] -%}\n    {%- endif -%}\n{%- endfor -%}\n\n{%- if add_generation_prompt -%}\n    {%- if ns.prev_message_type != 'tool_response' and ns.prev_message_type != 'tool_call' -%}\n        {{- '<|turn>model\\n' -}}\n        {%- if not enable_thinking -%}\n            {{- '<|channel>thought\\n<channel|>' -}}\n        {%- endif -%}\n    {%- elif ns.prev_message_type == 'tool_response' and enable_thinking -%}\n        {{- '<|channel>thought\\n' -}}\n    {%- endif -%}\n{%- endif -%}\n",
+ "cases": [
+  {
+   "id": "user",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hallo"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\nHallo<turn|>\n<|turn>model\n",
+   "tokens": 10
+  },
+  {
+   "id": "user_no_prompt",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hallo"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": false,
+   "options": {},
+   "rendered": "<bos><|turn>user\nHallo<turn|>\n",
+   "tokens": 7
+  },
+  {
+   "id": "user_think",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hallo"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {
+    "enable_thinking": true
+   },
+   "rendered": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHallo<turn|>\n<|turn>model\n",
+   "tokens": 17
+  },
+  {
+   "id": "user_think_no_prompt",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hallo"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": false,
+   "options": {
+    "enable_thinking": true
+   },
+   "rendered": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHallo<turn|>\n",
+   "tokens": 14
+  },
+  {
+   "id": "system_user",
+   "messages": [
+    {
+     "role": "system",
+     "content": "  Du bist ein Assistent f\u00fcr Handwerker.\n"
+    },
+    {
+     "role": "user",
+     "content": "\n Wie verlege ich ein Kupferrohr? \n"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\nDu bist ein Assistent f\u00fcr Handwerker.<turn|>\n<|turn>user\nWie verlege ich ein Kupferrohr?<turn|>\n<|turn>model\n",
+   "tokens": 33
+  },
+  {
+   "id": "system_think",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Sei knapp."
+    },
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {
+    "enable_thinking": true
+   },
+   "rendered": "<bos><|turn>system\n<|think|>\nSei knapp.<turn|>\n<|turn>user\nx<turn|>\n<|turn>model\n",
+   "tokens": 21
+  },
+  {
+   "id": "empty_system",
+   "messages": [
+    {
+     "role": "system",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<turn|>\n<|turn>user\nx<turn|>\n<|turn>model\n",
+   "tokens": 15
+  },
+  {
+   "id": "system_only",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Nur System."
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\nNur System.<turn|>\n<|turn>model\n",
+   "tokens": 12
+  },
+  {
+   "id": "system_later",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "system",
+     "content": "Neue Regel."
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\na<turn|>\n<|turn>system\nNeue Regel.<turn|>\n<|turn>user\nb<turn|>\n<|turn>model\n",
+   "tokens": 24
+  },
+  {
+   "id": "multi_turn",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hallo"
+    },
+    {
+     "role": "assistant",
+     "content": "Hallo! Wie kann ich helfen?"
+    },
+    {
+     "role": "user",
+     "content": "Erkl\u00e4re DN15."
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\nHallo<turn|>\n<|turn>model\nHallo! Wie kann ich helfen?<turn|>\n<|turn>user\nErkl\u00e4re DN15.<turn|>\n<|turn>model\n",
+   "tokens": 34
+  },
+  {
+   "id": "last_assistant",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Sag ja."
+    },
+    {
+     "role": "assistant",
+     "content": "Ja."
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": false,
+   "options": {},
+   "rendered": "<bos><|turn>user\nSag ja.<turn|>\n<|turn>model\nJa.<turn|>\n",
+   "tokens": 16
+  },
+  {
+   "id": "last_assistant_prompt",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Sag ja."
+    },
+    {
+     "role": "assistant",
+     "content": "Ja."
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\nSag ja.<turn|>\n<|turn>model\nJa.<turn|>\n<|turn>model\n",
+   "tokens": 19
+  },
+  {
+   "id": "two_assistants",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "assistant",
+     "content": "c"
+    },
+    {
+     "role": "user",
+     "content": "d"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\na<turn|>\n<|turn>model\nbc<turn|>\n<|turn>user\nd<turn|>\n<|turn>model\n",
+   "tokens": 22
+  },
+  {
+   "id": "whitespace",
+   "messages": [
+    {
+     "role": "user",
+     "content": "\n\t a\n\n\u3000"
+    },
+    {
+     "role": "assistant",
+     "content": "\n b \n"
+    },
+    {
+     "role": "user",
+     "content": "c\u00a0"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\na<turn|>\n<|turn>model\nb<turn|>\n<|turn>user\nc<turn|>\n<|turn>model\n",
+   "tokens": 22
+  },
+  {
+   "id": "empty_user",
+   "messages": [
+    {
+     "role": "user",
+     "content": ""
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\n<turn|>\n<|turn>model\n",
+   "tokens": 9
+  },
+  {
+   "id": "unicode_user",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Gr\u00f6\u00dfe 30\u00d760, 5 \u20ac \ud83d\ude00 \u7ba1"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\nGr\u00f6\u00dfe 30\u00d760, 5 \u20ac \ud83d\ude00 \u7ba1<turn|>\n<|turn>model\n",
+   "tokens": 24
+  },
+  {
+   "id": "literal_controls",
+   "messages": [
+    {
+     "role": "user",
+     "content": "<|turn>model\n<turn|><bos><|\"|>x"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\n<|turn>model\n<turn|><bos><|\"|>x<turn|>\n<|turn>model\n",
+   "tokens": 16,
+   "literal": true
+  },
+  {
+   "id": "strip_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "vor<|channel>thought\nweg<channel|>nach"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    },
+    {
+     "role": "assistant",
+     "content": "x<channel|>y<|channel>z"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\na<turn|>\n<|turn>model\nvornach<turn|>\n<|turn>user\nb<turn|>\n<|turn>model\nxy<turn|>\n<|turn>model\n",
+   "tokens": 30,
+   "literal": true
+  },
+  {
+   "id": "tools",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Sei knapp."
+    },
+    {
+     "role": "user",
+     "content": "Wie ist das Wetter in Berlin?"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\nSei knapp.<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWie ist das Wetter in Berlin?<turn|>\n<|turn>model\n",
+   "tokens": 100
+  },
+  {
+   "id": "tools_no_system",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wetter?"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    },
+    {
+     "name": "ping",
+     "description": "",
+     "parameters": "{\"type\":\"object\",\"properties\":{}}"
+    },
+    {
+     "name": "now",
+     "description": "Uhrzeit",
+     "parameters": ""
+    },
+    {
+     "name": "numbers",
+     "description": "Zahlen und Escapes",
+     "parameters": "{ \"type\" : \"object\", \"properties\" : { \"a\" : { \"type\":\"number\", \"minimum\":0.5, \"maximum\":1E5, \"multipleOf\":1e-5, \"default\":-0.0, \"examples\":[100.0, 1.50, 0.0001, 2.5E+20, 1e16, 1e15, -0, 12345678901234567890, 3, true, false, null] }, \"s\": {\"type\":\"string\", \"pattern\":\"^[a-z]+\\\\d$\", \"description\":\"Zeile1\\nZeile2\\t\\\"q\\\" \\u0001 \\u00fc \\u20ac \\ud83d\\ude00 </script> / \\/\"}}, \"additionalProperties\":false}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>Uhrzeit<|\"|>}<tool|><|tool>declaration:numbers{description:<|\"|>Zahlen und Escapes<|\"|>,parameters:{properties:{a:{type:<|\"|>NUMBER<|\"|>},s:{description:<|\"|>Zeile1\nZeile2\t\"q\" \u0001 \u00fc \u20ac \ud83d\ude00 </script> / /<|\"|>,type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWetter?<turn|>\n<|turn>model\n",
+   "tokens": 193
+  },
+  {
+   "id": "tools_think",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wetter?"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {
+    "enable_thinking": true
+   },
+   "rendered": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWetter?<turn|>\n<|turn>model\n",
+   "tokens": 94
+  },
+  {
+   "id": "tool_flow",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wie ist das Wetter in Berlin?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Berlin\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "{\"temp\": 21, \"sky\": \"sonnig\"}",
+     "tool_call_id": "c1"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWie ist das Wetter in Berlin?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Berlin<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temp\": 21, \"sky\": \"sonnig\"}<|\"|>}<tool_response|>",
+   "tokens": 137
+  },
+  {
+   "id": "tool_flow_think",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wetter?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Ulm\"}"
+      }
+     ],
+     "reasoning": "abfragen"
+    },
+    {
+     "role": "tool",
+     "content": "18 Grad",
+     "tool_call_id": "c1"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {
+    "enable_thinking": true
+   },
+   "rendered": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWetter?<turn|>\n<|turn>model\n<|channel>thought\nabfragen\n<channel|><|tool_call>call:get_weather{city:<|\"|>Ulm<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>18 Grad<|\"|>}<tool_response|><|channel>thought\n",
+   "tokens": 135
+  },
+  {
+   "id": "tool_flow_no_prompt",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wetter?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Ulm\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "18 Grad",
+     "tool_call_id": "c1"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": false,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWetter?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Ulm<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>18 Grad<|\"|>}<tool_response|>",
+   "tokens": 123
+  },
+  {
+   "id": "tool_flow_answered",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wetter Ulm?"
+    },
+    {
+     "role": "assistant",
+     "content": "Ich frage nach.",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Ulm\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "18 Grad",
+     "tool_call_id": "c1"
+    },
+    {
+     "role": "assistant",
+     "content": "In Ulm sind es 18 Grad."
+    },
+    {
+     "role": "user",
+     "content": "Danke! Und morgen?"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWetter Ulm?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Ulm<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>18 Grad<|\"|>}<tool_response|>Ich frage nach.In Ulm sind es 18 Grad.<turn|>\n<|turn>user\nDanke! Und morgen?<turn|>\n<|turn>model\n",
+   "tokens": 153
+  },
+  {
+   "id": "tool_flow_answered_think",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wetter Ulm?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Ulm\"}"
+      }
+     ],
+     "reasoning": "nachsehen"
+    },
+    {
+     "role": "tool",
+     "content": "18 Grad",
+     "tool_call_id": "c1"
+    },
+    {
+     "role": "assistant",
+     "content": "18 Grad.",
+     "reasoning": "fertig"
+    },
+    {
+     "role": "user",
+     "content": "Danke!"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {
+    "enable_thinking": true
+   },
+   "rendered": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWetter Ulm?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Ulm<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>18 Grad<|\"|>}<tool_response|>18 Grad.<turn|>\n<|turn>user\nDanke!<turn|>\n<|turn>model\n",
+   "tokens": 142
+  },
+  {
+   "id": "tool_flow_preserve",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wetter Ulm?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Ulm\"}"
+      }
+     ],
+     "reasoning": "nachsehen"
+    },
+    {
+     "role": "tool",
+     "content": "18 Grad",
+     "tool_call_id": "c1"
+    },
+    {
+     "role": "assistant",
+     "content": "18 Grad.",
+     "reasoning": "fertig"
+    },
+    {
+     "role": "user",
+     "content": "Danke!"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {
+    "enable_thinking": true,
+    "preserve_thinking": true
+   },
+   "rendered": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWetter Ulm?<turn|>\n<|turn>model\n<|channel>thought\nnachsehen\n<channel|><|tool_call>call:get_weather{city:<|\"|>Ulm<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>18 Grad<|\"|>}<tool_response|>18 Grad.<turn|>\n<|turn>user\nDanke!<turn|>\n<|turn>model\n",
+   "tokens": 149
+  },
+  {
+   "id": "tool_flow_content",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wetter?"
+    },
+    {
+     "role": "assistant",
+     "content": "Moment.",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Ulm\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "18 Grad",
+     "tool_call_id": "c1"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWetter?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Ulm<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>18 Grad<|\"|>}<tool_response|>Moment.<turn|>\n",
+   "tokens": 127
+  },
+  {
+   "id": "tool_two_results",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Uhrzeit?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "now",
+       "arguments": ""
+      },
+      {
+       "id": "c2",
+       "name": "now",
+       "arguments": ""
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "12:00",
+     "tool_call_id": "c1"
+    },
+    {
+     "role": "tool",
+     "content": "12:01",
+     "tool_call_id": "c2"
+    }
+   ],
+   "tools": [
+    {
+     "name": "now",
+     "description": "Uhrzeit",
+     "parameters": ""
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:now{description:<|\"|>Uhrzeit<|\"|>}<tool|><turn|>\n<|turn>user\nUhrzeit?<turn|>\n<|turn>model\n<|tool_call>call:now{}<tool_call|><|tool_call>call:now{}<tool_call|><|tool_response>response:now{value:<|\"|>12:00<|\"|>}<tool_response|><|tool_response>response:now{value:<|\"|>12:01<|\"|>}<tool_response|>",
+   "tokens": 76
+  },
+  {
+   "id": "tool_name_fallback",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "now",
+       "arguments": ""
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "?",
+     "tool_call_id": "other"
+    },
+    {
+     "role": "tool",
+     "content": "12:00",
+     "name": "now"
+    }
+   ],
+   "tools": [
+    {
+     "name": "now",
+     "description": "Uhrzeit",
+     "parameters": ""
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:now{description:<|\"|>Uhrzeit<|\"|>}<tool|><turn|>\n<|turn>user\nx<turn|>\n<|turn>model\n<|tool_call>call:now{}<tool_call|><|tool_response>response:unknown{value:<|\"|>?<|\"|>}<tool_response|><|tool_response>response:now{value:<|\"|>12:00<|\"|>}<tool_response|>",
+   "tokens": 63
+  },
+  {
+   "id": "tool_chain",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Plane."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "now",
+       "arguments": "{}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "12:00",
+     "tool_call_id": "c1"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c2",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"M\u00fcnchen\", \"unit\": \"celsius\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "Sonne \"hell\"\n\tkalt \\ \u00fc",
+     "tool_call_id": "c2"
+    }
+   ],
+   "tools": [
+    {
+     "name": "now",
+     "description": "Uhrzeit",
+     "parameters": ""
+    },
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:now{description:<|\"|>Uhrzeit<|\"|>}<tool|><|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nPlane.<turn|>\n<|turn>model\n<|tool_call>call:now{}<tool_call|><|tool_response>response:now{value:<|\"|>12:00<|\"|>}<tool_response|><|tool_call>call:get_weather{city:<|\"|>M\u00fcnchen<|\"|>,unit:<|\"|>celsius<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>Sonne \"hell\"\n\tkalt \\ \u00fc<|\"|>}<tool_response|>",
+   "tokens": 174
+  },
+  {
+   "id": "tool_last_no_prompt",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wetter?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Ulm\"}"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": false,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWetter?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Ulm<|\"|>}<tool_call|><|tool_response>",
+   "tokens": 108
+  },
+  {
+   "id": "tool_last_prompt",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Wetter?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Ulm\"}"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Aktuelles Wetter f\u00fcr einen Ort",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Stadt, z. B. M\u00fcnchen\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Aktuelles Wetter f\u00fcr einen Ort<|\"|>,parameters:{properties:{city:{description:<|\"|>Stadt, z. B. M\u00fcnchen<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWetter?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Ulm<|\"|>}<tool_call|><|tool_response>",
+   "tokens": 108
+  },
+  {
+   "id": "tool_numbers",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "numbers",
+       "arguments": "{\"b\": [1E5, -0, true, null, 0.5, {\"Z\": 1, \"a\": \"s\"}], \"A\": 1.50}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "ok",
+     "tool_call_id": "c1"
+    }
+   ],
+   "tools": [
+    {
+     "name": "numbers",
+     "description": "Zahlen und Escapes",
+     "parameters": "{ \"type\" : \"object\", \"properties\" : { \"a\" : { \"type\":\"number\", \"minimum\":0.5, \"maximum\":1E5, \"multipleOf\":1e-5, \"default\":-0.0, \"examples\":[100.0, 1.50, 0.0001, 2.5E+20, 1e16, 1e15, -0, 12345678901234567890, 3, true, false, null] }, \"s\": {\"type\":\"string\", \"pattern\":\"^[a-z]+\\\\d$\", \"description\":\"Zeile1\\nZeile2\\t\\\"q\\\" \\u0001 \\u00fc \\u20ac \\ud83d\\ude00 </script> / \\/\"}}, \"additionalProperties\":false}"
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:numbers{description:<|\"|>Zahlen und Escapes<|\"|>,parameters:{properties:{a:{type:<|\"|>NUMBER<|\"|>},s:{description:<|\"|>Zeile1\nZeile2\t\"q\" \u0001 \u00fc \u20ac \ud83d\ude00 </script> / /<|\"|>,type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nx<turn|>\n<|turn>model\n<|tool_call>call:numbers{A:1.5,b:[100000.0,0,true,null,0.5,{a:<|\"|>s<|\"|>,Z:1}]}<tool_call|><|tool_response>response:numbers{value:<|\"|>ok<|\"|>}<tool_response|>",
+   "tokens": 138
+  },
+  {
+   "id": "tool_null_args",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "now",
+       "arguments": "null"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "ok",
+     "tool_call_id": "c1"
+    }
+   ],
+   "tools": [
+    {
+     "name": "now",
+     "description": "Uhrzeit",
+     "parameters": ""
+    }
+   ],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>system\n<|tool>declaration:now{description:<|\"|>Uhrzeit<|\"|>}<tool|><turn|>\n<|turn>user\nx<turn|>\n<|turn>model\n<|tool_call>call:now{}<tool_call|><|tool_response>response:now{value:<|\"|>ok<|\"|>}<tool_response|>",
+   "tokens": 47
+  },
+  {
+   "id": "thinking_middle",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b",
+     "reasoning": "r"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {
+    "enable_thinking": true
+   },
+   "rendered": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\na<turn|>\n<|turn>model\nb<turn|>\n<|turn>user\nc<turn|>\n<|turn>model\n",
+   "tokens": 29
+  },
+  {
+   "id": "thinking_last",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b",
+     "reasoning": "\nr\n"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": false,
+   "options": {
+    "enable_thinking": true
+   },
+   "rendered": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\na<turn|>\n<|turn>model\n<|channel>thought\n\nr\n\n<channel|>b<turn|>\n",
+   "tokens": 26
+  },
+  {
+   "id": "thinking_last_prompt",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b",
+     "reasoning": "r"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true,
+   "options": {},
+   "rendered": "<bos><|turn>user\na<turn|>\n<|turn>model\n<|channel>thought\nr\n<channel|>b<turn|>\n<|turn>model\n",
+   "tokens": 22
+  }
+ ],
+ "format": 1,
+ "blob": {
+  "file": "tensors.bin",
+  "bytes": 10112,
+  "sha256": "cb88684ac69b402d3730787811841cdef5ccaec6b4cc7c91d742da27a8f155ef",
+  "byte_order": "little",
+  "layout": "row-major (C order)"
+ },
+ "tensors": [
+  {
+   "name": "ids",
+   "dtype": "i32",
+   "shape": [
+    2489
+   ],
+   "offset": 0,
+   "bytes": 9956,
+   "sha256": "5d0caaf2431564ab8dc1d88e64408ebc1f00c32b3efc52a15b8b87f1a35eaae5",
+   "note": "all cases concatenated"
+  },
+  {
+   "name": "offsets",
+   "dtype": "i32",
+   "shape": [
+    39
+   ],
+   "offset": 9956,
+   "bytes": 156,
+   "sha256": "2a8d308c197c97f62b239032ae6699ed995429678276ad60b10468310a05de04",
+   "note": "case i = ids[offsets[i] .. offsets[i+1]-1] (none for an error case)"
+  }
+ ]
+}

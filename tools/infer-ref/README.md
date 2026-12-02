@@ -168,9 +168,12 @@ LAI_THREADS=16 python tools/infer-ref/make_reference_d6b.py gemma4-12b gemma4-26
 - `tiny-gemma4-gguf`: both tiny models of D6a as llama.cpp's converter writes the
   architecture `gemma4` (followed in `conversion/gemma.py` of the llama.cpp commit
   `2a4daf0…`), in BF16 and in Q8_0 (ggml's reference quantizer, as `llama-quantize` writes
-  it), 12 damaged files, a model with a full head of 44 (15 rotating pairs) and a tokenizer
+  it), 15 damaged files, a model with a full head of 44 (15 rotating pairs) and a tokenizer
   alone (valid, and with a byte token that is no `<0xHH>`). Their expected values are those
-  of the tiny folders.
+  of the tiny folders. Since 8a also `tiny-gemma4/ple` (BF16) and `ple32` (Q8_0, the
+  per-layer projection kept in BF16 as ggml-org writes E2B) with `feed_forward_length` per
+  layer and without the stale K/V of the shared layers (the converter drops them), and
+  `ple-k` (sources llama.cpp computes otherwise: refused).
 - `gemma4-tokens-12b`: the tokenizer.json of `google/gemma-4-12B-it` at `43c9d01` - the file
   its GGUF holds, 239 merges fewer than `4d7ae49` - gives other ids only where a dropped
   merge would join two parts. One case per dropped merge, ids from the tokenizers library.
@@ -201,9 +204,15 @@ pinned hashes, no weights needed) and loads no model:
   their ids; 400 schemas generated over the branches of `format_parameters`. A case with
   an added-token literal in its text is marked `literal`: the HF ids read it as a control
   token, the native ones as text.
+- `gemma4-chat-e2b` (8a) writes the conversations of `gemma4-chat` through the template of
+  `google/gemma-4-E2B-it` at `4adf157` (no empty thought channel when thinking is off),
+  rendered with its own tokenizer, and keeps both templates in the manifest. It needs the
+  E2B tokenizer files in `$LAI_GEMMA4_E2B_DIR` (default `vendor/models/gemma-4-E2B-it`,
+  hashes pinned, no weights).
 
 ```bash
 LAI_GEMMA4_DIR=/path/to/gemma-4-26B-A4B-it python tools/infer-ref/make_reference_d6c.py
+LAI_GEMMA4_E2B_DIR=/path/to/gemma-4-E2B-it python tools/infer-ref/make_reference_d6c.py gemma4-chat-e2b
 ```
 
 ## Qwen3.5 and the Gated DeltaNet (phase D, D7a)

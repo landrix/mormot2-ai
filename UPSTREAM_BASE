@@ -334,6 +334,22 @@ never a build input.
     the modeling code of transformers only, no file of the model. Generated in the WSL
     reference (Linux aarch64): Python 3.12.13, transformers 5.19.0, tokenizers 0.23.3.
 
+  Model:     google/gemma-4-E2B-it (Apache-2.0) - https://huggingface.co/google/gemma-4-E2B-it
+  Revision:  4adf15748de9e1a0097b6274cee9c15836c41c37
+  Files (sha256), in vendor/models/gemma-4-E2B-it (gitignored; the weights only on the RTX
+  computer):
+    chat_template.jinja               0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5
+    tokenizer.json                    ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2
+    tokenizer_config.json             9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633
+    config.json                       1b28f3d2c3100f6c594754b81107428bd7b822a7f48272ca681dae9d2ec38330
+    generation_config.json            d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de
+  Dataset gemma4-chat/e2b (make_reference_d6c.py gemma4-chat-e2b, the tokenizer files and
+    the template only): generated in the WSL reference (Linux aarch64), transformers
+    5.19.0, tokenizers 0.23.3. Looked up for slice 8a as well: the settings of
+    google/gemma-4-E4B-it @ 4ecc2ba63bcac23ba4a767fc87025b1450f84c9c and the tensors of
+    ggml-org/gemma-4-E2B-it-GGUF @ 2a8538c2e2d4687953a86c422c7c623cfd022880 (Q4_0); the
+    tiny models tiny-gemma4/ple* use the modeling code of transformers only.
+
   Model:     Qwen/Qwen3.5-0.8B (Apache-2.0) - https://huggingface.co/Qwen/Qwen3.5-0.8B
   Revision:  2fc06364715b967f1860aea9cf38778875588b17
   Files (sha256), in vendor/models/qwen3.5-0.8b (gitignored):

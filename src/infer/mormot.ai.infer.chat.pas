@@ -282,12 +282,30 @@ type
     procedure Build(var aOut: TChatSegments; const aMessages: TLlmMessageDynArray;
       const aTools: TLlmToolDynArray; aAddGenerationPrompt: boolean;
       const aOptions: TChatTemplateOptions); override;
+    /// true: without thinking, the generation prompt closes an empty thought
+    // channel (gemma-4-26B-A4B, 31B, 12B)
+    class function EmptyThought: boolean; virtual;
   public
     /// look up the control tokens of Gemma 4 in aTokenizer (not owned) -
     // raises EInferError when one is missing
     constructor Create(aTokenizer: TInferTokenizer); override;
     /// false: the template thinks only when a request asks for it
     class function DefaultEnableThinking: boolean; override;
+  end;
+
+  /// the chat template of Gemma 4 E2B and E4B (google/gemma-4-E2B-it @
+  // 4adf157): that of TGemma4ChatTemplate, but without thinking the
+  // generation prompt only opens the model turn - no empty thought channel
+  // (given one, E2B writes its thoughts all the same and closes them)
+  TGemma4SmallChatTemplate = class(TGemma4ChatTemplate)
+  protected
+    /// false
+    class function EmptyThought: boolean; override;
+  public
+    /// true for a Gemma 4 template (a model turn, a thought channel) whose
+    // generation prompt does not depend on "not enable_thinking": it writes
+    // no empty thought channel
+    class function Recognizes(const aJinja: RawUtf8): boolean; override;
   end;
 
   /// the chat template of Qwen3.5: ChatML, every message text trimmed (Python
@@ -2356,6 +2374,11 @@ begin
   fQuote := Need(GEMMA4_QUOTE);
 end;
 
+class function TGemma4ChatTemplate.EmptyThought: boolean;
+begin
+  result := true;
+end;
+
 class function TGemma4ChatTemplate.DefaultEnableThinking: boolean;
 begin
   result := false;
@@ -2539,7 +2562,7 @@ begin
     begin
       aOut.Control(fTurn, '<|turn>');
       aOut.Add('model'#10);
-      if not aOptions.EnableThinking then
+      if not aOptions.EnableThinking and EmptyThought then
       begin
         aOut.Control(fChannel, '<|channel>');
         aOut.Add('thought'#10);
@@ -2916,6 +2939,38 @@ begin
     (PosEx('''xhigh''', aJinja) > 0) and
     (PosEx('preserve_thinking', aJinja) > 0) and
     (PosEx('<function=', aJinja) > 0);
+end;
+
+
+{ TGemma4SmallChatTemplate }
+
+class function TGemma4SmallChatTemplate.EmptyThought: boolean;
+begin
+  result := false;
+end;
+
+class function TGemma4SmallChatTemplate.Recognizes(const aJinja: RawUtf8): boolean;
+var
+  p, i: PtrInt;
+begin
+  // the generation prompt is the last add_generation_prompt block: the 26B
+  // one closes an empty channel there under "if not enable_thinking", the
+  // E2B one names enable_thinking only for a tool response - however the
+  // literals are spelled or split
+  // a Gemma 4 template: its turn and channel tokens (each one literal on
+  // its own, whatever text follows it)
+  result := false;
+  if (PosEx('<|turn>', aJinja) = 0) or (PosEx('<|channel>', aJinja) = 0) or
+     (PosEx('<channel|>', aJinja) = 0) then
+    exit;
+  p := 0;
+  repeat
+    i := PosEx('add_generation_prompt', aJinja, p + 1);
+    if i > 0 then
+      p := i;
+  until i = 0;
+  result := (p > 0) and
+    (PosEx('not enable_thinking', copy(aJinja, p, MaxInt)) = 0);
 end;
 
 end.

@@ -1820,6 +1820,130 @@ Think-Id, auf Vulkan kein K-Bias und immer die Head-Norm, auf CUDA kein Bias und
 Head-Norm) - alle scheitern. Review: Claude-Finder und Codex ohne Befund; der Finder vermisste den Test
 für leere Argumente (`{}`), jetzt da.
 
+**Gemma 4 E2B/E4B, Scheibe 8a: CPU (2026-12-02).** Anlass: Abschluss Inferenz, Punkt 8
+(Konzept mit Fable- und Codex-Review). Quellen nur nachgeschlagen: transformers 5.19.0
+(`modeling_gemma4.py`), llama.cpp `2a4daf0e` (`src/models/gemma4.cpp`,
+`conversion/gemma.py`), die `config.json` und safetensors-Köpfe von google/gemma-4-E2B-it @
+4adf157 und gemma-4-E4B-it @ 4ecc2ba, der Kopf von ggml-org/gemma-4-E2B-it-GGUF @ 2a8538c.
+
+- *Was E2B/E4B neu brauchen:* Einbettungen je Layer (PLE: je Token und Layer P = 256 Werte -
+  eine Zeile der Tabelle `[Vokabular, Layer * P]` mal sqrt(P) plus eine Projektion der
+  skalierten Einbettung, je Layer genormt, die Summe mal 1/sqrt(2); jeder Layer gatet sie
+  nach seinem FFN ein: gelu(Gate x) * Eingabe, Projektion, Norm, Residual - vor
+  `layer_scalar`), geteilten KV (die letzten 20 von 35 bzw. 18 von 42 Layern lesen den Cache
+  des letzten Layers ihres Typs davor und haben weder K noch V) und bei E2B das doppelt
+  breite MLP dieser Layer. Die Tabelle ist riesig: E2B 262144 x 8960 (BF16 4,7 GB, im
+  Q4_0-GGUF 1,3 GB).
+- *Decoder:* `TDecoderLayerSpec.KvShare` (Quelle + 1, 0 = eigener Cache - eine genullte Spec
+  bleibt gültig) und `FfnWidth` (0 = `Intermediate`), `TDecoderConfig.PerLayerInput`; neue
+  Extras `dxKvShare`, `dxPerLayerInput`, `dxFfnWidth` (`dxSharedKv` bleibt K = V), die
+  Geräte lehnen sie bis 8b ab. `CheckConfig` prüft die Quelle (früher, Attention, eigener
+  Cache, gleiches Fenster, gleiche Köpfe und RoPE, nicht K = V).
+  - Ein geteilter Layer rechnet nur Q (Norm, RoPE), liest Schlüssel, Werte (auch die
+    Halbfloats) und die Basis der Quelle und schiebt nichts (`Slide` gehört der Quelle, die
+    vorher im selben Forward lief); Fenster, Sinks und Ausgabe sind seine eigenen. Er hält
+    keine Zeilen (`CachedRows` 0) - E2B spart 20 von 35 Caches.
+  - PLE schichtweise: beim Einbetten die Tabellenzeilen mal sqrt(P) als `[Layer, Zeilen, P]`
+    und die skalierte Einbettung `fX0`; in Layer l die Zeilen l*P.. der Projektion als eigene
+    Matrix (zusammenhängend, auch Q8_0/Q4_0 in place), mal hidden^-0.5, Norm über P, plus
+    Tabellenteil, mal 2^-0.5 - in der float-Reihenfolge von transformers (die Skala nicht in
+    eps gefaltet wie llama.cpp). So bleiben alle Operanden zusammenhängend, und die
+    Beschneidung des Prefills (8c) ist frei.
+  - Die Tabelle bleibt im Mapping, wie gespeichert (BF16 oder ein Blocktyp), und wird je Token
+    zeilenweise gelesen - über eine Byte-Adresse, denn sie hat mehr Werte, als ein 32-Bit-
+    Index erreicht (geprüft nur am echten E2B, kein Test reicht über 2^31). Ihre Blockskalen
+    prüft der Lookup je Zeile (`CheckScaleBlocks`), nicht das Laden: das läse 1,3-2,5 GB von
+    der Platte. Das Laden prüft, dass eine Zeile aus ganzen Blöcken besteht und die Tabelle in
+    den Adressraum passt (auf Win32 nicht: E2B ist auch in Q4_0 1,3 GB) - beides kann kein
+    Fixture auslösen, ggml schreibt solche Dateien nicht.
+  - Speicher beim Prefill: die Tabellenzeilen aller Layer je neuem Token (E2B 35 KB, bei 8.000
+    Tokens rund 290 MB) neben `fGate`/`fUp` (zusammen rund 800 MB) - die Beschneidung in 8c
+    trifft beides.
+  - `ForwardEmbeds` lehnt PLE-Modelle ab, bevor der Cache sich ändert (die Tabelle braucht die
+    Ids; transformers sucht sie rückwärts - für Vision später Ids zusätzlich).
+  - Puffer und Überlaufprüfung nach der breitesten Schicht (`fMaxFfn`) und `Layer * P`; Q8_0/
+    Q4_0 beim Laden verlangt auch P und jede Breite in ganzen 32ern.
+- *Laden (Ordner):* `hidden_size_per_layer_input` (fehlt der Schlüssel: 256 wie
+  transformers), `vocab_size_per_layer_input` gleich dem Vokabular, `num_kv_shared_layers`
+  (Quelle wie transformers' `store_full_length_kv`), `use_double_wide_mlp`. Die
+  veröffentlichten Dateien führen für die geteilten Layer noch `k_proj`, `v_proj` und
+  `k_norm` (transformers überspringt sie): geprüft, soweit da, gezählt, nie benutzt; ein
+  anderer unbekannter Tensor bleibt ein Fehler.
+- *Laden (GGUF):* `embedding_length_per_layer_input`, `attention.shared_kv_layers`,
+  `feed_forward_length` als Array; `per_layer_token_embd`, `per_layer_model_proj`,
+  `per_layer_proj_norm`, `blk.N.inp_gate`, `proj`, `post_norm`. llama.cpp rechnet die Quelle
+  als „erster geteilter Layer minus 2 (gleitend) bzw. minus 1 (voll)“ (`kv_source_impl` in
+  `src/models/gemma4.cpp` Z. 11-17 des gepinnten Commits, gelesen, nicht ausgeführt) - bei
+  E2B/E4B dasselbe wie transformers; eine Datei, bei der beides abweicht, wird abgelehnt,
+  ebenso weniger als zwei Layer vor den geteilten (llama.cpp verlangt sie per Assert - wie
+  die Formel aus dem Quelltext, nicht mit llama.cpp ausgeführt; der Test prüft unseren
+  Lader, nicht llama.cpp).
+  Die Zahlen aus `config.json` und den Metadaten werden als Int64 geprüft, bevor sie in
+  `PtrInt` landen (auf Win32 würde ein riesiger Wert sonst umbrechen).
+- *GGUF-Leser (vorbestehend, Codex-Review):* er begrenzte die Werte eines Tensors durch die
+  Bytes der Datei; ein Q4_0-Tensor hat aber fast doppelt so viele Werte wie Bytes - eine
+  Tabelle, die fast die ganze Datei ausmacht, wurde als „exceeds the file“ abgelehnt (bei
+  E2B Q4_0 knapp nicht: 2,35 Mrd. Werte in 2,84 GB). Jetzt begrenzen die Bits der Datei die
+  Werte, die Bytes prüft wie bisher der Abgleich mit dem Offset (`q4-values.gguf`).
+- *Chat-Template:* E2B trägt ein anderes `chat_template.jinja` als 26B/31B/12B (auch im GGUF):
+  ohne Denken öffnet der Generierungs-Prompt nur den Modell-Turn, ohne leeren Gedankenkanal.
+  Mit dem leeren Kanal schrieb E2B seine Gedanken trotzdem und schloss sie mit `<channel|>`.
+  `TGemma4SmallChatTemplate` erkennt dieses Template (`Recognizes`: Turn- und Kanal-Tokens
+  da, der letzte `add_generation_prompt`-Block hängt nicht von `not enable_thinking` ab -
+  unabhängig davon, wie die Literale geschrieben oder geteilt sind, Codex- und
+  Fable-Review), der Client wählt
+  es über die Familie; 38 Gespräche textgleich zu transformers (`gemma4-chat/e2b`).
+- *Tests:*
+  - `Gemma4PerLayerMatchesReference`: drei Tiny-Modelle aus transformers
+    (`tiny-gemma4/ple` in der Form von E2B: 8 Layer `s s F s F | s s F`, P = 8, geteilt 3,
+    doppelt breit, mit den überzähligen K/V-Tensoren; `ple32` in der Form von E4B mit P = 32;
+    `ple-k`: Quellen, die llama.cpp anders rechnet, und K = V im Quell-Layer). Jeder Zustand
+    (auch die Per-Layer-Eingaben) in 3e-4 - in Layer 7 von `ple32` summieren sich Werte um 10
+    zu einem nahe 0, gemessen 2,03e-4, die Logits in 1e-4 -, Greedy, ein Fall mit der
+    Padding-Id und der höchsten Id. Der Cache (53 Positionen, das Fenster 5 wandert) in
+    Stücken von 1, 3/9/1/20, 5 und 13 bitgleich zum vollen Cache, auf dem Referenz- und dem
+    schnellen Backend und in Halbfloats; zurück auf eine Länge im Fenster und auf dem vollen
+    Cache auf 20; jenseits des Fensters nicht mehr `Restorable`; `Reuse` eines Zweigs nach
+    30 Tokens bitgleich zu einem frischen Durchlauf. `ForwardEmbeds` abgelehnt, P = 8 als
+    Q8_0 abgelehnt.
+  - `Gemma4PerLayerGguf`: BF16 gibt die Logits des Ordners (geprüft in 1e-5, gemessen ohne
+    Abweichung), Q8_0 mit der Projektion in BF16 (wie ggml-org schreibt) jede Matrix eines
+    Layers als die Bytes von Q8_0 beim Laden und die Tabellenzeilen in der Rundung ihres
+    Blocks. Die Per-Layer-Eingaben von Q8_0 und Q4_0 beim Laden und der Q4_0-Datei (Tabelle und
+    Matrizen Q4_0, `token_embd` Q8_0, Projektion BF16 - der Aufbau der echten E2B-Datei) gegen
+    transformers: Kosinus 0,99998, 0,9969 und 0,9993 - ein Adressfehler in einer Blockzeile
+    ließe nichts übrig. Abgelehnt: die abweichende Quelle, ein überzähliges `attn_k`; eine
+    unendliche Skala in Zeile 7 der Tabelle lädt und scheitert erst an Token 7, auch nach
+    gecachten Tokens (der Cache bleibt, wie er war).
+  - Geräte: CUDA und Vulkan lehnen `ple` und die Q4_0-Datei ab (`Gemma4MatchesCpu`), statt
+    falsch zu rechnen.
+  - Angepasst: die alten Ablehnungen (Ordner und GGUF) prüfen jetzt kaputte Varianten (alle
+    Layer geteilt, ein Typ ohne Quelle, eine andere Tabelle, andere Köpfe als die Quelle, PLE
+    ohne Tabelle, Breiten für 3 von 4 Layern). `SameWeights` kennt geteilte Layer und PLE.
+- *Gegenproben:* 22 eingebaute Fehler, alle gefangen: Basis des eigenen Layers statt der
+  Quelle, PLE nach dem Skalar, ohne 2^-0.5, ohne sqrt(P), Tabelle zeilen- statt
+  schichtweise, immer die Projektion von Layer 0, die globale FFN-Breite, die falsche
+  Quelle, die llama.cpp-Prüfung aus, die überzähligen Tensoren nicht gezählt, keine
+  Zeilenprüfung, `ForwardEmbeds` erlaubt, K = V im geteilten Layer behalten, ohne die PLE-
+  Norm, ohne die Norm nach der Projektion, die falsche RoPE im geteilten Layer, die
+  32er-Prüfung von P aus, das MLP nicht doppelt breit, das kleine Template mit leerem Kanal,
+  `Recognizes` ohne den Gedankenkanal (fiel erst mit einem Template ohne Kanal auf),
+  `Recognizes` über das Literal (fällt mit dem geteilten Literal auf), die alte Grenze des
+  GGUF-Lesers.
+- *Reviews:* Konzept Fable und Codex (Abschnitt „Review-Ergebnis“ des Konzepts: Kodierung
+  Quelle + 1, kein `Slide` im geteilten Layer, PLE schichtweise, Blockskalen je Zeile, P = 32
+  für die quantisierten Fälle). Code: Fable und Codex ohne Korrektheitsbefund; umgesetzt
+  wurden die Template-Erkennung, der GGUF-Leser, Int64 vor `PtrInt`, ein Kontextpuffer statt
+  einer Allokation je Forward, die Prüfungen der Tabelle beim Laden und die Testlücken
+  (quantisierte Per-Layer-Eingaben, Q4_0-Datei, Geräte-Ablehnung, `Restorable`, `Reuse`,
+  Skalenfehler nach gecachten Tokens).
+- *Echtes Modell früh (RTX-Rechner, CPU):* gemma-4-E2B-it aus dem BF16-Ordner (Q8_0 beim
+  Laden) und aus dem Q4_0-GGUF hinter `ILlmClient`: „Why is the sky blue?“ und „capital of
+  France“ richtig und knapp beantwortet - erst seit dem kleinen Template ohne Gedanken.
+- *Offen:* 8b (CUDA, Vulkan), 8c (E2B/E4B gegen transformers, Tokenizer von E2B - andere
+  Merges als 26B, Tempo, Beschneidung des Prefills), 9 (Randfälle der D6e-Reviews).
+- *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) FPC und Delphi 13 je 0 / 22.138, Delphi 7 0 / 9.944; Mac M5 Pro Qwen3 0 / 3.759, Gemma4 0 / 170, Fast 0 / 2.683, GGUF 0 / 257, Vulkan 0 / 2.734; Snapdragon X Qwen3 0 / 5.266, Fast 0 / 2.685, Qwen35 0 / 1.950, GGUF 0 / 277, Gemma4 0 / 213, LlmNative 0 / 299, Vulkan `Gemma4MatchesCpu` 1 / 144 (vorbestehend, B25).
+
 **Langer Kontext 2e: GPU-Decode-Attention (2026-11-30).** Anlass: Abschluss Inferenz, Punkt 2
 (Konzept mit Fable- und Codex-Review, Backlog B22 2e). Ausgangspunkt war die Vermutung aus dem
 Backlog, CUDA lasse bei `SPLIT_KEYS` 64 und Blöcken von 128 Threads die halbe Kachel leer.

@@ -86,12 +86,23 @@ def record(model, ids):
     hooks.append(inner.layers[0].self_attn.register_forward_hook(keep("layer00_attn")))
     hooks.append(inner.layers[0].mlp.register_forward_hook(keep("layer00_mlp")))
     hooks.append(inner.norm.register_forward_hook(keep("norm")))
+    # the per-layer inputs [n, layers, P] as project_per_layer_inputs returns them
+    # (no module of their own: the method is wrapped for the call)
+    project = getattr(inner, "project_per_layer_inputs", None)
+    if inner.config.hidden_size_per_layer_input:
+        def wrapped(*args, **kwargs):
+            r = project(*args, **kwargs)
+            taken["ple"] = r.detach().clone()
+            return r
+        inner.project_per_layer_inputs = wrapped
     try:
         with torch.no_grad():
             out = model(input_ids=torch.tensor([ids]), use_cache=False)
     finally:
         for h in hooks:
             h.remove()
+        if inner.config.hidden_size_per_layer_input:
+            del inner.project_per_layer_inputs
     taken["logits"] = out.logits.detach().clone()
     return {k: v[0].numpy() for k, v in taken.items()}
 
@@ -117,9 +128,11 @@ def router_gap(model, ids, k):
     return min(gaps)
 
 
-def cases(back, seed):
+def cases(back, seed, extra=None):
+    """the cases of d4.LENGTHS, then the sequences of extra (each a case of its own)"""
     rng = np.random.default_rng(seed)
     seqs = [rng.integers(3, VOCAB, size=n).tolist() for n in d4.LENGTHS]
+    seqs += list(extra or [])
     blob = mr.Blob()
     entries = []
     for k, ids in enumerate(seqs):
@@ -176,14 +189,19 @@ def per_layer_form(text):
     return t
 
 
-def write_folder(model, text, folder):
+def write_folder(model, text, folder, surplus=None):
     """config.json with the text settings in text_config (the form of the
     published checkpoints google/gemma-4-*, or per_layer_config when text has
-    one), model.safetensors in BF16 without the tied lm_head"""
+    one), model.safetensors in BF16 without the tied lm_head; surplus: more
+    tensors by name (what transformers ignores when it loads)"""
     from safetensors.torch import save_file
     os.makedirs(folder, exist_ok=True)
     sd = {k: v.to(torch.bfloat16).contiguous() for k, v in model.state_dict().items()
           if k != "lm_head.weight"}
+    for k, v in (surplus or {}).items():
+        if k in sd:
+            raise ValueError(f"surplus tensor {k} is a weight of the model")
+        sd[k] = v.to(torch.bfloat16).contiguous()
     st = os.path.join(folder, "model.safetensors")
     save_file(sd, st, metadata={"format": "pt"})
     conf = {"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4",
@@ -218,6 +236,13 @@ def check_shapes(back, text):
     tc = back.config.text_config
     for i, t in enumerate(tc.layer_types):
         a = text_model(back).layers[i].self_attn
+        if a.is_kv_shared_layer:
+            # no K/V of its own: only the query head counts
+            want_hd = text.get("global_head_dim", 512) if t == "full_attention" \
+                else text["head_dim"]
+            if a.head_dim != want_hd or hasattr(a, "k_proj"):
+                raise ValueError(f"shared layer {i}: head {a.head_dim}")
+            continue
         if t == "full_attention":
             want_hd = text.get("global_head_dim", 512)
             kv = text.get("num_global_key_value_heads") \
@@ -402,7 +427,137 @@ def tiny_gemma4_dense():
     blob.write(folder, manifest)
 
 
-TARGETS = {"tiny-gemma4": tiny_gemma4, "tiny-gemma4-dense": tiny_gemma4_dense}
+def ple_text(types, ple, shared, double, k_eq_v):
+    """the dense tiny settings with per-layer inputs of width ple, the last shared
+    layers on the cache of an earlier one and (double) the double-wide MLP there"""
+    t = dict(DENSE_TEXT)
+    t.update({"num_hidden_layers": len(types), "intermediate_size": 64,
+              "layer_types": ["full_attention" if c == "F" else "sliding_attention"
+                              for c in types],
+              "rope_parameters": TINY_TEXT["rope_parameters"],
+              "hidden_size_per_layer_input": ple, "vocab_size_per_layer_input": VOCAB,
+              "num_kv_shared_layers": shared, "use_double_wide_mlp": double,
+              "attention_k_eq_v": k_eq_v})
+    if not k_eq_v:
+        t.pop("num_global_key_value_heads")
+    return t
+
+
+def kv_sources(text):
+    """the layer whose cache each shared layer reads (transformers: the last layer
+    of the same type before the first shared one, store_full_length_kv)"""
+    types = text["layer_types"]
+    first = len(types) - text["num_kv_shared_layers"]
+    head = types[:first]
+    return {i: first - 1 - head[::-1].index(types[i]) for i in range(first, len(types))}
+
+
+def llama_cpp_sources(text):
+    """the same as llama.cpp computes it (src/models/gemma4.cpp of the pinned commit:
+    the first shared layer minus 2 for a sliding layer, minus 1 for a full one)"""
+    types = text["layer_types"]
+    first = len(types) - text["num_kv_shared_layers"]
+    return {i: first - (2 if types[i] == "sliding_attention" else 1)
+            for i in range(first, len(types))}
+
+
+def stale_kv(model, text, seed):
+    """k_proj, v_proj and k_norm of the shared layers, as the published E2B and E4B
+    files carry them (transformers ignores them on load): seeded, never used"""
+    g = torch.Generator().manual_seed(seed)
+    inner = text_model(model)
+    out = {}
+    for i, layer in enumerate(inner.layers):
+        a = layer.self_attn
+        if not a.is_kv_shared_layer:
+            continue
+        full = text["layer_types"][i] == "full_attention"
+        kv = text.get("num_global_key_value_heads") if full and text["attention_k_eq_v"] \
+            else text["num_key_value_heads"]
+        w = kv * a.head_dim
+        p = f"model.language_model.layers.{i}.self_attn."
+        out[p + "k_proj.weight"] = 0.08 * torch.randn(w, text["hidden_size"], generator=g)
+        if not (full and text["attention_k_eq_v"]):
+            out[p + "v_proj.weight"] = 0.08 * torch.randn(w, text["hidden_size"], generator=g)
+        out[p + "k_norm.weight"] = 1.0 + 0.25 * torch.randn(a.head_dim, generator=g)
+    return out
+
+
+def tiny_gemma4_ple(name, types, ple, shared, double, k_eq_v, seed, note):
+    print(f"tiny Gemma 4 with per-layer inputs: {name}")
+    folder = os.path.join(mr.OUT, "tiny-gemma4", name)
+    text = ple_text(types, ple, shared, double, k_eq_v)
+    model = build(text, seed)
+    st = write_folder(model, text, folder, stale_kv(model, text, seed))
+    back = load_back(folder)
+    check_shapes(back, text)
+    inner = text_model(back)
+    src = kv_sources(text)
+    for i, layer in enumerate(inner.layers):
+        a = layer.self_attn
+        if a.is_kv_shared_layer != (i in src):
+            raise ValueError(f"layer {i}: shared {a.is_kv_shared_layer}")
+        if a.store_full_length_kv != (i in src.values()):
+            raise ValueError(f"layer {i}: store_full_length_kv {a.store_full_length_kv}")
+        width = layer.mlp.gate_proj.out_features
+        if width != text["intermediate_size"] * (2 if double and i in src else 1):
+            raise ValueError(f"layer {i}: mlp width {width}")
+    # the stale tensors change nothing: the folder gives the model in memory
+    probe = list(range(3, 3 + 11))
+    with torch.no_grad():
+        a = model(input_ids=torch.tensor([probe]), use_cache=False).logits
+        b = back(input_ids=torch.tensor([probe]), use_cache=False).logits
+    if not torch.equal(a, b):
+        raise ValueError("the folder does not give the model back")
+    # the padding row and the highest id: a case of their own
+    blob, entries = cases(back, seed, [[2, 0, VOCAB - 1, 7, 0, VOCAB - 1, 40, 41, 3]])
+    effect = window_acts(folder, back, entries[2]["ids"])
+    rot = inner.rotary_emb
+    for rname, kind in (("rope", "sliding_attention"), ("rope2", "full_attention")):
+        cos, sin = rope_factors(rot, kind)
+        blob.add(f"{rname}.cos", cos)
+        blob.add(f"{rname}.sin", sin)
+    manifest = {
+        "dataset": f"tiny-gemma4/{name}",
+        "note": note + "; the cases of tiny-gemma4 plus case3 (9 tokens with the "
+                "padding id 0 and the highest id) and per case ple [n, layers, P]: what "
+                "project_per_layer_inputs returns",
+        "config": json.load(open(os.path.join(folder, "config.json"), encoding="utf-8")),
+        "safetensors_sha256": mr.sha256_file(st),
+        "environment": mr.environment(),
+        "seed": seed,
+        "kv_sources": {str(k): v for k, v in src.items()},
+        "llama_cpp_sources": {str(k): v for k, v in llama_cpp_sources(text).items()},
+        "window_effect": effect,
+        "cases": entries,
+    }
+    blob.write(folder, manifest)
+
+
+def tiny_gemma4_ple_all():
+    tiny_gemma4_ple(
+        "ple", "ssFsFssF", 8, 3, True, False, TINY_SEED + 2,
+        "seeded Gemma 4 in the form of E2B: 8 layers s s F s F | s s F (window 5), "
+        "per-layer inputs of width 8 (hidden_size_per_layer_input), the last 3 layers "
+        "on the cache of layer 3 (sliding) and 4 (full) without K/V of their own, the "
+        "double-wide MLP there (128, else 64); stale k_proj, v_proj, k_norm of the "
+        "shared layers in the file as in the published E2B; hidden 64, 4 heads, 2 KV "
+        "heads, head_dim 16 / global_head_dim 32, attention_k_eq_v false, "
+        "final_logit_softcapping 3, BF16 weights")
+    tiny_gemma4_ple(
+        "ple32", "ssFsFssF", 32, 3, False, False, TINY_SEED + 3,
+        "the layers of tiny-gemma4/ple in the form of E4B: per-layer inputs of width 32 "
+        "(whole blocks of 32 for Q8_0 and Q4_0), no double-wide MLP (64 in every layer)")
+    tiny_gemma4_ple(
+        "ple-k", "sFsssF", 8, 3, False, True, TINY_SEED + 4,
+        "seeded Gemma 4, 6 layers s F s | s s F: the shared layers read layer 2 "
+        "(sliding) and layer 1 (full) - llama.cpp's formula would take 1 and 2; "
+        "attention_k_eq_v true (layer 1 without v_proj, 1 KV head of 32); per-layer "
+        "inputs of width 8, no double-wide MLP")
+
+
+TARGETS = {"tiny-gemma4": tiny_gemma4, "tiny-gemma4-dense": tiny_gemma4_dense,
+           "tiny-gemma4-ple": tiny_gemma4_ple_all}
 
 if __name__ == "__main__":
     want = sys.argv[1:] or list(TARGETS)

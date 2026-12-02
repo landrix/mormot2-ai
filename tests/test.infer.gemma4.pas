@@ -68,6 +68,10 @@ type
     procedure Gemma4TemplateIds;
     /// the refusals and the dictsort table beyond the reference
     procedure Gemma4TemplateRules;
+    /// 8a: the template of E2B / E4B (TGemma4SmallChatTemplate) - the text of
+    // transformers for its jinja, without the empty thought channel; told
+    // apart from the 26B one by Recognizes, and the client takes it so
+    procedure Gemma4SmallTemplate;
     /// ParseGemma4ToolCall: the dialect of transformers
     procedure Gemma4ToolCallArguments;
     /// TGemma4OutputParser: thought channel, calls, stops, cuts, the prompt
@@ -802,6 +806,94 @@ begin
   result[0].Name := 'f';
   result[0].Description := 'd';
   result[0].ParametersJson := aParameters;
+end;
+
+procedure TTestInferGemma4.Gemma4SmallTemplate;
+var
+  ref: TInferRefSet;
+  dir: TFileName;
+  tok: TSpBpeTokenizer;
+  tpl: TGemma4ChatTemplate;
+  cases, c: PDocVariantData;
+  i, bad, refused: PtrInt;
+  text, failures, small, big: RawUtf8;
+  raised, same: boolean;
+  f: TNativeFamily;
+begin
+  dir := FindInferRefDir('gemma4-chat');
+  if CheckFailed(dir <> '', 'gemma4-chat found') then
+    exit;
+  ref := TInferRefSet.CreateFromFolder(MakePath([dir, 'e2b'], true));
+  // the text needs only the control tokens: a tiny tokenizer, no model
+  tok := TinyGemma4Tokenizer;
+  tpl := TGemma4SmallChatTemplate.Create(tok);
+  try
+    small := ref.Manifest^.U['chat_template'];
+    big := ref.Manifest^.U['chat_template_26b'];
+    Check((length(small) > 10000) and (length(big) > 10000), 'both templates');
+    Check(TGemma4SmallChatTemplate.Recognizes(small), 'the E2B template recognized');
+    Check(not TGemma4SmallChatTemplate.Recognizes(big), 'not the 26B one');
+    Check(not TGemma4SmallChatTemplate.Recognizes(''), 'nor none');
+    Check(not TGemma4SmallChatTemplate.Recognizes(
+      '{%- if add_generation_prompt -%}{{- ''<|turn>model'' -}}{%- endif -%}'),
+      'nor a template without a thought channel');
+    Check(not TGemma4ChatTemplate.Recognizes(big), 'the 26B one: the family default');
+    // the 26B one with its empty channel written as two literals: the same
+    // output, still not the small one
+    Check(not TGemma4SmallChatTemplate.Recognizes(StringReplaceAll(big,
+      '<|channel>thought' + #92 + 'n<channel|>', '<|channel>thought' + #92 +
+      'n'' + ''<channel|>')), 'a split literal changes nothing');
+    Check(TGemma4SmallChatTemplate.Recognizes(StringReplaceAll(small,
+      '''<|turn>model' + #92 + 'n''', '''<|turn>'' + ''model' + #92 + 'n''')),
+      'the E2B one with its model turn split: still the small one');
+    // the client: the family of the template the files carry
+    Check(NativeFamilyForTemplate(TGemma4Model, small, f) and
+      (f.Template = TGemma4SmallChatTemplate), 'E2B: the small template');
+    Check(NativeFamilyForTemplate(TGemma4Model, big, f) and
+      (f.Template = TGemma4ChatTemplate), '26B: the template of before');
+    Check(NativeFamilyForTemplate(TGemma4TextModel, small, f) and
+      (f.Template = TGemma4SmallChatTemplate), 'gemma4_text too');
+    // every conversation as transformers renders it with the E2B template
+    cases := ref.Manifest^.A['cases'];
+    bad := 0;
+    refused := 0;
+    failures := '';
+    for i := 0 to cases^.Count - 1 do
+    begin
+      c := _Safe(cases^.Values[i]);
+      raised := false;
+      try
+        text := tpl.RenderWith(ChatCaseMessages(c), ChatCaseTools(c),
+          c^.B['add_generation_prompt'], Gemma4Options(c));
+      except
+        on E: EInferError do
+        begin
+          raised := true;
+          text := StringToUtf8(E.Message);
+        end;
+      end;
+      if c^.Exists('error') then
+      begin
+        same := raised;
+        inc(refused);
+      end
+      else
+        same := not raised and (text = c^.U['rendered']);
+      if not same then
+      begin
+        inc(bad);
+        if bad <= 3 then
+          failures := failures + ' ' + c^.U['id'] + ' [' + text + ']';
+      end;
+    end;
+    CheckUtf8(bad = 0, '% of % cases differ:%', [bad, cases^.Count, failures]);
+    CheckEqual(refused, ref.Manifest^.I['errors'], 'the refused cases');
+    CheckUtf8(cases^.Count > 30, '% cases', [cases^.Count]);
+  finally
+    tpl.Free;
+    tok.Free;
+    ref.Free;
+  end;
 end;
 
 procedure TTestInferGemma4.Gemma4TemplateRules;

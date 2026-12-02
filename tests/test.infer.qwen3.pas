@@ -26,6 +26,7 @@ uses
   mormot.crypt.secure,
   mormot.ai.infer.tensor,
   mormot.ai.infer.loader.safetensors,
+  mormot.ai.infer.loader.gguf,
   mormot.ai.infer.backend,
   mormot.ai.infer.backend.cpu,
   mormot.ai.infer.decoder,
@@ -237,6 +238,15 @@ type
     procedure Gemma4Quantized;
     /// D6a: the settings of a Gemma 4 config.json refused
     procedure Gemma4Refused;
+    /// 8a: tiny Gemma 4 in the form of E2B / E4B against transformers - the
+    // per-layer inputs, the shared KV layers (also where llama.cpp would read
+    // other ones), the double-wide MLP: every state, greedy, the cache in
+    // chunks against every key kept (also fast and in halves), going back
+    procedure Gemma4PerLayerMatchesReference;
+    /// 8a: the same as GGUF - BF16 the logits of the folder, Q8_0 with its
+    // projection in BF16 near Q8_0 at load; a file llama.cpp computes
+    // otherwise, a stale K of a shared layer refused
+    procedure Gemma4PerLayerGguf;
     /// D6b: google/gemma-4-26B-A4B-it, gemma-4-31B-it and gemma-4-12B-it from
     // their safetensors in Q8_0 against transformers (the last row of every
     // state, the logits, greedy) - only where the folders were put
@@ -4462,9 +4472,15 @@ begin
     // the copy itself loads
     FileFromString(cfg.ToJson, tmp + 'config.json');
     TGemma4Model.Create(tmp, fCpu).Free;
-    Check(Refused('text_config.hidden_size_per_layer_input', 256,
-      'per-layer embeddings'), 'per-layer embeddings');
-    Check(Refused('text_config.num_kv_shared_layers', 2, 'shared KV'), 'shared KV');
+    // the settings of E2B / E4B on a model without their tensors, or broken
+    Check(Refused('text_config.hidden_size_per_layer_input', 8,
+      'embed_tokens_per_layer'), 'per-layer inputs without their table');
+    Check(Refused('text_config.num_kv_shared_layers', 4, 'num_kv_shared_layers'),
+      'every layer shared');
+    Check(Refused('text_config.num_kv_shared_layers', 3, 'no layer before'),
+      'a shared full layer without a full one before it');
+    // two shared layers: their K of the file is stale and skipped - it loads
+    Check(Loads('text_config.num_kv_shared_layers', 2), 'two shared layers');
     Check(Refused('text_config.attention_bias', true, 'attention_bias'), 'bias');
     Check(Refused('text_config.use_bidirectional_attention', 'all', 'bidirectional'),
       'bidirectional attention');
@@ -4493,8 +4509,9 @@ begin
     Check(Refused('text_config.attention_k_eq_v', false, 'k_proj'),
       'K = V turned off');
     Check(Refused('model_type', 'gemma3', 'model_type'), 'another model_type');
-    Check(Refused('text_config.use_double_wide_mlp', true, 'double-wide'),
-      'the double-wide MLP');
+    // no shared layer: the double-wide MLP widens none
+    Check(Loads('text_config.use_double_wide_mlp', true),
+      'the double-wide MLP without shared layers');
     Check(Refused('text_config.per_layer_config', _ObjFast(['7', _ObjFast(['head_dim',
       32])]), 'names no layer'), 'per_layer_config of a layer that is not there');
     Check(Refused('text_config.per_layer_config', _ObjFast(['1', _ObjFast(['sliding_window',
@@ -4557,6 +4574,18 @@ begin
     up := 1;
     fCpu.GeluTanhGlu(@one, @up, 1);
     CheckSame(one, 0.8411919906, 1e-6, 'gelu_tanh(1)');
+    // the form of E2B: the table of another vocabulary, a shared layer of
+    // other heads than the layer it reads, the MLP not double-wide
+    dir := MakePath([dir, 'ple'], true);
+    CopyFile(dir + 'model.safetensors', tmp + 'model.safetensors', false);
+    Check(Loads('text_config.rms_norm_eps', 1e-6), 'the copy of ple loads');
+    Check(Refused('text_config.vocab_size_per_layer_input', 50, 'per-layer inputs for'),
+      'a table of another vocabulary');
+    Check(Refused('text_config.per_layer_config', _ObjFast(['6', _ObjFast([
+      'num_key_value_heads', 1])]), 'another window, heads'),
+      'a shared layer of other heads than its source');
+    Check(Refused('text_config.use_double_wide_mlp', false, 'gate_proj'),
+      'the shared layers wider than the config says');
   finally
     DirectoryDeleteAll(tmp);
     RemoveDir(tmp);
@@ -4750,7 +4779,6 @@ var
 begin
   c := aA.Config;
   h := c.Hidden;
-  ff := c.Intermediate;
   fi := c.ExpertIntermediate;
   result := Same(aA.Head, aB.Head, c.VocabSize, h) and
     SameF(aA.FinalNorm, aB.FinalNorm, h);
@@ -4759,13 +4787,27 @@ begin
     hd := c.Spec[k].HeadDim;
     qw := c.Heads * hd;
     kvw := c.Spec[k].KvHeads * hd;
+    ff := aA.FfnWidth(k);
+    // a shared KV layer has no K and V of its own
+    if c.Spec[k].KvShare <> 0 then
+    begin
+      if (aA.Layers[k].K.Data <> nil) or (aB.Layers[k].K.Data <> nil) or
+         (aA.Layers[k].V.Data <> nil) or (aB.Layers[k].V.Data <> nil) then
+        result := false;
+    end
+    else if not Same(aA.Layers[k].K, aB.Layers[k].K, kvw, h) or
+       (not c.Spec[k].KIsV and not Same(aA.Layers[k].V, aB.Layers[k].V, kvw, h)) then
+      result := false;
+    if (c.PerLayerInput > 0) and
+       (not Same(aA.Layers[k].PleGate, aB.Layers[k].PleGate, c.PerLayerInput, h) or
+        not Same(aA.Layers[k].PleProj, aB.Layers[k].PleProj, h, c.PerLayerInput) or
+        not SameF(aA.Layers[k].PleNorm, aB.Layers[k].PleNorm, h)) then
+      result := false;
     if not Same(aA.Layers[k].Q, aB.Layers[k].Q, qw, h) or
-       not Same(aA.Layers[k].K, aB.Layers[k].K, kvw, h) or
        not Same(aA.Layers[k].O, aB.Layers[k].O, h, qw) or
        not Same(aA.Layers[k].Gate, aB.Layers[k].Gate, ff, h) or
        not Same(aA.Layers[k].Up, aB.Layers[k].Up, ff, h) or
        not Same(aA.Layers[k].Down, aB.Layers[k].Down, h, ff) or
-       (not c.Spec[k].KIsV and not Same(aA.Layers[k].V, aB.Layers[k].V, kvw, h)) or
        not SameF(aA.Layers[k].QNorm, aB.Layers[k].QNorm, hd) or
        not SameF(aA.Layers[k].KNorm, aB.Layers[k].KNorm, hd) or
        not SameF(aA.Layers[k].InputNorm, aB.Layers[k].InputNorm, h) or
@@ -4966,9 +5008,12 @@ begin
     exit;
   dir := MakePath([dir, 'gguf'], true);
   Check(Refused('bad-arch.gguf', 'architecture'), 'another architecture');
-  Check(Refused('bad-ple.gguf', 'per-layer embeddings'), 'per-layer embeddings');
-  Check(Refused('bad-shared.gguf', 'shared KV layers'), 'shared KV layers');
-  Check(Refused('bad-ffn.gguf', 'width per layer'), 'a feed-forward width per layer');
+  Check(Refused('bad-ple.gguf', 'per_layer_token_embd'),
+    'per-layer inputs without their table');
+  Check(Refused('bad-shared.gguf', 'shared KV layers of'),
+    'shared layers with less than 2 layers before them');
+  Check(Refused('bad-ffn.gguf', '3 values for 4 layers'),
+    'a feed-forward width for some layers');
   Check(Refused('bad-scaling.gguf', 'rope scaling'), 'a rope scaling');
   Check(Refused('bad-rope.gguf', 'rotating 8'), 'a sliding rotary count of 8');
   Check(Refused('bad-pattern.gguf', 'sliding_window_pattern'),
@@ -4987,6 +5032,423 @@ begin
       '15 rotating pairs');
   finally
     model.Free;
+  end;
+end;
+
+procedure TTestInferQwen3.Gemma4PerLayerMatchesReference;
+const
+  SUBS: array[0..2] of RawUtf8 = ('ple', 'ple32', 'ple-k');
+  PLE: array[0..2] of integer = (8, 32, 8);
+  // chunk sizes: one by one, across the window of 5, around it, larger
+  CHUNKS: array[0..3] of array[0..3] of integer = (
+    (1, 1, 1, 1), (3, 9, 1, 20), (5, 5, 5, 5), (13, 13, 13, 13));
+var
+  dir, sub: TFileName;
+  ref: TInferRefSet;
+  model: TDecoderModel;
+  ctx, full: TDecoderContext;
+  s: TDecoderLayerSpecDynArray;
+  backend: TInferBackend;
+  ids, more: PIntegerArray;
+  k, c, b, n, m, t, last, vocab, diff: PtrInt;
+  seq, prompt, mine, branch: TIntegerDynArray;
+  want, got, rows: TSingleDynArray;
+  margin: double;
+  detail: RawUtf8;
+  raised: boolean;
+begin
+  dir := FindInferRefDir('tiny-gemma4');
+  if CheckFailed(dir <> '', 'tiny-gemma4 found') then
+    exit;
+  for k := 0 to high(SUBS) do
+  begin
+    sub := MakePath([dir, SUBS[k]], true);
+    ref := TInferRefSet.CreateFromFolder(sub);
+    model := nil;
+    ctx := nil;
+    full := nil;
+    try
+      model := NewDecoderModel(sub, fCpu);
+      s := model.Config.Spec;
+      last := high(s);
+      // the shared layers read the last layer of their type before them
+      if k < 2 then
+        CheckUtf8((s[0].KvShare = 0) and (s[4].KvShare = 0) and (s[5].KvShare = 4) and
+          (s[6].KvShare = 4) and (s[7].KvShare = 5), '%: layers 5..7 on 3 and 4',
+          [SUBS[k]])
+      else
+        CheckUtf8((s[2].KvShare = 0) and (s[3].KvShare = 3) and (s[4].KvShare = 3) and
+          (s[5].KvShare = 2) and s[1].KIsV and not s[5].KIsV,
+          '%: layers 3..5 on 2 and 1, K = V only where it has K', [SUBS[k]]);
+      if k = 0 then
+        Check((s[4].FfnWidth = 0) and (s[5].FfnWidth = 128) and (s[7].FfnWidth = 128) and
+          (model.FfnWidth(4) = 64) and (model.FfnWidth(7) = 128),
+          'the double-wide MLP of the shared layers')
+      else
+        CheckUtf8(s[last].FfnWidth = 0, '%: one width', [SUBS[k]]);
+      CheckEqual(model.Config.PerLayerInput, PLE[k], 'hidden_size_per_layer_input');
+      Check((dxKvShare in model.Extras) and (dxPerLayerInput in model.Extras) and
+        ((dxFfnWidth in model.Extras) = (k = 0)), 'the extras of E2B / E4B');
+      Check((model.Layers[last].K.Data = nil) and (model.Layers[last].V.Data = nil) and
+        (model.Layers[last].KNorm = nil) and (model.Layers[0].K.Data <> nil) and
+        (model.Layers[last].PleGate.Data <> nil), 'no K and V in a shared layer');
+      // every state (the per-layer inputs too) and greedy, case 3 with the
+      // padding id and the highest one - 3e-4: a value of layer 7 of ple32
+      // (case 2) sums terms near 10 to one near 0 (measured 2026-12-02: 2.03e-4
+      // apart, the logits within 1e-4)
+      for c := 0 to 3 do
+        CheckStates(model, ref, FormatUtf8('case%', [c]), 3e-4, 1e-4, true);
+      for c := 0 to 3 do
+      begin
+        ids := ref.I32(FormatUtf8('case%.ids', [c]), n);
+        SetLength(prompt, n);
+        MoveFast(ids^, prompt[0], n * SizeOf(integer));
+        FreeAndNil(ctx);
+        ctx := model.NewContext;
+        mine := model.Greedy(ctx, prompt, 24, []);
+        diff := GreedyDiff(mine, ref, FormatUtf8('case%', [c]), margin, detail);
+        CheckUtf8(diff < 0, '% case% greedy differs at step % (margin %, %)',
+          [SUBS[k], c, diff, margin, detail]);
+      end;
+      // the embedding rows alone lack the per-layer inputs: refused before
+      // the cache changes
+      SetLength(rows, model.Config.Hidden);
+      model.Embed(ids, 1, pointer(rows));
+      FreeAndNil(ctx);
+      ctx := model.NewContext;
+      raised := false;
+      try
+        model.ForwardEmbeds(ctx, pointer(rows), 1, nil);
+      except
+        on EInferError do
+          raised := true;
+      end;
+      Check(raised and (ctx.Length = 0), 'ForwardEmbeds refused');
+      // Q8_0 at load: the projection back to Hidden has P inputs, whole
+      // blocks of 32 only
+      raised := false;
+      try
+        TGemma4Model.Create(sub, fCpu, idtQ8_0).Free;
+      except
+        on E: EInferError do
+          raised := PosEx('multiples of 32', StringToUtf8(E.Message)) > 0;
+      end;
+      CheckUtf8(raised = (PLE[k] mod 32 <> 0), '% as Q8_0 at load', [SUBS[k]]);
+      // the cache: case 2 and its greedy tokens (53 positions, the window of 5
+      // moves on) in chunks against every key kept - the reference backend,
+      // the fast one, the fast one with halves - and going back
+      ids := ref.I32('case2.ids', n);
+      more := ref.I32('case2.greedy', m);
+      SetLength(seq, n + m);
+      MoveFast(ids^, seq[0], n * SizeOf(integer));
+      MoveFast(more^, seq[n], m * SizeOf(integer));
+      n := length(seq);
+      for b := 0 to 2 do
+      begin
+        if b = 0 then
+          backend := fCpu
+        else
+          backend := fFast;
+        FreeAndNil(ctx);
+        FreeAndNil(model);
+        model := NewDecoderModel(sub, backend);
+        model.KvF16 := b = 2;
+        vocab := model.Config.VocabSize;
+        full := model.NewContext;
+        full.FullCache := true;
+        FeedChunks(model, full, pointer(seq), n, [n], want);
+        CheckUtf8(full.KvF16 = (b = 2), '% backend %: the format of the cache',
+          [SUBS[k], b]);
+        for c := 0 to high(CHUNKS) do
+        begin
+          FreeAndNil(ctx);
+          ctx := model.NewContext;
+          FeedChunks(model, ctx, pointer(seq), n, CHUNKS[c], got);
+          CheckUtf8(SameBits(pointer(got), pointer(want), n * vocab),
+            '% backend %, chunks of %: the logits of the full cache',
+            [SUBS[k], b, CHUNKS[c][0]]);
+          // fed one by one: the windows (of the source layers) hold about
+          // twice 5 rows - far back is gone
+          if c = 0 then
+            CheckUtf8(not ctx.Restorable(n - 15) and ctx.Restorable(n),
+              '% backend %: Restorable beyond the window', [SUBS[k], b]);
+        end;
+        CheckUtf8((ctx.CachedRows(last) = 0) and (ctx.CachedRows(0) > 0),
+          '% backend %: a shared layer holds no rows', [SUBS[k], b]);
+        // back to a length the windows still hold (the last token: the cache
+        // was fed one by one last), the rest again - and on the full cache far
+        // back
+        t := n - 1;
+        CheckUtf8(ctx.Restorable(t), '% backend %: Restorable(%)', [SUBS[k], b, t]);
+        ctx.Truncate(t);
+        FeedChunks(model, ctx, @seq[t], n - t, [1], got);
+        CheckUtf8(SameBits(pointer(got), @want[t * vocab], (n - t) * vocab),
+          '% backend %: going back to %', [SUBS[k], b, t]);
+        t := 20;
+        full.Truncate(t);
+        FeedChunks(model, full, @seq[t], n - t, [7], got);
+        CheckUtf8(SameBits(pointer(got), @want[t * vocab], (n - t) * vocab),
+          '% backend %: the full cache back to %', [SUBS[k], b, t]);
+        // Reuse: a branch after 30 tokens keeps them, the rest computed - the
+        // bits of a fresh pass
+        branch := copy(seq, 0, 36);
+        for c := 30 to 35 do
+          branch[c] := 3 + (c * 7) mod 90;
+        CheckEqual(model.Reuse(full, pointer(branch), 36), 30, 'Reuse keeps 30');
+        FeedChunks(model, full, @branch[30], 6, [6], got);
+        FreeAndNil(ctx);
+        ctx := model.NewContext;
+        FeedChunks(model, ctx, pointer(branch), 36, [36], rows);
+        CheckUtf8(SameBits(pointer(got), @rows[30 * vocab], 6 * vocab),
+          '% backend %: Reuse of a branch', [SUBS[k], b]);
+        FreeAndNil(full);
+      end;
+    finally
+      full.Free;
+      ctx.Free;
+      model.Free;
+      ref.Free;
+    end;
+  end;
+end;
+
+procedure TTestInferQwen3.Gemma4PerLayerGguf;
+var
+  dir: TFileName;
+  ref: TInferRefSet;
+  folder, g: TDecoderModel;
+  a, b: TDecoderConfig;
+  ctx: TDecoderContext;
+  ids: PIntegerArray;
+  lf, lg: TSingleDynArray;
+  n, v, k, c, r, w: PtrInt;
+  cmp: TInferCompare;
+  why: RawUtf8;
+  amax: single;
+  near: boolean;
+  seq: TIntegerDynArray;
+  gg: TGgufFile;
+const
+  QCOS: array[0..2] of double = (0.9995, 0.99, 0.99);
+
+  procedure Run(aModel: TDecoderModel; aLogits: pointer);
+  begin
+    ctx := aModel.NewContext;
+    try
+      aModel.Forward(ctx, ids, n, aLogits, true);
+    finally
+      ctx.Free;
+    end;
+  end;
+
+  function Refused(const aFile, aWhy: RawUtf8): boolean;
+  begin
+    why := 'accepted';
+    try
+      TGemma4Model.CreateFromGguf(dir + 'gguf' + PathDelim + Utf8ToString(aFile),
+        fCpu).Free;
+    except
+      on E: EInferError do
+        why := StringToUtf8(E.Message);
+    end;
+    result := PosEx(aWhy, why) > 0;
+    if not result then
+      AddConsole(FormatString('%: "%"', [aFile, why]));
+  end;
+
+begin
+  dir := FindInferRefDir('tiny-gemma4');
+  if CheckFailed(dir <> '', 'tiny-gemma4 found') then
+    exit;
+  ref := TInferRefSet.CreateFromFolder(MakePath([dir, 'ple'], true));
+  folder := nil;
+  g := nil;
+  try
+    // BF16 as the converter writes E2B: the settings and the logits of the folder
+    folder := NewDecoderModel(MakePath([dir, 'ple']), fCpu);
+    g := NewDecoderModelFromGguf(MakePath([dir, 'gguf', 'ple-bf16.gguf']), fCpu);
+    a := folder.Config;
+    b := g.Config;
+    Check((a.PerLayerInput = b.PerLayerInput) and (a.Intermediate = b.Intermediate) and
+      (folder.Extras = g.Extras), 'the per-layer settings of the folder');
+    for k := 0 to a.Layers - 1 do
+      CheckUtf8((a.Spec[k].KvShare = b.Spec[k].KvShare) and
+        (a.Spec[k].FfnWidth = b.Spec[k].FfnWidth) and
+        (a.Spec[k].KIsV = b.Spec[k].KIsV) and (a.Spec[k].Window = b.Spec[k].Window),
+        'layer % kind', [k]);
+    ids := ref.I32('case2.ids', n);
+    v := a.VocabSize;
+    SetLength(lf, n * v);
+    SetLength(lg, n * v);
+    Run(folder, pointer(lf));
+    Run(g, pointer(lg));
+    cmp := InferCompare(pointer(lg), pointer(lf), n * v, 1e-5, 1e-5);
+    AddConsole(FormatString('Gemma 4 ple GGUF BF16 vs folder: %', [InferCompareText(cmp)]));
+    CheckUtf8(InferCompareOk(cmp), 'ple GGUF BF16 vs the folder: %', [InferCompareText(cmp)]);
+    for c := 0 to 3 do
+      CheckStates(g, ref, FormatUtf8('case%', [c]), 1e-4, 1e-4, true);
+    // Q8_0 with the projection in BF16 (as in the files of ggml-org): every
+    // matrix of a layer the bytes of Q8_0 at load, the table rows Q8_0 of the
+    // BF16 ones (within the rounding of their block)
+    FreeAndNil(g);
+    FreeAndNil(folder);
+    FreeAndNil(ref);
+    ref := TInferRefSet.CreateFromFolder(MakePath([dir, 'ple32'], true));
+    folder := TGemma4Model.Create(MakePath([dir, 'ple32']), fCpu, idtQ8_0);
+    g := TGemma4Model.CreateFromGguf(MakePath([dir, 'gguf', 'ple32-q8_0.gguf']), fCpu);
+    Check((g.PerLayerSource^.DType = idtQ8_0) and
+      (folder.PerLayerSource^.DType = idtBF16), 'the table as stored');
+    Check(SameWeights(g, folder), 'GGUF Q8_0: the matrices of Q8_0 at load');
+    w := g.Config.Layers * g.Config.PerLayerInput;
+    SetLength(lf, w);
+    SetLength(lg, w);
+    near := true;
+    for r := 0 to g.Config.VocabSize - 1 do
+    begin
+      InferRowToF32(folder.PerLayerSource^.Data, idtBF16, r, w, pointer(lf));
+      InferRowToF32(g.PerLayerSource^.Data, idtQ8_0, r, w, pointer(lg));
+      for c := 0 to w div 32 - 1 do
+      begin
+        amax := 0;
+        for k := c * 32 to c * 32 + 31 do
+          if Abs(lf[k]) > amax then
+            amax := Abs(lf[k]);
+        // half a step d = amax / 127 of the block, plus the rounding of d to
+        // a half float (2^-11 of it) times the quant (up to 127)
+        for k := c * 32 to c * 32 + 31 do
+          if Abs(lf[k] - lg[k]) > amax / 127 * (0.5 + 127 / 2048) + 1e-9 then
+            near := false;
+      end;
+    end;
+    Check(near, 'GGUF Q8_0: the table rows within a step of their block');
+    for c := 0 to 3 do
+    begin
+      ids := ref.I32(FormatUtf8('case%.ids', [c]), n);
+      SetLength(lf, n * v);
+      SetLength(lg, n * v);
+      Run(folder, pointer(lf));
+      Run(g, pointer(lg));
+      // only the table (Q8_0 against BF16) and the projection (BF16 against
+      // Q8_0) differ - measured 2026-12-02 on the chaotic tiny model: cosine
+      // 0.989, 0.968, 0.936, 0.979
+      cmp := InferCompare(pointer(lg), pointer(lf), n * v, 2, 0);
+      AddConsole(FormatString('Gemma 4 ple32 GGUF Q8_0 case % vs Q8_0 at load: %',
+        [c, InferCompareText(cmp)]));
+      CheckUtf8(InferCompareOk(cmp) and (cmp.Cosine > 0.9),
+        'ple32 GGUF Q8_0 case % vs Q8_0 at load: %', [c, InferCompareText(cmp)]);
+    end;
+  finally
+    g.Free;
+    folder.Free;
+    ref.Free;
+  end;
+  // the per-layer inputs of the quantized models against transformers: Q8_0
+  // and Q4_0 at load (the projection a sub-matrix of blocks), the Q4_0 file
+  // (the table Q4_0 too, as in ggml-org's E2B) - an error in the addressing
+  // of a block row would leave nothing alike
+  ref := TInferRefSet.CreateFromFolder(MakePath([dir, 'ple32'], true));
+  try
+    for k := 0 to 2 do
+    begin
+      case k of
+        0:
+          g := TGemma4Model.Create(MakePath([dir, 'ple32']), fCpu, idtQ8_0);
+        1:
+          g := TGemma4Model.Create(MakePath([dir, 'ple32']), fCpu, idtQ4_0);
+      else
+        g := TGemma4Model.CreateFromGguf(MakePath([dir, 'gguf', 'ple32-q4_0.gguf']),
+          fCpu);
+      end;
+      try
+        if k = 2 then
+          Check((g.PerLayerSource^.DType = idtQ4_0) and
+            (g.Layers[0].PleGate.DType = idtQ4_0), 'the Q4_0 file: table and matrices');
+        fNames := nil;
+        fStates := nil;
+        ids := ref.I32('case2.ids', n);
+        ctx := g.NewContext;
+        try
+          g.Forward(ctx, ids, n, nil, false, KeepState);
+        finally
+          ctx.Free;
+        end;
+        cmp := InferCompare(State('ple'), ref.F32('case2.ple', w), w, 1, 0);
+        AddConsole(FormatString('Gemma 4 ple32 % per-layer inputs: %',
+          [k, InferCompareText(cmp)]));
+        // measured 2026-12-02: cosine 0.99998 (Q8_0 at load), 0.9969 (Q4_0 at
+        // load) and 0.9993 (the Q4_0 file: its projection in BF16)
+        CheckUtf8(InferCompareOk(cmp) and (cmp.Cosine > QCOS[k]),
+          'ple32 % per-layer inputs: %', [k, InferCompareText(cmp)]);
+      finally
+        FreeAndNil(g);
+      end;
+    end;
+  finally
+    FreeAndNil(ref);
+  end;
+  // a Q4_0 tensor of more values than the file has bytes: read
+  gg := TGgufFile.Create(MakePath([dir, 'gguf', 'q4-values.gguf']));
+  try
+    CheckUtf8((gg.Tensor('x.weight')^.Count = 128 * 1024) and
+      (gg.Tensor('x.weight')^.Count > FileSize(MakePath([dir, 'gguf',
+      'q4-values.gguf']))), 'q4-values: % values', [gg.Tensor('x.weight')^.Count]);
+  finally
+    gg.Free;
+  end;
+  // the shared layers where llama.cpp reads other ones, a stale K in the file
+  CheckUtf8(Refused('bad-kvsource.gguf', 'as llama.cpp does'), 'bad-kvsource: %', [why]);
+  CheckUtf8(Refused('bad-stale.gguf', 'understood'), 'bad-stale: %', [why]);
+  // an infinite scale in the table row of token 7: the file loads (the table
+  // is not read at load), a Forward through token 7 is refused, one without
+  g := TGemma4Model.CreateFromGguf(MakePath([dir, 'gguf', 'bad-plescale.gguf']), fCpu);
+  try
+    SetLength(seq, 3);
+    seq[0] := 2;
+    seq[1] := 8;
+    seq[2] := 9;
+    ctx := g.NewContext;
+    try
+      g.Forward(ctx, pointer(seq), 3, nil);
+      CheckEqual(ctx.Length, 3, 'a Forward without token 7');
+      seq[1] := 7;
+      why := 'accepted';
+      try
+        ctx.Reset;
+        g.Forward(ctx, pointer(seq), 3, nil);
+      except
+        on E: EInferError do
+          why := StringToUtf8(E.Message);
+      end;
+      CheckUtf8((PosEx('per-layer table', why) > 0) and (ctx.Length = 0),
+        'token 7 of an infinite scale: %', [why]);
+      // after two cached tokens: refused before any layer writes, the cache
+      // goes on as before - token 9 gives the logits of a clean pass
+      SetLength(lf, g.Config.VocabSize);
+      SetLength(lg, g.Config.VocabSize);
+      seq[0] := 2;
+      seq[1] := 8;
+      seq[2] := 9;
+      ctx.Reset;
+      g.Forward(ctx, pointer(seq), 3, pointer(lf));
+      ctx.Reset;
+      g.Forward(ctx, pointer(seq), 2, nil);
+      seq[0] := 7;
+      why := 'accepted';
+      try
+        g.Forward(ctx, pointer(seq), 1, nil);
+      except
+        on E: EInferError do
+          why := StringToUtf8(E.Message);
+      end;
+      g.Forward(ctx, @seq[2], 1, pointer(lg));
+      CheckUtf8((PosEx('per-layer table', why) > 0) and (ctx.Length = 3) and
+        SameBits(pointer(lf), pointer(lg), g.Config.VocabSize),
+        'token 7 after cached ones: %', [why]);
+    finally
+      ctx.Free;
+    end;
+  finally
+    g.Free;
   end;
 end;
 

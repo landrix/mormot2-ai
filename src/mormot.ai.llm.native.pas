@@ -2657,6 +2657,14 @@ initialization
     TGemma4OutputParser);
   RegisterNativeFamily(TGemma4UnifiedModel, TSpBpeTokenizer, TGemma4ChatTemplate,
     TGemma4OutputParser);
+  // Gemma 4 E2B / E4B: the same model classes, told apart by their chat
+  // template (no empty thought channel)
+  RegisterNativeFamily(TGemma4Model, TSpBpeTokenizer, TGemma4SmallChatTemplate,
+    TGemma4OutputParser);
+  RegisterNativeFamily(TGemma4TextModel, TSpBpeTokenizer, TGemma4SmallChatTemplate,
+    TGemma4OutputParser);
+  RegisterNativeFamily(TGemma4UnifiedModel, TSpBpeTokenizer, TGemma4SmallChatTemplate,
+    TGemma4OutputParser);
   // Qwen3.8: the model class of Qwen3.5, told apart by its chat template
   RegisterNativeFamily(TQwen35Model, TBpeTokenizer, TQwen38ChatTemplate,
     TQwen38OutputParser);

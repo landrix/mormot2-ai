@@ -152,6 +152,14 @@ type
     // the attention output is multiplied by sigmoid(gate) before the output
     // projection (Qwen3.5)
     OutputGate: boolean;
+    /// 0: the layer keeps its own keys and values; s > 0: it reads the cache
+    // of layer s - 1, an earlier dmAttention layer with a cache of its own
+    // and the same window and heads, and has no K and V projection (the
+    // shared KV layers of Gemma 4 E2B / E4B: num_kv_shared_layers)
+    KvShare: PtrInt;
+    /// 0: the dense block is Intermediate wide; else its width in this
+    // layer (Gemma 4 E2B: the double-wide MLP of the shared layers)
+    FfnWidth: PtrInt;
   end;
   TDecoderLayerSpecDynArray = array of TDecoderLayerSpec;
 
@@ -223,6 +231,12 @@ type
     // than key heads): value head h reads key head h mod LinKeyHeads, not h div
     // (LinValueHeads div LinKeyHeads) - every per-value-head tensor in that order
     LinTiled: boolean;
+    /// > 0: the per-layer inputs of Gemma 4 E2B / E4B (hidden_size_per_layer
+    // _input, P): a token gives each layer P values of its own - a row of the
+    // table [VocabSize, Layers * P] times sqrt(P), plus a projection of the
+    // scaled embedding normed per layer, the sum times 1 / sqrt(2) - which the
+    // layer gates in after its feed-forward block (PerLayerBlock); 0: none
+    PerLayerInput: PtrInt;
   end;
 
   /// weights by expert
@@ -251,6 +265,9 @@ type
   // width]); LinConvW ([channels, LinConv], the convolution), LinDtBias and
   // LinNegA ([value heads]: -exp(A_log)), LinNorm ([LinValueDim], the weight
   // of the gated RMSNorm); Q, K, V and O stay empty
+  // - a layer with Spec.KvShare: K, V and KNorm stay empty
+  // - PerLayerInput: PleGate ([P, Hidden]), PleProj ([Hidden, P]) and PleNorm
+  // ([Hidden], the norm of the projection before the residual)
   TDecoderLayer = record
     Q, K, V, O, Gate, Up, Down: TInferWeight;
     QNorm, KNorm, InputNorm, PostNorm: PSingleArray;
@@ -265,6 +282,8 @@ type
     ExpertGateBias, ExpertUpBias, ExpertDownBias: PSingleArray;
     LinQkv, LinZ, LinB, LinA, LinOut: TInferWeight;
     LinConvW, LinDtBias, LinNegA, LinNorm: PSingleArray;
+    PleGate, PleProj: TInferWeight;
+    PleNorm: PSingleArray;
   end;
   TDecoderLayerDynArray = array of TDecoderLayer;
 
@@ -279,6 +298,9 @@ type
   // dxSecondRope, dxDenseMoe
   // - Qwen3.5: dxOutputGate (Spec.OutputGate), dxPartialRope (RopeDims below
   // HeadDim); its dmDeltaNet layers a device refuses by their mixer
+  // - Gemma 4 E2B / E4B: dxKvShare (Spec.KvShare: a layer on the cache of
+  // another one - not dxSharedKv, which is K=V), dxPerLayerInput
+  // (Config.PerLayerInput), dxFfnWidth (Spec.FfnWidth)
   TDecoderExtra = (
     dxSinks,
     dxOutputBias,
@@ -297,7 +319,10 @@ type
     dxSecondRope,
     dxDenseMoe,
     dxOutputGate,
-    dxPartialRope);
+    dxPartialRope,
+    dxKvShare,
+    dxPerLayerInput,
+    dxFfnWidth);
   TDecoderExtras = set of TDecoderExtra;
 
 const
@@ -453,6 +478,12 @@ type
     fAligned: boolean;
     // an output gate: the Q rows with their gates, the gates alone
     fQg, fGateQ: TSingleDynArray;
+    // per-layer inputs (about 35 KB per new token for E2B, before pruning):
+    // the scaled embedding [new tokens, Hidden], the table
+    // rows times sqrt(P) layer by layer [Layers, new tokens, P], the inputs
+    // of the running layer and its gate [new tokens, P], one table row as
+    // read [Layers * P]
+    fX0, fPleTok, fPle, fPleH, fPleRow: TSingleDynArray;
     // a dmDeltaNet layer: the convolved Q, K, V rows, z, beta and the decay
     // (their projections first, then silu(z), the factors), the output before
     // its projection
@@ -591,6 +622,14 @@ type
     fOnes: TSingleDynArray; // the weight of an RMSNorm without one
     // the widest Q and KV rows of a layer, and the widest head
     fMaxQw, fMaxKvw, fMaxHeadDim: PtrInt;
+    // the widest dense block of a layer (Spec.FfnWidth or Intermediate)
+    fMaxFfn: PtrInt;
+    // per-layer inputs: the table as stored, read per token ([VocabSize,
+    // Layers * P]), the projection of the embedding ([Layers * P, Hidden])
+    // and the weight of its norm ([P])
+    fPleSrc: PInferTensor;
+    fPleProj: TInferWeight;
+    fPleNorm: PSingleArray;
     // the conversion running on Backend.RunItems (ConvertRows, WidenTensor)
     fCvSrc: pointer;
     fCvSrcType, fCvType: TInferDType;
@@ -692,6 +731,10 @@ type
     // added to fX
     procedure AttentionBlock(aCtx: TDecoderContext; aLayer, aRows, aPast: PtrInt;
       const aOnState: TOnDecoderState);
+    /// the keys and values of layer aLayer (one with a cache of its own) from
+    // fH into its cache rows at aPast, normed and rotated with the queries in
+    // fQ (the sliding window moved first)
+    procedure QueryKeys(aCtx: TDecoderContext; aLayer, aRows, aPast: PtrInt);
     /// the dmDeltaNet mixer of layer aLayer over aRows new tokens after aPast
     // ones (0: its state starts again), its output added to fX
     procedure DeltaNetBlock(aCtx: TDecoderContext; aLayer, aRows, aPast: PtrInt;
@@ -712,6 +755,23 @@ type
       const aOnState: TOnDecoderState);
     /// the dense feed-forward of layer aLayer on fH into fTmp
     procedure DenseFfn(aCtx: TDecoderContext; aLayer, aRows: PtrInt);
+    /// the table rows of aIds times sqrt(P) into fPleTok, layer by layer
+    // ([Layers, aRows, P]), and the scaled embedding fX into fX0
+    procedure PerLayerRows(aCtx: TDecoderContext; aIds: PIntegerArray;
+      aRows: PtrInt);
+    /// the per-layer inputs of layer aLayer into aDest ([aRows, P]): the
+    // projection of fX0 by the rows of the layer, times Hidden^-0.5, normed,
+    // plus its rows of fPleTok, times 1 / sqrt(2) - in the order of
+    // transformers' project_per_layer_inputs
+    procedure PerLayerInputs(aCtx: TDecoderContext; aLayer, aRows: PtrInt;
+      aDest: PSingleArray);
+    /// the per-layer input of layer aLayer gated into fX: gelu(PleGate fX) *
+    // its inputs, through PleProj, normed by PleNorm, added
+    procedure PerLayerBlock(aCtx: TDecoderContext; aLayer, aRows: PtrInt);
+    /// the per-layer inputs of every layer as the state 'ple' ([aRows,
+    // Layers * P], as transformers' project_per_layer_inputs returns them)
+    procedure PerLayerState(aCtx: TDecoderContext; aRows: PtrInt;
+      const aOnState: TOnDecoderState);
     /// the experts of layer aLayer: fH routed by the logits in fRoute, their
     // weighted sum into aDest ([aRows, Hidden])
     procedure Experts(aCtx: TDecoderContext; aLayer, aRows: PtrInt;
@@ -822,6 +882,12 @@ type
     function HeadCount: PtrInt;
     /// head aIndex (0 .. HeadCount - 1) as used; 0 is Head
     function HeadOf(aIndex: PtrInt): TInferWeight;
+    /// the width of the dense block of layer aLayer (Spec.FfnWidth, else
+    // Intermediate)
+    function FfnWidth(aLayer: PtrInt): PtrInt;
+    /// the layer whose cache layer aLayer reads: itself, or the source of a
+    // layer with Spec.KvShare
+    function KvLayer(aLayer: PtrInt): PtrInt;
     /// the channels of the convolution of a dmDeltaNet layer: Q, K and V
     // (the rows a device keeps per token of such a layer)
     function LinChannels: PtrInt;
@@ -911,6 +977,10 @@ type
     // - for diagnosis and tests
     property EmbedSource: PInferTensor
       read fEmbedSrc;
+    /// the per-layer table as stored ([VocabSize, Layers * PerLayerInput]),
+    // read per token - nil without per-layer inputs
+    property PerLayerSource: PInferTensor
+      read fPleSrc;
     /// the GGUF file of CreateFromGguf (nil after Create): its metadata holds
     // the tokenizer too
     property Gguf: TGgufFile
@@ -1376,6 +1446,8 @@ end;
 
 constructor TDecoderModel.Create(const aFolder: TFileName; aBackend: TInferBackend;
   aWeights: TInferDType);
+var
+  i, widths: PtrInt;
 begin
   inherited Create;
   Init(aBackend);
@@ -1387,9 +1459,14 @@ begin
     EInferError.RaiseUtf8('%: the backend has no % Linear',
       [self, INFER_DTYPE_NAME[aWeights]]);
   LoadConfig(IncludeTrailingPathDelimiter(aFolder) + 'config.json');
+  // the inputs of every matrix: the dense widths of all layers too
+  widths := fConfig.Intermediate;
+  for i := 0 to fConfig.Layers - 1 do
+    widths := widths or FfnWidth(i);
   if (aWeights <> idtF32) and
-     ((fConfig.Hidden and 31 <> 0) or (fConfig.Intermediate and 31 <> 0) or
+     ((fConfig.Hidden and 31 <> 0) or (widths and 31 <> 0) or
       (fConfig.ExpertIntermediate and 31 <> 0) or
+      (fConfig.PerLayerInput and 31 <> 0) or
       ((fConfig.Heads * fConfig.HeadDim) and 31 <> 0)) then
     EInferError.RaiseUtf8('%: % needs widths that are multiples of 32',
       [self, INFER_DTYPE_NAME[aWeights]]);
@@ -1625,7 +1702,7 @@ end;
 
 procedure TDecoderModel.CheckConfig(const aSource: TFileName);
 var
-  i, rot: PtrInt;
+  i, rot, src: PtrInt;
   moe, lin: boolean;
   sp: ^TDecoderLayerSpec;
 begin
@@ -1691,6 +1768,42 @@ begin
     fMaxKvw := MaxPtrInt(fMaxKvw, sp^.KvHeads * sp^.HeadDim);
     fMaxHeadDim := MaxPtrInt(fMaxHeadDim, sp^.HeadDim);
   end;
+  // a layer on the cache of another one: an earlier attention layer with a
+  // cache of its own whose rows it reads as they are - the same window,
+  // heads and rotary positions (its own Q, sinks and output)
+  for i := 0 to high(fConfig.Spec) do
+  begin
+    sp := @fConfig.Spec[i];
+    if sp^.KvShare = 0 then
+      continue;
+    src := sp^.KvShare - 1;
+    if (src < 0) or (src >= i) or (sp^.Mixer <> dmAttention) or
+       (fConfig.Spec[src].Mixer <> dmAttention) or
+       (fConfig.Spec[src].KvShare <> 0) then
+      EInferError.RaiseUtf8('%: % has layer % on the cache of layer %',
+        [self, aSource, i, sp^.KvShare - 1]);
+    if (fConfig.Spec[src].Window <> sp^.Window) or
+       (fConfig.Spec[src].HeadDim <> sp^.HeadDim) or
+       (fConfig.Spec[src].KvHeads <> sp^.KvHeads) or
+       (fConfig.Spec[src].Rope2 <> sp^.Rope2) or
+       (fConfig.Spec[src].NoRope <> sp^.NoRope) or sp^.KIsV then
+      EInferError.RaiseUtf8('%: % has layer % on the cache of layer % of ' +
+        'another window, heads or rotary set', [self, aSource, i, src]);
+  end;
+  // the width of every dense block
+  fMaxFfn := fConfig.Intermediate;
+  for i := 0 to high(fConfig.Spec) do
+  begin
+    if (fConfig.Spec[i].FfnWidth < 0) or (fConfig.Spec[i].FfnWidth > 1 shl 18) then
+      EInferError.RaiseUtf8('%: % has a feed-forward of % in layer %',
+        [self, aSource, fConfig.Spec[i].FfnWidth, i]);
+    fMaxFfn := MaxPtrInt(fMaxFfn, FfnWidth(i));
+  end;
+  // the per-layer inputs: P values per layer and token
+  if (fConfig.PerLayerInput < 0) or (fConfig.PerLayerInput > 4096) or
+     (fConfig.PerLayerInput * fConfig.Layers > 1 shl 18) then
+    EInferError.RaiseUtf8('%: % has per-layer inputs of %',
+      [self, aSource, fConfig.PerLayerInput]);
   // the shapes of the DeltaNet layers, bounded on their own
   lin := false;
   for i := 0 to high(fConfig.Spec) do
@@ -1911,7 +2024,13 @@ begin
       include(result, dxDenseMoe);
     if fConfig.Spec[i].OutputGate then
       include(result, dxOutputGate);
+    if fConfig.Spec[i].KvShare <> 0 then
+      include(result, dxKvShare);
+    if fConfig.Spec[i].FfnWidth <> 0 then
+      include(result, dxFfnWidth);
   end;
+  if fConfig.PerLayerInput > 0 then
+    include(result, dxPerLayerInput);
   if fConfig.RopeDims <> fConfig.HeadDim then
     include(result, dxPartialRope);
   if fConfig.AttentionScale > 0 then
@@ -2171,37 +2290,44 @@ begin
   end;
 end;
 
-/// raise unless every FP16 scale of the blocks of t is finite
-procedure CheckScales(t: PInferTensor; const aName: RawUtf8; aModel: TObject);
+/// raise unless every FP16 scale of aBlocks blocks of aType at aData is
+// finite (not MXFP4) - aFirst: the index of the first one, for the message
+procedure CheckScaleBlocks(aData: pointer; aType: TInferDType;
+  aBlocks, aFirst: PtrInt; const aName: RawUtf8; aModel: TObject);
 var
   b, size, first, second: PtrInt;
   p: PByteArray;
 begin
-  if t^.DType = idtMXFP4 then
-  begin
-    CheckMxfp4Scales(t, aName, aModel);
-    exit;
-  end;
-  size := INFER_DTYPE_SIZE[t^.DType];
+  size := INFER_DTYPE_SIZE[aType];
   // where the half-float scales sit: d first (Q8_0, Q4_0, Q5_0), d and dmin first
   // (Q4_K), d and m first (Q5_1), d last (Q6_K)
   first := 0;
   second := -1;
-  case t^.DType of
+  case aType of
     idtQ4_K, idtQ5_1:
       second := 2;
     idtQ6_K:
       first := SizeOf(TInferBlockQ6_K) - 2;
   end;
-  p := t^.Data;
-  for b := 0 to t^.Count div INFER_DTYPE_BLOCK[t^.DType] - 1 do
+  p := aData;
+  for b := 0 to aBlocks - 1 do
   begin
     if (PWord(@p^[first])^ and $7fff >= $7c00) or
        ((second >= 0) and (PWord(@p^[second])^ and $7fff >= $7c00)) then
       EInferError.RaiseUtf8('%: % has a scale that is no finite number in block %',
-        [aModel, aName, b]);
+        [aModel, aName, aFirst + b]);
     p := @p^[size];
   end;
+end;
+
+/// raise unless every FP16 scale of the blocks of t is finite
+procedure CheckScales(t: PInferTensor; const aName: RawUtf8; aModel: TObject);
+begin
+  if t^.DType = idtMXFP4 then
+    CheckMxfp4Scales(t, aName, aModel)
+  else
+    CheckScaleBlocks(t^.Data, t^.DType, t^.Count div INFER_DTYPE_BLOCK[t^.DType],
+      0, aName, aModel);
 end;
 
 procedure TDecoderModel.CheckBlockScales(aTensor: PInferTensor;
@@ -2320,9 +2446,11 @@ begin
 end;
 
 /// the width of the cache rows of layer aLayer: 0 for a layer without keys
+// of its own (dmDeltaNet, or on the cache of another layer)
 function KvWidth(const aConfig: TDecoderConfig; aLayer: PtrInt): PtrInt;
 begin
-  if aConfig.Spec[aLayer].Mixer = dmDeltaNet then
+  if (aConfig.Spec[aLayer].Mixer = dmDeltaNet) or
+     (aConfig.Spec[aLayer].KvShare <> 0) then
     result := 0
   else
     result := aConfig.Spec[aLayer].KvHeads * aConfig.Spec[aLayer].HeadDim;
@@ -2460,8 +2588,16 @@ begin
   Need(aCtx.fAttn, aNew * fMaxQw);
   Need(aCtx.fK, aNew * fMaxKvw);
   Need(aCtx.fV, aNew * fMaxKvw);
-  Need(aCtx.fGate, aNew * MaxPtrInt(fConfig.Intermediate, fConfig.ExpertIntermediate));
-  Need(aCtx.fUp, aNew * MaxPtrInt(fConfig.Intermediate, fConfig.ExpertIntermediate));
+  Need(aCtx.fGate, aNew * MaxPtrInt(fMaxFfn, fConfig.ExpertIntermediate));
+  Need(aCtx.fUp, aNew * MaxPtrInt(fMaxFfn, fConfig.ExpertIntermediate));
+  if fConfig.PerLayerInput > 0 then
+  begin
+    Need(aCtx.fX0, aNew * fConfig.Hidden);
+    Need(aCtx.fPleTok, aNew * fConfig.Layers * fConfig.PerLayerInput);
+    Need(aCtx.fPle, aNew * fConfig.PerLayerInput);
+    Need(aCtx.fPleH, aNew * fConfig.PerLayerInput);
+    Need(aCtx.fPleRow, fConfig.Layers * fConfig.PerLayerInput);
+  end;
   Need(aCtx.fCos, aNew * (fConfig.RopeDims shr 1));
   Need(aCtx.fSin, aNew * (fConfig.RopeDims shr 1));
   if fRope2HeadDim > 0 then
@@ -2672,20 +2808,26 @@ begin
 end;
 
 procedure TDecoderModel.Attention(aCtx: TDecoderContext; aLayer, aRows: PtrInt);
+var
+  kv: PtrInt;
 begin
   // the reference backend computes in double; a fast one splits by head and
   // row block - the cache rows start at the base position of the layer, a
   // sliding window masks the older ones (they may be gone)
+  // - a layer on the cache of another one reads its rows from its base (the
+  // source slid them before its own store, earlier in this Forward); the
+  // window, the sinks and the queries are its own
+  kv := KvLayer(aLayer);
   if aCtx.fKvF16 then
     fBackend.CausalAttentionF16(pointer(aCtx.fQ), aRows, fConfig.Heads,
-      fConfig.Spec[aLayer].HeadDim, pointer(aCtx.fKeysH[aLayer]),
-      pointer(aCtx.fValuesH[aLayer]), aCtx.fLength - aCtx.fBase[aLayer],
+      fConfig.Spec[aLayer].HeadDim, pointer(aCtx.fKeysH[kv]),
+      pointer(aCtx.fValuesH[kv]), aCtx.fLength - aCtx.fBase[kv],
       fConfig.Spec[aLayer].KvHeads, pointer(aCtx.fAttn), fConfig.Spec[aLayer].Window,
       fLayer[aLayer].Sinks, fConfig.AttentionScale)
   else
     fBackend.CausalAttention(pointer(aCtx.fQ), aRows, fConfig.Heads,
-      fConfig.Spec[aLayer].HeadDim, pointer(aCtx.fKeys[aLayer]),
-      pointer(aCtx.fValues[aLayer]), aCtx.fLength - aCtx.fBase[aLayer],
+      fConfig.Spec[aLayer].HeadDim, pointer(aCtx.fKeys[kv]),
+      pointer(aCtx.fValues[kv]), aCtx.fLength - aCtx.fBase[kv],
       fConfig.Spec[aLayer].KvHeads, pointer(aCtx.fAttn), fConfig.Spec[aLayer].Window,
       fLayer[aLayer].Sinks, fConfig.AttentionScale);
 end;
@@ -2724,19 +2866,16 @@ end;
 procedure TDecoderModel.AttentionBlock(aCtx: TDecoderContext;
   aLayer, aRows, aPast: PtrInt; const aOnState: TOnDecoderState);
 var
-  n, h, hd, kvh, qw, kvw, r, rot, i: PtrInt;
+  n, h, hd, qw, r: PtrInt;
   ly: ^TDecoderLayer;
   sp: ^TDecoderLayerSpec;
-  cs, sn: PSingleArray;
 begin
   ly := @fLayer[aLayer];
   sp := @fConfig.Spec[aLayer];
   n := aRows;
   h := fConfig.Hidden;
   hd := sp^.HeadDim;
-  kvh := sp^.KvHeads;
   qw := fConfig.Heads * hd;
-  kvw := kvh * hd;
   // pre-norm, projections, per-head norms, rotary positions
   fBackend.RmsNorm(pointer(aCtx.fX), n, h, ly^.InputNorm, fConfig.RmsEps,
     pointer(aCtx.fH));
@@ -2752,6 +2891,49 @@ begin
   end
   else
     fBackend.Linear(pointer(aCtx.fH), n, h, ly^.Q, qw, ly^.QBias, pointer(aCtx.fQ));
+  if sp^.KvShare <> 0 then
+  begin
+    // on the cache of another layer: only the queries, normed and rotated
+    if ly^.QNorm <> nil then
+      fBackend.RmsNorm(pointer(aCtx.fQ), n * fConfig.Heads, hd, ly^.QNorm,
+        fConfig.RmsEps, pointer(aCtx.fQ));
+    if not sp^.NoRope then
+      if sp^.Rope2 then
+        fBackend.Rope(pointer(aCtx.fQ), n, fConfig.Heads, hd, pointer(aCtx.fCos2),
+          pointer(aCtx.fSin2), 0)
+      else
+        fBackend.Rope(pointer(aCtx.fQ), n, fConfig.Heads, hd, pointer(aCtx.fCos),
+          pointer(aCtx.fSin), fConfig.RopeDims);
+  end
+  else
+    QueryKeys(aCtx, aLayer, n, aPast);
+  Attention(aCtx, aLayer, n);
+  if sp^.OutputGate then
+    GateBySigmoid(pointer(aCtx.fAttn), pointer(aCtx.fGateQ), n * qw);
+  fBackend.Linear(pointer(aCtx.fAttn), n, qw, ly^.O, h, ly^.OBias, pointer(aCtx.fTmp));
+  if Assigned(aOnState) and (aLayer = 0) then
+    aOnState('layer00_attn', pointer(aCtx.fTmp), n, h);
+  if fConfig.SandwichNorm then
+    fBackend.RmsNorm(pointer(aCtx.fTmp), n, h, ly^.AttnNorm, fConfig.RmsEps,
+      pointer(aCtx.fTmp));
+  fBackend.Add(pointer(aCtx.fX), pointer(aCtx.fTmp), n * h);
+end;
+
+procedure TDecoderModel.QueryKeys(aCtx: TDecoderContext; aLayer, aRows,
+  aPast: PtrInt);
+var
+  n, h, hd, kvh, kvw, rot, i: PtrInt;
+  ly: ^TDecoderLayer;
+  sp: ^TDecoderLayerSpec;
+  cs, sn: PSingleArray;
+begin
+  ly := @fLayer[aLayer];
+  sp := @fConfig.Spec[aLayer];
+  n := aRows;
+  h := fConfig.Hidden;
+  hd := sp^.HeadDim;
+  kvh := sp^.KvHeads;
+  kvw := kvh * hd;
   fBackend.Linear(pointer(aCtx.fH), n, h, ly^.K, kvw, ly^.KBias, pointer(aCtx.fK));
   if sp^.KIsV then
     // the values are the raw keys: normed (ValueNorm) but not rotated
@@ -2808,16 +2990,6 @@ begin
     MoveFast(pointer(aCtx.fV)^, aCtx.fValues[aLayer][(aPast - aCtx.fBase[aLayer]) * kvw],
       n * kvw * SizeOf(single));
   end;
-  Attention(aCtx, aLayer, n);
-  if sp^.OutputGate then
-    GateBySigmoid(pointer(aCtx.fAttn), pointer(aCtx.fGateQ), n * qw);
-  fBackend.Linear(pointer(aCtx.fAttn), n, qw, ly^.O, h, ly^.OBias, pointer(aCtx.fTmp));
-  if Assigned(aOnState) and (aLayer = 0) then
-    aOnState('layer00_attn', pointer(aCtx.fTmp), n, h);
-  if fConfig.SandwichNorm then
-    fBackend.RmsNorm(pointer(aCtx.fTmp), n, h, ly^.AttnNorm, fConfig.RmsEps,
-      pointer(aCtx.fTmp));
-  fBackend.Add(pointer(aCtx.fX), pointer(aCtx.fTmp), n * h);
 end;
 
 procedure TDecoderModel.DeltaNetBlock(aCtx: TDecoderContext;
@@ -2989,7 +3161,7 @@ begin
   ly := @fLayer[aLayer];
   n := aRows;
   h := fConfig.Hidden;
-  f := fConfig.Intermediate;
+  f := FfnWidth(aLayer);
   fBackend.Linear(pointer(aCtx.fH), n, h, ly^.Gate, f, nil, pointer(aCtx.fGate));
   fBackend.Linear(pointer(aCtx.fH), n, h, ly^.Up, f, nil, pointer(aCtx.fUp));
   Activate(pointer(aCtx.fGate), pointer(aCtx.fUp), n * f);
@@ -3015,6 +3187,130 @@ begin
     fBackend.RmsNorm(pointer(aCtx.fTmp), n, h, ly^.FfnNorm, fConfig.RmsEps,
       pointer(aCtx.fTmp));
   fBackend.Add(pointer(aCtx.fX), pointer(aCtx.fTmp), n * h);
+end;
+
+function TDecoderModel.FfnWidth(aLayer: PtrInt): PtrInt;
+begin
+  result := fConfig.Spec[aLayer].FfnWidth;
+  if result = 0 then
+    result := fConfig.Intermediate;
+end;
+
+function TDecoderModel.KvLayer(aLayer: PtrInt): PtrInt;
+begin
+  result := fConfig.Spec[aLayer].KvShare - 1;
+  if result < 0 then
+    result := aLayer;
+end;
+
+procedure TDecoderModel.PerLayerRows(aCtx: TDecoderContext; aIds: PIntegerArray;
+  aRows: PtrInt);
+var
+  t, l, j, p, w, nb: PtrInt;
+  bytes: Int64;
+  scale: single;
+  row: PAnsiChar;
+  src, dst: PSingleArray;
+begin
+  p := fConfig.PerLayerInput;
+  w := fConfig.Layers * p;
+  // the byte size of a row: the table may hold more values than a 32-bit
+  // index reaches (E2B: 2.35 billion), so a row is addressed in bytes
+  if not InferDTypeBytes(fPleSrc^.DType, w, bytes) then
+    EInferError.RaiseUtf8('%: per-layer rows of % values as %',
+      [self, w, INFER_DTYPE_NAME[fPleSrc^.DType]]);
+  // embed_scale of the table: sqrt(P) in float32
+  scale := Sqrt(p);
+  for t := 0 to aRows - 1 do
+  begin
+    row := PAnsiChar(fPleSrc^.Data) + Int64(aIds^[t]) * bytes;
+    // the scales of a row are checked as it is read, not the whole table at
+    // load: that would read all of it from the disk
+    if fPleSrc^.DType in INFER_BLOCK_DTYPES then
+    begin
+      nb := w div INFER_DTYPE_BLOCK[fPleSrc^.DType];
+      CheckScaleBlocks(row, fPleSrc^.DType, nb, aIds^[t] * nb,
+        'the per-layer table', self);
+    end;
+    InferRowToF32(row, fPleSrc^.DType, 0, w, pointer(aCtx.fPleRow));
+    // layer by layer: the rows of one layer next to each other
+    for l := 0 to fConfig.Layers - 1 do
+    begin
+      src := @aCtx.fPleRow[l * p];
+      dst := @aCtx.fPleTok[(l * aRows + t) * p];
+      for j := 0 to p - 1 do
+        dst^[j] := src^[j] * scale;
+    end;
+  end;
+  MoveFast(aCtx.fX[0], aCtx.fX0[0], aRows * fConfig.Hidden * SizeOf(single));
+end;
+
+procedure TDecoderModel.PerLayerInputs(aCtx: TDecoderContext; aLayer,
+  aRows: PtrInt; aDest: PSingleArray);
+var
+  i, p, h: PtrInt;
+  bytes: Int64;
+  proj: TInferWeight;
+  scale, half: single;
+  tok: PSingleArray;
+begin
+  p := fConfig.PerLayerInput;
+  h := fConfig.Hidden;
+  // the rows aLayer * P .. of the projection: a matrix of their own
+  if not InferDTypeBytes(fPleProj.DType, Int64(aLayer) * p * h, bytes) then
+    EInferError.RaiseUtf8('%: per-layer projection as %',
+      [self, INFER_DTYPE_NAME[fPleProj.DType]]);
+  proj := InferWeight(PAnsiChar(fPleProj.Data) + bytes, fPleProj.DType);
+  fBackend.Linear(pointer(aCtx.fX0), aRows, h, proj, p, nil, aDest);
+  // per_layer_model_projection_scale (hidden^-0.5), the norm over P, then
+  // (projection + table rows) * per_layer_input_scale (2^-0.5), each in
+  // float32 as transformers computes it
+  scale := 1 / Sqrt(h);
+  for i := 0 to aRows * p - 1 do
+    aDest^[i] := aDest^[i] * scale;
+  fBackend.RmsNorm(aDest, aRows, p, fPleNorm, fConfig.RmsEps, aDest);
+  half := Sqrt(0.5);
+  tok := @aCtx.fPleTok[aLayer * aRows * p];
+  for i := 0 to aRows * p - 1 do
+    aDest^[i] := (aDest^[i] + tok^[i]) * half;
+end;
+
+procedure TDecoderModel.PerLayerBlock(aCtx: TDecoderContext; aLayer,
+  aRows: PtrInt);
+var
+  n, h, p: PtrInt;
+  ly: ^TDecoderLayer;
+begin
+  ly := @fLayer[aLayer];
+  n := aRows;
+  h := fConfig.Hidden;
+  p := fConfig.PerLayerInput;
+  PerLayerInputs(aCtx, aLayer, n, pointer(aCtx.fPle));
+  // act(gate x) * inputs, projected back, normed, added (the residual)
+  fBackend.Linear(pointer(aCtx.fX), n, h, ly^.PleGate, p, nil, pointer(aCtx.fPleH));
+  Activate(pointer(aCtx.fPleH), pointer(aCtx.fPle), n * p);
+  fBackend.Linear(pointer(aCtx.fPleH), n, p, ly^.PleProj, h, nil, pointer(aCtx.fTmp));
+  fBackend.RmsNorm(pointer(aCtx.fTmp), n, h, ly^.PleNorm, fConfig.RmsEps,
+    pointer(aCtx.fTmp));
+  fBackend.Add(pointer(aCtx.fX), pointer(aCtx.fTmp), n * h);
+end;
+
+procedure TDecoderModel.PerLayerState(aCtx: TDecoderContext; aRows: PtrInt;
+  const aOnState: TOnDecoderState);
+var
+  l, t, p, w: PtrInt;
+  all: TSingleDynArray;
+begin
+  p := fConfig.PerLayerInput;
+  w := fConfig.Layers * p;
+  SetLength(all, aRows * w);
+  for l := 0 to fConfig.Layers - 1 do
+  begin
+    PerLayerInputs(aCtx, l, aRows, pointer(aCtx.fPle));
+    for t := 0 to aRows - 1 do
+      MoveFast(aCtx.fPle[t * p], all[t * w + l * p], p * SizeOf(single));
+  end;
+  aOnState('ple', pointer(all), aRows, w);
 end;
 
 procedure TDecoderModel.Route(aLogits: PSingleArray; aChosen: PIntegerArray;
@@ -3373,6 +3669,11 @@ begin
     EInferError.RaiseUtf8('%.Forward: no context', [self]);
   if (aIds <> nil) and (fEmbedSrc = nil) then
     EInferError.RaiseUtf8('%.Forward: no token embedding (ForwardEmbeds only)', [self]);
+  // the per-layer inputs are looked up by id: embedding rows alone lack them
+  // (on a device too, before its cache changes)
+  if (aIds = nil) and (fConfig.PerLayerInput > 0) then
+    EInferError.RaiseUtf8('%.ForwardEmbeds: the per-layer inputs need the ' +
+      'token ids', [self]);
   // before the cache changes
   if (aLogits <> nil) and (fHead.Data = nil) then
     EInferError.RaiseUtf8('%.Forward: no head for logits (the normed state only)',
@@ -3402,9 +3703,8 @@ begin
       [self, past, aCount, fConfig.MaxPositions]);
   n := aCount;
   h := fConfig.Hidden;
-  f := MaxPtrInt(fConfig.Intermediate,
-    MaxPtrInt(fConfig.ExpertIntermediate, fConfig.Experts));
-  f := MaxPtrInt(f, LinChannels);
+  f := MaxPtrInt(fMaxFfn, MaxPtrInt(fConfig.ExpertIntermediate, fConfig.Experts));
+  f := MaxPtrInt(f, MaxPtrInt(LinChannels, fConfig.Layers * fConfig.PerLayerInput));
   qw := MaxPtrInt(2 * fMaxQw, fMaxKvw);
   if n > (High(PtrInt) div SizeOf(single)) div MaxPtrInt(f, MaxPtrInt(h, qw)) then
     EInferError.RaiseUtf8('%.Forward: % tokens too many at once', [self, n]);
@@ -3433,6 +3733,12 @@ begin
       aCtx.fX[i] := aCtx.fX[i] * fConfig.EmbedScale;
   if Assigned(aOnState) then
     aOnState('embed', pointer(aCtx.fX), n, h);
+  if fConfig.PerLayerInput > 0 then
+  begin
+    PerLayerRows(aCtx, aIds, n);
+    if Assigned(aOnState) then
+      PerLayerState(aCtx, n, aOnState);
+  end;
   for l := 0 to fConfig.Layers - 1 do
   begin
     case fConfig.Spec[l].Mixer of
@@ -3449,6 +3755,9 @@ begin
       dfDenseMoe:
         DenseMoeBlock(aCtx, l, n, aOnState);
     end;
+    // Gemma 4 E2B / E4B: the per-layer input gated in, before the scalar
+    if fConfig.PerLayerInput > 0 then
+      PerLayerBlock(aCtx, l, n);
     // Gemma: the whole state times the scalar of the layer (0 too)
     if fLayer[l].Scalar <> nil then
     begin

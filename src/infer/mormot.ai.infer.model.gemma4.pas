@@ -43,8 +43,9 @@
 //   rotating pair, 1e30 for the others)
 // - the family of mormot.ai.infer.decoder: this unit reads config.json and
 //   maps the tensors; the forward pass is TDecoderModel's
-// - not yet (backlog D6): per-layer embeddings and shared KV layers (E2B,
-//   E4B), a device (Vulkan, CUDA)
+// - E2B and E4B (slice 8a): the per-layer inputs, the layers on the cache of
+//   an earlier one (num_kv_shared_layers) and the double-wide MLP there, on
+//   the CPU - a device (Vulkan, CUDA) refuses them still
 unit mormot.ai.infer.model.gemma4;
 
 {
@@ -87,16 +88,22 @@ type
   // sliding_window, layer_types, rope_parameters (per layer type),
   // final_logit_softcapping, enable_moe_block with num_experts,
   // top_k_experts and moe_intermediate_size
-  // - refused: per-layer embeddings (hidden_size_per_layer_input > 0) and
-  // shared KV layers (num_kv_shared_layers > 0) - E2B and E4B -, an untied
-  // head, attention_bias, bidirectional attention over all tokens, the
-  // double-wide MLP (use_double_wide_mlp), another activation than
-  // gelu_pytorch_tanh, another rope_type
+  // - E2B and E4B: hidden_size_per_layer_input (the per-layer inputs, with
+  // vocab_size_per_layer_input equal to vocab_size), num_kv_shared_layers
+  // (the last layers on the cache of the last layer of their type before
+  // them, as transformers' store_full_length_kv; the stale k_proj, v_proj
+  // and k_norm the published files keep for them are skipped) and
+  // use_double_wide_mlp (twice intermediate_size in those layers)
+  // - refused: an untied head, attention_bias, bidirectional attention over
+  // all tokens, another activation than gelu_pytorch_tanh, another rope_type
   // - the router stays F32 when the matrices are quantized at load
   // - CreateFromGguf: a gemma4 file of llama.cpp's converter (gemma-4-26B-A4B,
   // 31B and 12B, whose GGUF all name the architecture gemma4), the types the
-  // file holds (block types in place, BF16 / F16 widened); refused as from a
-  // folder, and a feed-forward width per layer, a rope scaling, an output.weight
+  // file holds (block types in place, BF16 / F16 widened; the per-layer table
+  // in place and read per token); E2B and E4B with feed_forward_length per
+  // layer, but the shared layers only where llama.cpp reads the same cache
+  // (the first shared layer minus 2 for a sliding one, minus 1 for a full
+  // one); refused as from a folder, and a rope scaling, an output.weight
   TGemma4Model = class(TDecoderModel)
   protected
     procedure LoadConfig(const aConfigFile: TFileName); override;
@@ -292,8 +299,9 @@ procedure TGemma4Model.LoadTextConfig(const aDoc: TDocVariantData;
 var
   d: PDocVariantData;
   types: PDocVariantData;
-  i, w, ghd, gkv, p, layer: PtrInt;
-  kv, perGiven: boolean;
+  i, w, ghd, gkv, p, layer, first, src: PtrInt;
+  shared, ple: Int64;
+  kv, perGiven, wide: boolean;
   t, k: RawUtf8;
   per, one: PDocVariantData;
   kind: array of RawUtf8;
@@ -308,16 +316,10 @@ begin
   t := d^.U['hidden_activation'];
   if (t <> '') and (t <> 'gelu_pytorch_tanh') then
     EInferError.RaiseUtf8('%: hidden_activation "%" not supported', [self, t]);
-  if IntOr(d^, 'hidden_size_per_layer_input', 256) <> 0 then
-    EInferError.RaiseUtf8('%: per-layer embeddings not supported', [self]);
-  if IntOr(d^, 'num_kv_shared_layers', 0) <> 0 then
-    EInferError.RaiseUtf8('%: shared KV layers not supported', [self]);
   if BoolOr(d^, 'attention_bias', false) then
     EInferError.RaiseUtf8('%: attention_bias not supported', [self]);
   if d^.U['use_bidirectional_attention'] = 'all' then
     EInferError.RaiseUtf8('%: bidirectional attention not supported', [self]);
-  if BoolOr(d^, 'use_double_wide_mlp', false) then
-    EInferError.RaiseUtf8('%: the double-wide MLP not supported', [self]);
   if not BoolOr(d^, 'tie_word_embeddings', true) then
     EInferError.RaiseUtf8('%: an untied head not supported', [self]);
   fConfig.VocabSize := d^.I['vocab_size'];
@@ -437,7 +439,39 @@ begin
            (k <> 'sliding_attention') and (k <> 'full_attention') then
           EInferError.RaiseUtf8('%: per_layer_config.% names no layer', [self, k]);
       end;
+    // E2B and E4B: the last layers on the cache of the last layer of their
+    // type before them, the double-wide MLP there
+    // Int64 checked before it narrows: a 32-bit PtrInt would wrap
+    shared := IntOr(d^, 'num_kv_shared_layers', 0);
+    if (shared < 0) or (shared >= fConfig.Layers) then
+      EInferError.RaiseUtf8('%: num_kv_shared_layers % of % layers',
+        [self, shared, fConfig.Layers]);
+    first := fConfig.Layers - PtrInt(shared);
+    wide := BoolOr(d^, 'use_double_wide_mlp', false);
+    for i := first to fConfig.Layers - 1 do
+    begin
+      src := first - 1;
+      while (src >= 0) and (kind[src] <> kind[i]) do
+        dec(src);
+      if src < 0 then
+        EInferError.RaiseUtf8('%: no layer before the shared ones is %',
+          [self, kind[i]]);
+      fConfig.Spec[i].KvShare := src + 1;
+      fConfig.Spec[i].KIsV := false; // no K of its own to take V from
+      if wide then
+        fConfig.Spec[i].FfnWidth := 2 * fConfig.Intermediate;
+    end;
   end;
+  // the per-layer inputs: a row of the table per token id (the default of
+  // transformers is 256 - a missing key means them)
+  ple := IntOr(d^, 'hidden_size_per_layer_input', 256);
+  if (ple < 0) or (ple > 4096) then
+    EInferError.RaiseUtf8('%: hidden_size_per_layer_input %', [self, ple]);
+  fConfig.PerLayerInput := ple;
+  if (fConfig.PerLayerInput <> 0) and
+     (IntOr(d^, 'vocab_size_per_layer_input', 262144) <> fConfig.VocabSize) then
+    EInferError.RaiseUtf8('%: per-layer inputs for % tokens of %', [self,
+      IntOr(d^, 'vocab_size_per_layer_input', 262144), fConfig.VocabSize]);
   CheckConfig(aSource);
 end;
 
@@ -511,7 +545,8 @@ var
   a: RawUtf8;
   emb, freqs: PInferTensor;
   pattern: PGgufValue;
-  full, window, i, r: PtrInt;
+  full, window, i, r, first, src: PtrInt;
+  shared, ple: Int64;
   f: PSingleArray;
 begin
   if fGguf.Str('general.architecture') <> Architecture then
@@ -520,15 +555,8 @@ begin
   a := Architecture + '.';
   if not fBackend.Supports(ioGeluTanhGlu, idtF32) then
     EInferError.RaiseUtf8('%: the backend has no GeluTanhGlu', [self]);
-  // what this family does not compute (yet): per-layer embeddings and shared
-  // KV layers (E2B, E4B), the double-wide MLP (a width per layer), a scaled
-  // RoPE, an untied head, prediction layers after the model
-  if fGguf.Has(a + 'embedding_length_per_layer_input') and
-     (fGguf.Int(a + 'embedding_length_per_layer_input') <> 0) then
-    EInferError.RaiseUtf8('%: per-layer embeddings not supported', [self]);
-  if fGguf.Has(a + 'attention.shared_kv_layers') and
-     (fGguf.Int(a + 'attention.shared_kv_layers') <> 0) then
-    EInferError.RaiseUtf8('%: shared KV layers not supported', [self]);
+  // what this family does not compute (yet): a scaled RoPE, an untied head,
+  // prediction layers after the model
   if fGguf.Has(a + 'nextn_predict_layers') and
      (fGguf.Int(a + 'nextn_predict_layers') <> 0) then
     EInferError.RaiseUtf8('%: prediction layers not supported', [self]);
@@ -536,10 +564,6 @@ begin
      (fGguf.Str(a + 'rope.scaling.type') <> 'none') then
     EInferError.RaiseUtf8('%: rope scaling "%" not supported',
       [self, fGguf.Str(a + 'rope.scaling.type')]);
-  if (fGguf.Find(a + 'feed_forward_length') <> nil) and
-     (fGguf.Find(a + 'feed_forward_length')^.VType = gtArray) then
-    EInferError.RaiseUtf8('%: a feed-forward width per layer (the double-wide ' +
-      'MLP) not supported', [self]);
   if fGguf.FindTensor('output.weight') <> nil then
     EInferError.RaiseUtf8('%: an untied head not supported', [self]);
   emb := fGguf.Tensor('token_embd.weight');
@@ -554,7 +578,9 @@ begin
   if fConfig.Layers > 1024 then
     EInferError.RaiseUtf8('%: % layers', [self, fConfig.Layers]);
   fConfig.Heads := GgufCount(a + 'attention.head_count');
-  fConfig.Intermediate := GgufCount(a + 'feed_forward_length');
+  // one width, or one per layer (E2B: the double-wide MLP of the shared
+  // layers): the width of layer 0, the others where they differ
+  fConfig.Intermediate := GgufPerLayer(a + 'feed_forward_length', 0);
   fConfig.MaxPositions := GgufCount(a + 'context_length');
   fConfig.RmsEps := fGguf.Float(a + 'attention.layer_norm_rms_epsilon');
   // the heads: key_length_swa for the sliding layers, key_length for the
@@ -649,12 +675,57 @@ begin
   end;
   if fConfig.KvHeads = 0 then
     EInferError.RaiseUtf8('%: no sliding layer', [self]);
+  for i := 0 to fConfig.Layers - 1 do
+  begin
+    r := GgufPerLayer(a + 'feed_forward_length', i);
+    if r <> fConfig.Intermediate then
+      fConfig.Spec[i].FfnWidth := r;
+  end;
+  // E2B and E4B: the per-layer inputs, the shared layers - their cache as
+  // transformers takes it (the last layer of their type before the first
+  // shared one), and only where llama.cpp takes the same: a file it computes
+  // otherwise is refused
+  // Int64 checked before it narrows: a 32-bit PtrInt would wrap
+  ple := 0;
+  if fGguf.Has(a + 'embedding_length_per_layer_input') then
+    ple := fGguf.Int(a + 'embedding_length_per_layer_input');
+  if (ple < 0) or (ple > 4096) then
+    EInferError.RaiseUtf8('%: embedding_length_per_layer_input %', [self, ple]);
+  fConfig.PerLayerInput := ple;
+  shared := 0;
+  if fGguf.Has(a + 'attention.shared_kv_layers') then
+    shared := fGguf.Int(a + 'attention.shared_kv_layers');
+  if shared <> 0 then
+  begin
+    if (shared < 0) or (shared > fConfig.Layers - 2) then
+      EInferError.RaiseUtf8('%: % shared KV layers of %',
+        [self, shared, fConfig.Layers]);
+    first := fConfig.Layers - PtrInt(shared);
+    for i := first to fConfig.Layers - 1 do
+    begin
+      src := first - 1;
+      while (src >= 0) and (fConfig.Spec[src].Window <> fConfig.Spec[i].Window) do
+        dec(src);
+      if src < 0 then
+        EInferError.RaiseUtf8('%: no layer before the shared ones has the ' +
+          'window of shared layer %', [self, i]);
+      if fConfig.Spec[i].Window > 0 then
+        r := first - 2
+      else
+        r := first - 1;
+      if src <> r then
+        EInferError.RaiseUtf8('%: shared layer % reads layer % as transformers ' +
+          'computes it, layer % as llama.cpp does', [self, i, src, r]);
+      fConfig.Spec[i].KvShare := src + 1;
+      fConfig.Spec[i].KIsV := false; // no attn_v, but no attn_k either
+    end;
+  end;
   CheckConfig(fGguf.FileName);
 end;
 
 const
   /// Hugging Face names and llama.cpp's for the tensors of one layer
-  LAYER_NAMES: array[0..21, 0..1] of RawUtf8 = (
+  LAYER_NAMES: array[0..24, 0..1] of RawUtf8 = (
     ('input_layernorm.weight', 'attn_norm.weight'),
     ('post_attention_layernorm.weight', 'post_attention_norm.weight'),
     ('pre_feedforward_layernorm.weight', 'ffn_norm.weight'),
@@ -676,7 +747,10 @@ const
     ('router.scale', 'ffn_gate_inp.scale'),
     ('router.per_expert_scale', 'ffn_down_exps.scale'),
     ('experts.gate_up_proj', 'ffn_gate_up_exps.weight'),
-    ('experts.down_proj', 'ffn_down_exps.weight'));
+    ('experts.down_proj', 'ffn_down_exps.weight'),
+    ('per_layer_input_gate.weight', 'inp_gate.weight'),
+    ('per_layer_projection.weight', 'proj.weight'),
+    ('post_per_layer_input_norm.weight', 'post_norm.weight'));
 
 function TGemma4Model.GgufName(const aName: RawUtf8): RawUtf8;
 var
@@ -688,6 +762,12 @@ begin
     result := 'token_embd.weight'
   else if aName = 'model.norm.weight' then
     result := 'output_norm.weight'
+  else if aName = 'model.embed_tokens_per_layer.weight' then
+    result := 'per_layer_token_embd.weight'
+  else if aName = 'model.per_layer_model_projection.weight' then
+    result := 'per_layer_model_proj.weight'
+  else if aName = 'model.per_layer_projection_norm.weight' then
+    result := 'per_layer_proj_norm.weight'
   else if IdemPChar(pointer(aName), 'MODEL.LAYERS.') then
   begin
     rest := copy(aName, 14, maxInt);
@@ -789,9 +869,12 @@ begin
 end;
 
 procedure TGemma4Model.LoadWeights;
+const
+  STALE_KV: array[0..2] of RawUtf8 = (
+    'self_attn.k_proj.weight', 'self_attn.v_proj.weight', 'self_attn.k_norm.weight');
 var
-  i, j, used: PtrInt;
-  h, hd, qw, kvw: Int64;
+  i, j, used, ple: PtrInt;
+  h, hd, qw, kvw, f, bytes: Int64;
   p: RawUtf8;
   l: ^TDecoderLayer;
   sp: ^TDecoderLayerSpec;
@@ -820,6 +903,27 @@ begin
     fHead := Matrix('model.embed_tokens.weight', fConfig.VocabSize, h, headType);
   fNorm := Weight('model.norm.weight', [h]);
   used := 2;
+  // the per-layer inputs: the table stays as stored (read per token, its
+  // scales with each row), the projection and its norm
+  ple := fConfig.PerLayerInput;
+  if ple > 0 then
+  begin
+    fPleSrc := Checked('model.embed_tokens_per_layer.weight',
+      [fConfig.VocabSize, fConfig.Layers * ple], fGguf <> nil);
+    if fPleSrc^.DType = idtMXFP4 then
+      EInferError.RaiseUtf8('%: a per-layer table as MXFP4', [self]);
+    // a row is read as whole blocks, addressed in bytes: the whole table must
+    // be addressable by this process (E2B: 4.7 GB in BF16, beyond 32 bits)
+    if not InferDTypeBytes(fPleSrc^.DType, fConfig.Layers * ple, bytes) or
+       (bytes > High(PtrInt) div fConfig.VocabSize) then
+      EInferError.RaiseUtf8('%: a per-layer table of % x % as % for this process',
+        [self, fConfig.VocabSize, fConfig.Layers * ple,
+         INFER_DTYPE_NAME[fPleSrc^.DType]]);
+    fPleProj := Matrix('model.per_layer_model_projection.weight',
+      fConfig.Layers * ple, h, fWeights);
+    fPleNorm := Weight('model.per_layer_projection_norm.weight', [ple]);
+    inc(used, 3);
+  end;
   // hidden^-0.5 as the reference multiplies it: a float32 scalar
   root := 1 / Sqrt(1.0 * h); // Delphi 7: no Sqrt of an Int64
   SetLength(fLayer, fConfig.Layers);
@@ -832,24 +936,49 @@ begin
     qw := fConfig.Heads * hd;
     kvw := sp^.KvHeads * hd;
     l^.Q := Matrix(p + 'self_attn.q_proj.weight', qw, h, fWeights);
-    l^.K := Matrix(p + 'self_attn.k_proj.weight', kvw, h, fWeights);
-    if not sp^.KIsV then
+    if sp^.KvShare = 0 then
     begin
-      l^.V := Matrix(p + 'self_attn.v_proj.weight', kvw, h, fWeights);
-      inc(used);
-    end;
+      l^.K := Matrix(p + 'self_attn.k_proj.weight', kvw, h, fWeights);
+      l^.KNorm := Weight(p + 'self_attn.k_norm.weight', [hd]);
+      inc(used, 2);
+      if not sp^.KIsV then
+      begin
+        l^.V := Matrix(p + 'self_attn.v_proj.weight', kvw, h, fWeights);
+        inc(used);
+      end;
+    end
+    else if fGguf = nil then
+      // the published E2B / E4B keep K, V and the K norm of a shared layer
+      // (transformers skips them on load): checked as far as they are there,
+      // never used
+      for j := 0 to high(STALE_KV) do
+        if Find(p + STALE_KV[j]) <> nil then
+        begin
+          if j = 2 then
+            Checked(p + STALE_KV[j], [hd], false)
+          else
+            Checked(p + STALE_KV[j], [kvw, h], false);
+          inc(used);
+        end;
     l^.O := Matrix(p + 'self_attn.o_proj.weight', h, qw, fWeights);
     l^.QNorm := Weight(p + 'self_attn.q_norm.weight', [hd]);
-    l^.KNorm := Weight(p + 'self_attn.k_norm.weight', [hd]);
     l^.InputNorm := Weight(p + 'input_layernorm.weight', [h]);
     l^.AttnNorm := Weight(p + 'post_attention_layernorm.weight', [h]);
     l^.PostNorm := Weight(p + 'pre_feedforward_layernorm.weight', [h]);
     l^.FfnNorm := Weight(p + 'post_feedforward_layernorm.weight', [h]);
     l^.Scalar := Weight(p + 'layer_scalar', [1]);
-    l^.Gate := Matrix(p + 'mlp.gate_proj.weight', fConfig.Intermediate, h, fWeights);
-    l^.Up := Matrix(p + 'mlp.up_proj.weight', fConfig.Intermediate, h, fWeights);
-    l^.Down := Matrix(p + 'mlp.down_proj.weight', h, fConfig.Intermediate, fWeights);
-    inc(used, 13);
+    f := FfnWidth(i);
+    l^.Gate := Matrix(p + 'mlp.gate_proj.weight', f, h, fWeights);
+    l^.Up := Matrix(p + 'mlp.up_proj.weight', f, h, fWeights);
+    l^.Down := Matrix(p + 'mlp.down_proj.weight', h, f, fWeights);
+    inc(used, 11);
+    if ple > 0 then
+    begin
+      l^.PleGate := Matrix(p + 'per_layer_input_gate.weight', ple, h, fWeights);
+      l^.PleProj := Matrix(p + 'per_layer_projection.weight', h, ple, fWeights);
+      l^.PleNorm := Weight(p + 'post_per_layer_input_norm.weight', [h]);
+      inc(used, 3);
+    end;
     if sp^.Ffn = dfDenseMoe then
     begin
       l^.DenseOutNorm := Weight(p + 'post_feedforward_layernorm_1.weight', [h]);

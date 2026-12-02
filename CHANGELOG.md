@@ -7,6 +7,22 @@ reports - design, measurements, tests, counterproofs and reviews - are in
 [docs/native-inference.md](docs/native-inference.md) (German). Speeds are measured on an
 RTX 5090 unless stated otherwise.
 
+## 2026-12
+
+- **2026-12-02 - Point 8a: Gemma 4 E2B and E4B on the CPU.** Per-layer inputs
+  (`TDecoderConfig.PerLayerInput`: the table read row by row from the mapping, by byte
+  address, its block scales checked per row; the projection per layer as a sub-matrix),
+  shared KV layers (`TDecoderLayerSpec.KvShare`: the cache, base and halves of the source
+  layer, no K or V of their own, no rows held), a dense width per layer (`FfnWidth`, the
+  double-wide MLP of E2B); `dxKvShare`, `dxPerLayerInput`, `dxFfnWidth` (the devices refuse
+  them until 8b). Folder (the stale K/V of the shared layers in the published files checked
+  and skipped) and GGUF (refused where llama.cpp reads another cache).
+  `TGemma4SmallChatTemplate`: the template of E2B/E4B without the empty thought channel,
+  picked by its jinja. New fixtures `tiny-gemma4/ple`, `ple32`, `ple-k`, their GGUF files and
+  `gemma4-chat/e2b`. gemma-4-E2B-it answers behind `ILlmClient` from its folder and its Q4_0
+  GGUF. Also fixed: the GGUF reader bounded a tensor's values by the bytes of the file, which
+  refused a Q4_0 tensor that makes up most of it (Codex review). Runs: RTX (i9-14900K, RTX 5090, Windows x64) FPC and Delphi 13 0 / 22,138 each, Delphi 7 0 / 9,944; Mac M5 Pro Qwen3 0 / 3,759, Gemma4 0 / 170, Fast 0 / 2,683, GGUF 0 / 257, Vulkan 0 / 2,734; Snapdragon X Qwen3 0 / 5,266, Fast 0 / 2,685, Qwen35 0 / 1,950, GGUF 0 / 277, Gemma4 0 / 213, LlmNative 0 / 299, Vulkan Gemma4MatchesCpu 1 / 144 (pre-existing, B25).
+
 ## 2026-11
 
 - **2026-11-30 - B22 (long context) 2e: GPU decode attention.** A decoded token's attention runs

@@ -11,6 +11,12 @@ Targets (all of them when called without arguments):
                   tool schemas through chat_template.jinja of the revision, rendered by
                   transformers, and their ids; 400 generated schemas over the branches of
                   format_parameters; what transformers refuses is marked as an error
+  gemma4-chat-e2b tests/data/infer-ref/gemma4-chat/e2b: the conversations of
+                  gemma4-chat through the chat template of google/gemma-4-E2B-it (no
+                  empty thought channel in the generation prompt when thinking is off),
+                  rendered with its own tokenizer - needs its files in the pinned
+                  revision in $LAI_GEMMA4_E2B_DIR (default vendor/models/gemma-4-E2B-it);
+                  the manifest keeps both templates (TChatTemplate.Recognizes)
 
 It needs the tokenizer files of google/gemma-4-26B-A4B-it in the pinned revision (not
 downloaded here: the folder $LAI_GEMMA4_DIR, by default vendor/models/gemma-4-26B-A4B-it,
@@ -42,6 +48,15 @@ GEMMA4_SHA256 = {
         "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de",
 }
 TOKENS_SEED = 20261021
+E2B_ID = "google/gemma-4-E2B-it"
+E2B_REVISION = "4adf15748de9e1a0097b6274cee9c15836c41c37"
+E2B_SHA256 = {
+    "tokenizer.json": "ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2",
+    "tokenizer_config.json":
+        "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633",
+    "chat_template.jinja":
+        "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
+}
 
 
 def gemma4_folder():
@@ -551,7 +566,70 @@ def chat():
     print(f"  {len(cases)} cases ({errors} refused), {len(flat)} ids")
 
 
-TARGETS = {"gemma4-tokens": tokens, "gemma4-chat": chat}
+def chat_e2b():
+    print("Gemma 4 E2B chat template cases")
+    folder = os.environ.get("LAI_GEMMA4_E2B_DIR",
+                            os.path.join(mr.ROOT, "vendor", "models", "gemma-4-E2B-it"))
+    for name, want in E2B_SHA256.items():
+        got = mr.sha256_file(os.path.join(folder, name))
+        if got != want:
+            raise ValueError(f"{name}: sha256 {got}, pinned {want}")
+    from transformers import AutoTokenizer
+    hf = AutoTokenizer.from_pretrained(folder)
+    with open(os.path.join(folder, "chat_template.jinja"), encoding="utf-8") as f:
+        jinja = f.read()
+    if hf.chat_template != jinja:
+        raise ValueError("the tokenizer does not use chat_template.jinja")
+    with open(os.path.join(gemma4_folder(), "chat_template.jinja"), encoding="utf-8") as f:
+        jinja26 = f.read()
+    flat, offsets, cases = [], [], []
+    added = added_tokens(folder)
+    for cid, messages, tools, gen, options in gemma_chat_cases():
+        hm, ht = chat_to_hf(messages, tools)
+        e = {"id": cid, "messages": messages, "tools": tools, "add_generation_prompt": gen,
+             "options": options}
+        try:
+            text = hf.apply_chat_template(hm, tools=ht or None, add_generation_prompt=gen,
+                                          tokenize=False, **options)
+        except Exception as x:
+            e["error"] = f"{type(x).__name__}: {x}"
+            text = None
+        offsets.append(len(flat))
+        if text is not None:
+            ids = hf(text, add_special_tokens=False)["input_ids"]
+            flat.extend(ids)
+            e["rendered"] = text
+            e["tokens"] = len(ids)
+            if any(lit in t for t in all_strings([messages, tools]) for lit in added):
+                e["literal"] = True
+        cases.append(e)
+    offsets.append(len(flat))
+    blob = mr.Blob()
+    blob.add("ids", np.array(flat, dtype=np.int64), "all cases concatenated")
+    blob.add("offsets", np.array(offsets, dtype=np.int64),
+             "case i = ids[offsets[i] .. offsets[i+1]-1] (none for an error case)")
+    errors = sum(1 for e in cases if "error" in e)
+    manifest = {
+        "dataset": "gemma4-chat/e2b",
+        "note": "the conversations of gemma4-chat (not its schema cases) through the "
+                "chat_template.jinja of gemma-4-E2B-it, rendered by transformers and "
+                "tokenized by its tokenizer (other merges than the 26B one: compare "
+                "the text with the native template, the ids only with this tokenizer). "
+                "chat_template: that template; chat_template_26b: the one of "
+                "gemma4-chat - for TChatTemplate.Recognizes",
+        "model": {"id": E2B_ID, "revision": E2B_REVISION, "files": E2B_SHA256},
+        "environment": mr.environment(),
+        "errors": errors,
+        "literals": sum(1 for e in cases if e.get("literal")),
+        "chat_template": jinja,
+        "chat_template_26b": jinja26,
+        "cases": cases,
+    }
+    blob.write(os.path.join(mr.OUT, "gemma4-chat", "e2b"), manifest)
+    print(f"  {len(cases)} cases ({errors} refused), {len(flat)} ids")
+
+
+TARGETS = {"gemma4-tokens": tokens, "gemma4-chat": chat, "gemma4-chat-e2b": chat_e2b}
 
 if __name__ == "__main__":
     want = sys.argv[1:] or list(TARGETS)
