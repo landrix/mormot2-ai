@@ -9,6 +9,19 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-12
 
+- **2026-12-02 - Point 8b: Gemma 4 E2B and E4B on CUDA and Vulkan.** The per-layer table
+  stays on the host (`TDecoderModel.PerLayerTokens`, rows checked up front by
+  `CheckPerLayerRows`); one projection over all layers and the new kernel / shader
+  `pleinputs` before layer 0, the gated input of a layer after its feed-forward residual
+  (`geglu.comp` takes an offset now). Shared KV layers compute their queries only (`qkrope`
+  with the query groups) and attend to the cache of their source; caches only for layers
+  with their own; per-layer dense widths. A Forward is checked before its first chunk (ids,
+  table rows, `ForwardEmbeds` refused; on Vulkan the KV cache of the whole Forward against
+  the binding limit - a long prompt could land half in the cache before, Codex review).
+  `Gemma4PerLayerMatchesCpu` on both devices, `pleinputs` and GeGLU-offset kernel tests.
+  gemma-4-E2B-it answers on both GPUs from its folder and its Q4_0 GGUF.
+  Runs: RTX (i9-14900K, RTX 5090, Windows x64) FPC and Delphi 13 0 / 22,578 each, Delphi 7 0 / 10,167; Mac M5 Pro Vulkan 0 / 2,955, Qwen3 0 / 3,759; Snapdragon X Qwen3 0 / 5,266, Gemma4 0 / 213, GGUF 0 / 277, Vulkan 2 / 3,018 (pre-existing, B25).
+
 - **2026-12-02 - Point 8a: Gemma 4 E2B and E4B on the CPU.** Per-layer inputs
   (`TDecoderConfig.PerLayerInput`: the table read row by row from the mapping, by byte
   address, its block scales checked per row; the projection per layer as a sub-matrix),

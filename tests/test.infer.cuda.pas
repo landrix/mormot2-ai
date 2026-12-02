@@ -177,6 +177,12 @@ type
     // the device); a prompt over two chunks, decode steps as graphs and
     // without, a branch behind the window; heads of 44 (15 pairs rotating)
     procedure Gemma4MatchesCpu;
+    /// slice 8b: Gemma 4 E2B / E4B (tiny-gemma4 ple, ple32, ple-k, their GGUF
+    // files): the per-layer inputs and the layers sharing the cache of an
+    // earlier one against the CPU - prompt over two chunks, decode steps,
+    // a branch behind the window; a bad table row refused before the first
+    // chunk, ForwardEmbeds refused
+    procedure Gemma4PerLayerMatchesCpu;
     /// D6e1: Gemma 4 12B and 26B-A4B (Q8_0 GGUF) on the device against
     // transformers (the references of D6b), the 12B through TNativeLlmClient
     // on the device
@@ -972,7 +978,7 @@ var
   ops: TInferCuModule;
   ref: TInferCpuBackend;
   kNorm, kAdd, kSwi, kQk, kAtt, kMerge, kAtt512, kGeGlu, kScale, kQk16, kAtt16,
-    kAtt512_16, kDec, kDec16: TCuHandle;
+    kAtt512_16, kDec, kDec16, kPle: TCuHandle;
   bufs: array of TInferCuBuffer;
 
   // a device copy of v (freed at the end)
@@ -1471,6 +1477,56 @@ var
   end;
 
   // GeGLU (Gemma) and the layer scalar against the CPU
+  // pleinputs (Gemma 4 E2B / E4B, slice 8b) against the scalar computation
+  procedure PleInputs(aRows, aLayers, aP: PtrInt; aScale: single);
+  var
+    proj, w, tok, got, want: TSingleDynArray;
+    pp, pw, pl: TCuDevicePtr;
+    rows, layers, p: cardinal;
+    eps, pscale, iscale, a, inv: single;
+    s: double;
+    t, l, j: PtrInt;
+  begin
+    Fill(proj, aRows * aLayers * aP, 41 + aP, aScale);
+    Fill(w, aP, 42 + aP, 2);
+    Fill(tok, aRows * aLayers * aP, 43 + aP, 1);
+    eps := 1e-6;
+    pscale := 1 / Sqrt(1536);
+    iscale := Sqrt(0.5);
+    // the CPU's order: times Hidden^-0.5, normed over P, plus the table
+    // rows, times 1 / sqrt(2) ([rows, Layers * P] in, [Layers, rows, P] out)
+    SetLength(want, length(tok));
+    for t := 0 to aRows - 1 do
+      for l := 0 to aLayers - 1 do
+      begin
+        s := 0;
+        for j := 0 to aP - 1 do
+        begin
+          a := proj[(t * aLayers + l) * aP + j] * pscale;
+          s := s + a * a;
+        end;
+        inv := 1 / Sqrt(s / aP + eps);
+        for j := 0 to aP - 1 do
+        begin
+          a := proj[(t * aLayers + l) * aP + j] * pscale;
+          want[(l * aRows + t) * aP + j] := (w[j] * (a * inv) +
+            tok[(l * aRows + t) * aP + j]) * iscale;
+        end;
+      end;
+    pp := Up(proj);
+    pw := Up(w);
+    pl := Up(tok);
+    rows := aRows;
+    layers := aLayers;
+    p := aP;
+    fCu.Enqueue(kPle, [@pp, @pw, @pl, @rows, @layers, @p, @eps, @pscale, @iscale],
+      aLayers, 128, aRows);
+    SetLength(got, length(tok));
+    Down(pl, got);
+    Near(got, want, 1e-5, FormatUtf8('pleinputs % rows, % layers, P %, scale %',
+      [aRows, aLayers, aP, aScale]));
+  end;
+
   procedure GeGluAndScale(aCount: PtrInt);
   var
     g, u, gc: TSingleDynArray;
@@ -1521,6 +1577,7 @@ begin
     kAtt512_16 := ops.Kernel('attention512_16');
     kDec := ops.Kernel('attndec');
     kDec16 := ops.Kernel('attndec16');
+    kPle := ops.Kernel('pleinputs');
     NormAndAdd(5, 1024, 128);
     NormAndAdd(3, 100, 128); // no multiple of the block
     NormAndAdd(1, 5120, 1024); // a decode step as TQwen3Cuda runs it
@@ -1561,6 +1618,12 @@ begin
     // D6e1: Gemma 4 - heads of 512 (16 of 2 KV heads, K=V, a quarter rotating),
     // of 256 with a window, the value norm, a scale of 1
     GeGluAndScale(100003);
+    // the per-layer inputs of Gemma 4 E2B / E4B (slice 8b): P = 256 as there
+    // (every lane takes two values), of 35 layers; a small projection where
+    // eps counts; P = 8 as the tiny model
+    PleInputs(3, 2, 256, 1e-3);
+    PleInputs(5, 35, 256, 2);
+    PleInputs(2, 3, 8, 1);
     AttentionCase(7, 16, 2, 512, 0, 8, 1, true, 0, true, false, false, 128, true,
       true, 1);
     AttentionCase(1, 16, 2, 512, 300, 8, 5, true, 0, true, false, false, 128, true,
@@ -4601,32 +4664,6 @@ begin
   dir := FindInferRefDir('tiny-gemma4');
   if CheckFailed(dir <> '', 'tiny-gemma4 found') then
     exit;
-  // E2B / E4B: per-layer inputs and shared KV layers are not computed here yet
-  // (slice 8b) - refused, not computed wrongly
-  for k := 0 to 1 do
-  begin
-    gpu := TInferCudaBackend.Create;
-    ref := TInferCpuFastBackend.Create;
-    model := nil;
-    try
-      if k = 0 then
-        model := NewDecoderModel(MakePath([dir, 'ple']), ref)
-      else
-        model := NewDecoderModelFromGguf(MakePath([dir, 'gguf', 'ple32-q4_0.gguf']), ref);
-      quant := false;
-      try
-        TQwen3Cuda.Create(model, gpu).Free;
-      except
-        on E: EInferError do
-          quant := PosEx('does not', StringToUtf8(E.Message)) > 0;
-      end;
-      CheckUtf8(quant, 'E2B / E4B refused (%)', [k]);
-    finally
-      model.Free;
-      gpu.Free;
-      ref.Free;
-    end;
-  end;
   // 0, 1: tiny-gemma4 (sliding layers with a window of 5 and heads of 16, full
   // ones with heads of 32, K=V and a quarter rotating, the dense block beside
   // 8 experts, the layer scalars, the softcap) in F32, the cache in floats and
@@ -4773,6 +4810,322 @@ begin
       ref.Free;
       gpu.Free;
     end;
+  end;
+end;
+
+procedure TTestInferCuda.Gemma4PerLayerMatchesCpu;
+const
+  PROMPT = 300; // more than one chunk of the device forward pass (256)
+  /// the relative error of the F32 logits: a cache of floats, of half floats
+  // (as Gemma4MatchesCpu)
+  TOL: array[boolean] of double = (1e-4, 1.5e-2);
+  /// the logit cosine of Q8_0 / Q4_0 against the CPU, which computes with
+  // Q8_0 activations: a prompt (and a branch) over all its rows, one decode
+  // step over the 96 logits of a row - measured 2026-12-02 down to 0.951 and
+  // 0.876 (Adreno X1-85): the tiny random weights with the norms over P = 32
+  // lose much to the activations of the CPU, which is farther from the F32
+  // model than the device (checked below)
+  QCOS: array[boolean] of double = (0.94, 0.85);
+  /// a decode step of Q8_0 / Q4_0 against the CPU: its 96 logits scatter
+  // with the position (measured down to 0.678 at 335 tokens) - the device
+  // is held to its own prefill instead (DTOL)
+  DCOS = 0.5;
+  /// a decode step against the prefill of the same tokens on the device
+  // (both float activations, other kernels; the prefill without the grown
+  // cache)
+  DTOL = 2e-3;
+  /// one decode step against the CPU: a cache of half floats gives a row of
+  // 96 logits more than the 300 of a prompt (measured 0.049 at 321 tokens,
+  // the prompt within TOL) - DTOL holds that path to its prefill
+  STEPTOL: array[boolean] of double = (1e-4, 6e-2);
+  NAMES: array[0..8] of RawUtf8 = ('ple F32', 'ple F32 KvF16', 'ple32 F32',
+    'ple-k F32', 'ple BF16 GGUF', 'ple32 Q8_0 GGUF', 'ple32 Q4_0 GGUF',
+    'ple32 Q8_0 at load', 'ple32 Q4_0 at load');
+var
+  dir: TFileName;
+  gpu: TInferCudaBackend;
+  ref: TInferCpuFastBackend;
+  model: TDecoderModel;
+  dev: TQwen3Cuda;
+  c1, c3: TQwen3Context;
+  c2, c4: TQwen3CuContext;
+  ids, bad: TIntegerDynArray;
+  l1, l2, l3: TSingleDynArray;
+  i, k, v: PtrInt;
+  seed: cardinal;
+  e: double;
+  cmp: TInferCompare;
+  id: integer;
+  quant: boolean;
+  why: RawUtf8;
+  m32: TDecoderModel;
+  l4, steps, pre: TSingleDynArray;
+  seq: TIntegerDynArray;
+  cd, cc: double;
+begin
+  if not HasDevice then
+    exit;
+  dir := FindInferRefDir('tiny-gemma4');
+  if CheckFailed(dir <> '', 'tiny-gemma4 found') then
+    exit;
+  // Gemma 4 E2B / E4B (slice 8b): the per-layer inputs, the layers sharing
+  // the cache of an earlier one (the last 3 of 8: sliding ones on layer 3,
+  // the full one on 4 - ple-k: other sources), twice as wide feed-forward
+  // blocks in those (ple); P = 8 (ple) and 32 (ple32, also quantized)
+  for k := 0 to high(NAMES) do
+  begin
+    gpu := TInferCudaBackend.Create;
+    ref := TInferCpuFastBackend.Create;
+    model := nil;
+    dev := nil;
+    c1 := nil;
+    c2 := nil;
+    c3 := nil;
+    c4 := nil;
+    try
+      case k of
+        0, 1:
+          model := NewDecoderModel(MakePath([dir, 'ple']), ref);
+        2:
+          model := NewDecoderModel(MakePath([dir, 'ple32']), ref);
+        3:
+          model := NewDecoderModel(MakePath([dir, 'ple-k']), ref);
+        4:
+          model := NewDecoderModelFromGguf(MakePath([dir, 'gguf', 'ple-bf16.gguf']),
+            ref);
+        5:
+          model := NewDecoderModelFromGguf(MakePath([dir, 'gguf', 'ple32-q8_0.gguf']),
+            ref);
+        6:
+          model := NewDecoderModelFromGguf(MakePath([dir, 'gguf', 'ple32-q4_0.gguf']),
+            ref);
+        7:
+          model := NewDecoderModel(MakePath([dir, 'ple32']), ref, idtQ8_0);
+      else
+        model := NewDecoderModel(MakePath([dir, 'ple32']), ref, idtQ4_0);
+      end;
+      CheckUtf8((model.Config.PerLayerInput > 0) and
+        (model.Config.Spec[model.Config.Layers - 1].KvShare > 0),
+        '% per-layer inputs and shared layers', [NAMES[k]]);
+      v := model.Config.VocabSize;
+      SetLength(ids, PROMPT);
+      seed := 61 + k;
+      for i := 0 to PROMPT - 1 do
+      begin
+        seed := seed * 1103515245 + 12345;
+        ids[i] := 3 + PtrInt(seed shr 16) mod (v - 4);
+      end;
+      // the CPU computes Q8_0 / Q4_0 matrices with Q8_0 activations, the
+      // device in float: compared by cosine
+      quant := k >= 5;
+      dev := TQwen3Cuda.Create(model, gpu);
+      dev.KvF16 := k = 1;
+      c1 := model.NewContext;
+      c2 := dev.NewContext;
+      SetLength(l1, PROMPT * v);
+      SetLength(l2, PROMPT * v);
+      SetLength(l3, v);
+      model.Forward(c1, pointer(ids), PROMPT, pointer(l1), true);
+      dev.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
+      if quant then
+      begin
+        cmp := InferCompare(pointer(l2), pointer(l1), PROMPT * v, 0.5, 0.5);
+        AddConsole(FormatString('Gemma 4 % prompt: %', [NAMES[k], InferCompareText(cmp)]));
+        CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= QCOS[false]),
+          'Gemma 4 % prompt logits: %', [NAMES[k], InferCompareText(cmp)]);
+        // the size too (a cosine misses a factor; measured within 0.3 %)
+        CheckUtf8(Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.02,
+          'Gemma 4 % prompt logits: norm % against %', [NAMES[k], cmp.NormActual,
+          cmp.NormReference]);
+        // the rows on both sides of the chunk border, each on its own
+        for i := 255 to 256 do
+        begin
+          cmp := InferCompare(@l2[i * v], @l1[i * v], v, 0.5, 0.5);
+          CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= QCOS[true]) and
+            (Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.1),
+            'Gemma 4 % prompt row %: %', [NAMES[k], i, InferCompareText(cmp)]);
+        end;
+        // against the F32 model on the CPU: the device (float activations) no
+        // farther than the CPU (Q8_0 activations) - measured Q8_0 0.959 and
+        // 0.937, Q4_0 0.474 both (tiny random weights lose much to Q4_0)
+        m32 := NewDecoderModel(MakePath([dir, 'ple32']), ref);
+        try
+          c3 := m32.NewContext;
+          SetLength(l4, PROMPT * v);
+          m32.Forward(c3, pointer(ids), PROMPT, pointer(l4), true);
+          FreeAndNil(c3);
+        finally
+          m32.Free;
+        end;
+        cd := InferCompare(pointer(l2), pointer(l4), PROMPT * v, 0.5, 0.5).Cosine;
+        cc := InferCompare(pointer(l1), pointer(l4), PROMPT * v, 0.5, 0.5).Cosine;
+        CheckUtf8(cd >= cc - 0.01, 'Gemma 4 % against F32: device % CPU %',
+          [NAMES[k], cd, cc]);
+      end
+      else
+      begin
+        e := RelError(pointer(l2), pointer(l1), PROMPT * v);
+        CheckUtf8(e <= TOL[dev.KvF16], 'Gemma 4 % prompt logits: relative error %',
+          [NAMES[k], e]);
+      end;
+      // decoding: graphs (c2) against launches (c4, the same prompt first),
+      // the weights forgotten before the last step (uploaded again before
+      // the graph is captured)
+      c4 := dev.NewContext;
+      dev.Forward(c4, pointer(ids), PROMPT, nil);
+      // 15 more tokens: 315 of the 320 rows the first chunk allocated, so the
+      // decode steps grow the cache (copying the rows of the sources)
+      model.Forward(c1, @ids[200], 15, nil);
+      dev.Forward(c2, @ids[200], 15, nil);
+      dev.Forward(c4, @ids[200], 15, nil);
+      for i := 0 to 5 do
+      begin
+        id := ids[i];
+        model.Forward(c1, @id, 1, pointer(l1));
+        dev.UseGraphs := false;
+        dev.Forward(c4, @id, 1, pointer(l3));
+        dev.UseGraphs := true;
+        if i = 5 then
+          gpu.ClearWeights;
+        dev.Forward(c2, @id, 1, pointer(l2));
+        CheckUtf8(CompareMem(pointer(l2), pointer(l3), v * 4),
+          'Gemma 4 % decode step %: a graph the bits of the launches', [NAMES[k], i]);
+        SetLength(steps, 6 * v);
+        MoveFast(l2[0], steps[i * v], v * 4);
+        if quant then
+        begin
+          cmp := InferCompare(pointer(l2), pointer(l1), v, 0.5, 0.5);
+          // and its size (a cosine misses a factor): measured within 4 %
+          CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= DCOS) and
+            (Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.2),
+            'Gemma 4 % decode step %: %', [NAMES[k], i, InferCompareText(cmp)]);
+        end
+        else
+        begin
+          e := RelError(pointer(l2), pointer(l1), v);
+          CheckUtf8(e <= STEPTOL[dev.KvF16], 'Gemma 4 % decode step %: relative error %',
+            [NAMES[k], i, e]);
+        end;
+      end;
+      // the cache of the device in the format asked for
+      CheckUtf8(c2.KvF16 = (k = 1), 'Gemma 4 % cache of half floats: %',
+        [NAMES[k], c2.KvF16]);
+      // the same 321 tokens as one prefill in another context of the device,
+      // whose cache grew before (330 other tokens, then Reset): it copies no
+      // rows - its last 6 rows those of the decode steps, row by row
+      SetLength(seq, 321);
+      MoveFast(ids[0], seq[0], PROMPT * SizeOf(integer));
+      MoveFast(ids[200], seq[PROMPT], 15 * SizeOf(integer));
+      MoveFast(ids[0], seq[PROMPT + 15], 6 * SizeOf(integer));
+      SetLength(pre, 321 * v);
+      c3 := dev.NewContext;
+      dev.Forward(c3, pointer(ids), PROMPT, nil);
+      dev.Forward(c3, @ids[100], 30, nil);
+      c3.Reset;
+      dev.Forward(c3, pointer(seq), 321, pointer(pre), true);
+      FreeAndNil(c3);
+      for i := 0 to 5 do
+      begin
+        e := RelError(@pre[(315 + i) * v], @steps[i * v], v);
+        CheckUtf8(e <= DTOL, 'Gemma 4 % decode step % against a prefill: relative ' +
+          'error %', [NAMES[k], i, e]);
+      end;
+      // back to 3 tokens, far behind the window of 5: the device keeps every
+      // row (the shared layers read those of their source), the CPU computes
+      // the branch afresh
+      c2.Truncate(3);
+      SetLength(l1, 20 * v);
+      SetLength(l2, 20 * v);
+      dev.Forward(c2, @ids[100], 20, pointer(l2), true);
+      c3 := model.NewContext;
+      model.Forward(c3, pointer(ids), 3, nil);
+      model.Forward(c3, @ids[100], 20, pointer(l1), true);
+      if quant then
+      begin
+        cmp := InferCompare(pointer(l2), pointer(l1), 20 * v, 0.5, 0.5);
+        CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= QCOS[false]) and
+          (Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.05),
+          'Gemma 4 % branch at 3: %', [NAMES[k], InferCompareText(cmp)]);
+      end
+      else
+      begin
+        e := RelError(pointer(l2), pointer(l1), 20 * v);
+        CheckUtf8(e <= TOL[dev.KvF16], 'Gemma 4 % branch at 3: relative error %',
+          [NAMES[k], e]);
+      end;
+    finally
+      c4.Free;
+      c3.Free;
+      c2.Free;
+      c1.Free;
+      dev.Free;
+      model.Free;
+      ref.Free;
+      gpu.Free;
+    end;
+  end;
+  // a row of the table with an infinite block scale (token 7): every row of
+  // a Forward is checked before its first chunk - after 5 tokens, 256 others
+  // and token 7 (two chunks) are refused with the cache as it was; 257 clean
+  // ones then give the bits of a context that never saw the refused ones
+  gpu := TInferCudaBackend.Create;
+  ref := TInferCpuFastBackend.Create;
+  model := nil;
+  dev := nil;
+  c2 := nil;
+  c4 := nil;
+  try
+    model := NewDecoderModelFromGguf(MakePath([dir, 'gguf', 'bad-plescale.gguf']), ref);
+    dev := TQwen3Cuda.Create(model, gpu);
+    v := model.Config.VocabSize;
+    SetLength(ids, 5 + 257);
+    seed := 71;
+    for i := 0 to high(ids) do
+      repeat
+        seed := seed * 1103515245 + 12345;
+        ids[i] := 3 + PtrInt(seed shr 16) mod (v - 4);
+      until ids[i] <> 7;
+    SetLength(bad, 257);
+    for i := 0 to 256 do
+      bad[i] := ids[5 + i];
+    bad[256] := 7;
+    c2 := dev.NewContext;
+    dev.Forward(c2, pointer(ids), 5, nil);
+    why := 'accepted';
+    try
+      dev.Forward(c2, pointer(bad), 257, nil);
+    except
+      on E: EInferError do
+        why := StringToUtf8(E.Message);
+    end;
+    CheckUtf8((PosEx('per-layer table', why) > 0) and (c2.Length = 5),
+      'token 7 after 256 others: % (length %)', [why, c2.Length]);
+    SetLength(l2, v);
+    SetLength(l3, v);
+    dev.Forward(c2, @ids[5], 257, pointer(l2));
+    c4 := dev.NewContext;
+    dev.Forward(c4, pointer(ids), 5, nil);
+    dev.Forward(c4, @ids[5], 257, pointer(l3));
+    Check(CompareMem(pointer(l2), pointer(l3), v * 4),
+      'after the refusal: the bits of a clean context');
+    // ForwardEmbeds of the device itself: the per-layer inputs need the ids
+    SetLength(l1, model.Config.Hidden);
+    why := 'accepted';
+    try
+      dev.ForwardEmbeds(c2, pointer(l1), 1, nil);
+    except
+      on E: EInferError do
+        why := StringToUtf8(E.Message);
+    end;
+    CheckUtf8((PosEx('token ids', why) > 0) and (c2.Length = 5 + 257),
+      'ForwardEmbeds: % (length %)', [why, c2.Length]);
+  finally
+    c4.Free;
+    c2.Free;
+    dev.Free;
+    model.Free;
+    ref.Free;
+    gpu.Free;
   end;
 end;
 

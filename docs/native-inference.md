@@ -1820,6 +1820,80 @@ Think-Id, auf Vulkan kein K-Bias und immer die Head-Norm, auf CUDA kein Bias und
 Head-Norm) - alle scheitern. Review: Claude-Finder und Codex ohne Befund; der Finder vermisste den Test
 für leere Argumente (`{}`), jetzt da.
 
+**Gemma 4 E2B/E4B, Scheibe 8b: CUDA und Vulkan (2026-12-02).** Anlass: Abschluss Inferenz,
+Punkt 8 (Konzept mit Codex-Review). Baut auf 8a auf; die Rechnung ist die der CPU.
+
+- *Per-Layer-Eingaben:* die Tabelle bleibt auf dem Host. Je Teilstück schreibt
+  `PerLayerTokens` die Zeilen der Ids (mal sqrt(P)) schichtweise `[L, n, P]` hinter die
+  Rotationsfaktoren in den Eingabepuffer, hochgeladen wie die Einbettungen. Vor Layer 0 eine
+  Projektion über alle Layer (`per_layer_model_projection` als eine Matrix `[L*P, H]`,
+  E2B 8960 Zeilen) und der neue Kernel/Shader `pleinputs`: je Layer und Zeile eine Gruppe
+  von 128 über P Werte - mal Hidden^-0.5, Norm über P, plus Tabellenzeile, mal 2^-0.5, in
+  der Reihenfolge der CPU, an Ort und Stelle in `fDevPle` (jedes Element nur von seinem
+  Thread). Je Layer nach dem FFN-Residual und vor dem Skalar: Gate (Linear), GeGLU mit den
+  Eingaben dieses Layers (CUDA: versetzter Zeiger; Vulkan: `geglu.comp` hat jetzt einen
+  Offset in der Push-Konstante, weil ein Bindungs-Offset ausgerichtet sein müsste),
+  Projektion, Norm, Residual. Je Token und Layer 5 Starts mehr, einmalig 2.
+- *Geteilter KV:* Cache-Puffer nur für Layer mit eigenem Cache; ein geteilter Layer rechnet
+  nur Q, startet `qkrope` mit den Q-Gruppen allein (jede Gruppe arbeitet auf ihrem Kopf,
+  die KV-Gruppen schreiben in den Cache - im geteilten Layer liefen sie über den Cache der
+  Quelle) und liest Keys und Values der Quelle. Vulkan: die Q-Projektion setzt dort die
+  Barriere, die sonst nach K/V kommt; unbenutzte Deskriptoren bekommen echte Puffer.
+  K, V und `k_norm` werden nur hochgeladen, wo es sie gibt.
+- *FFN-Breite je Layer:* `MaxFfnWidth` für Scratch und Grenzen, `FfnWidth(l)` für die
+  Matrizen.
+- *Fehlerpfade:* `ForwardRows` prüft vor dem ersten Teilstück die Ids, alle Blockskalen der
+  Tabellenzeilen (`CheckPerLayerRows`, prüft auch die Ids und ein Modell ohne Tabelle) und
+  lehnt `ForwardEmbeds` ab - ein Prompt über zwei Teilstücke mit einer kaputten Zeile am
+  Ende lässt den Kontext, wie er war. Vulkan prüft dort jetzt auch den Cache des ganzen
+  Forward gegen `MaxStorageRange` (vorbestehend: `Prepare` prüfte je Teilstück, ein langer
+  Prompt konnte halb im Cache landen; Codex-Review). Vulkan lehnt Per-Layer-Eingaben ohne
+  GeGLU ab und eine globale Projektion, die nicht in eine Bindung passt (als F32 aus BF16:
+  E2B 52,5 MiB, E4B 105 MiB; Aufteilen erst bei Bedarf).
+- *Tests:* `Gemma4PerLayerMatchesCpu` (CUDA und Vulkan) mit `ple` (F32, KvF16), `ple32`,
+  `ple-k`, `ple-bf16.gguf`, `ple32-q8_0.gguf`, `ple32-q4_0.gguf`, `ple32` als Q8_0 und Q4_0
+  beim Laden: Prompt über zwei Teilstücke gegen die CPU (F32 in 1e-4, KvF16 in 1,5e-2;
+  quantisiert Kosinus ≥ 0,94, Norm in 2 %, die Zeilen beiderseits der Teilstückgrenze
+  einzeln, und das Gerät nicht weiter vom F32-Modell als die CPU - gemessen Q8_0 0,959 gegen
+  0,937, Q4_0 beide 0,474: das winzige Zufallsmodell verliert viel an Q4_0, die CPU
+  zusätzlich an ihren Q8-Aktivierungen). Decode-Schritte über die Cache-Grenze von 320
+  Zeilen (Wachstum mit Kopie der Quell-Caches), CUDA als Graph gegen Einzelstarts bitgleich
+  und nach `ClearWeights`, Vulkan mit 33 Sets je Batch; dieselben 321 Tokens als ein
+  Prefill in einem Kontext, dessen Cache schon groß genug ist, geben jede Decode-Zeile in
+  2e-3, quantisiert gegen die CPU dazu die Norm je Zeile in 20 % (ein einzelner
+  Decode-Schritt gegen die CPU streut quantisiert mit der Position bis Kosinus 0,68, mit
+  Halbfloat-Cache bis 0,049 relativ). Zurück auf 3 Tokens weit hinter das Fenster, ein
+  Zweig gegen die CPU. `bad-plescale.gguf`: 256 gültige Ids plus Id 7 nach 5 Tokens
+  abgelehnt, Länge 5, die Fortsetzung bitgleich zu einem sauberen Kontext;
+  `ForwardEmbeds` am Gerät abgelehnt. Kernel-Tests: `pleinputs` mit P = 256 (jeder Thread
+  zwei Werte), 35 Layern und einer Projektion, bei der eps zählt; `geglu.comp` mit Offset
+  (Werte davor und danach nie gelesen, nichts hinter die Anzahl geschrieben).
+- *Gegenproben:* Vulkan 13, CUDA 10. Gefangen: Cache des eigenen Layers, KV-Gruppen im
+  geteilten Layer, PLE nach dem Skalar, ohne Hidden^-0.5, ohne 2^-0.5, GeGLU ohne
+  Layer-Offset, die globale FFN-Breite, keine Vorabprüfung der Zeilen, `ForwardEmbeds`
+  erlaubt, `k_norm` ohne Prüfung, die Projektion nur eines Layers, die PLE-Gewichte nicht
+  vorab hochgeladen (CUDA: Upload im Graph-Capture). Die fehlende Barriere nach Q fällt auf
+  NVIDIA-Vulkan in 5 von 5 Läufen auf, auf Adreno nicht (dort kein Rennen). Nicht
+  erreichbar: die Reserve für den PLE-Teil am Layer-Ende (`LAYER_ROOM` 32 lässt bei dichten
+  Layern genug; nötig erst mit Experten und PLE zusammen).
+- *Reviews:* Konzept Codex (Abschnitt 5 von concept-8b: Barriere, fehlende K/V-Gewichte und
+  Deskriptoren, Token-Zeilen schichtweise vom Host, Vorabprüfung vor `CheckPart`,
+  Dispatch `(Layers, n)`, alle PLE-Gewichte vor dem Graph, GeGLU mit Offset). Code: Codex
+  ohne Befund in der Rechnung; umgesetzt die Vulkan-Cache-Grenze vorab, die Id-Prüfung in
+  `CheckPerLayerRows`, Norm- und Zeilenprüfungen, Kernel-Test mit P = 256, Cache-Wachstum im
+  Test, GeGLU-Canary. Zweite Runde: die Korrekturen bestätigt; dazu der
+  Referenz-Prefill in einem Kontext, dessen Cache vorher gewachsen ist (sonst kopiert er
+  selbst), der Vergleich Zeile für Zeile, Normen je Decode-Zeile und im Zweig, das
+  Format des Gerätecaches. Offen gelassen: ein Kernel-Test von `qkrope` nur mit
+  Q-Gruppen und vorbelegtem Cache (die Gegenprobe mit KV-Gruppen im geteilten Layer fällt
+  auf beiden Geräten auf).
+- *Echtes Modell (RTX-Rechner):* gemma-4-E2B-it aus dem BF16-Ordner und aus dem Q4_0-GGUF
+  über `llm-quickstart` auf CUDA und auf Vulkan: „Paris“ und Rayleigh-Streuung, wie auf der
+  CPU. Tempo und Abgleich gegen transformers in 8c.
+- *Offen:* 8c (E2B/E4B gegen transformers auf CPU und GPU, Tokenizer von E2B, Tempo,
+  Beschneidung des Prefills), 9.
+- *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) FPC und Delphi 13 je 0 / 22.578, Delphi 7 0 / 10.167; Mac M5 Pro Vulkan 0 / 2.955, Qwen3 0 / 3.759; Snapdragon X Qwen3 0 / 5.266, Gemma4 0 / 213, GGUF 0 / 277, Vulkan 2 / 3.018 (vorbestehend, B25). Gegenproben auf Snapdragon (Vulkan) und RTX (CUDA, Barriere auf NVIDIA-Vulkan).
+
 **Gemma 4 E2B/E4B, Scheibe 8a: CPU (2026-12-02).** Anlass: Abschluss Inferenz, Punkt 8
 (Konzept mit Fable- und Codex-Review). Quellen nur nachgeschlagen: transformers 5.19.0
 (`modeling_gemma4.py`), llama.cpp `2a4daf0e` (`src/models/gemma4.cpp`,

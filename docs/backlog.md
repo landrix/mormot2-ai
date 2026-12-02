@@ -116,15 +116,14 @@ safetensors in Teilen. Auf dem RTX-Rechner: Experten im RAM (CPU), Attention und
 auf der GPU. Gate: Tiny-Kolibri mit Router-Bias und 513er-Fenster gegen `transformers`;
 echtes Modell auf dem RTX-Rechner mit gemessenem Speicherbedarf.
 
-**Gemma 4 E2B/E4B:** auf der CPU erledigt (8a, 2026-12-02: Per-Layer Embeddings, geteilter
-KV, doppelt breites MLP, kleines Chat-Template; `CHANGELOG.md`, Bericht „Gemma 4 E2B/E4B,
-Scheibe 8a“ in `native-inference.md`). Offen:
+**Gemma 4 E2B/E4B:** auf der CPU (8a) und auf CUDA und Vulkan (8b) erledigt (2026-12-02:
+Per-Layer Embeddings, geteilter KV, doppelt breites MLP, kleines Chat-Template;
+`CHANGELOG.md`, Berichte „Gemma 4 E2B/E4B, Scheibe 8a“ und „Scheibe 8b“ in
+`native-inference.md`). Offen:
 
-- *8b - CUDA und Vulkan:* die Tabelle bleibt auf dem Host (eine Zeile je Token hochladen wie
-  `Embed`), die Projektion je Layer als Teilmatrix; geteilte Layer ohne K/V-Upload, ein
-  Q-only-Lauf von `qkrope` (nur die `Heads`-Gruppen), Attention auf den Puffern der Quelle,
-  Caches nur für die Quellen; Vulkan braucht gültige Deskriptoren und eine Barriere nach Q;
-  Puffer nach `fMaxFfn` und `Layer * P`, im CUDA-Graphen die PLE-Zeile vor dem Capture.
+- *Vulkan, globale PLE-Projektion in Teilen:* sie muss heute in eine Bindung passen (als
+  F32 aus BF16: E2B 52,5 MiB, E4B 105 MiB) - ein Gerät mit kleinerem `maxStorageBufferRange`
+  lehnt ab. Aufteilen wie den Kopf erst, wenn ein solches Gerät E2B/E4B rechnen soll.
 - *8c - echte Modelle:* E2B/E4B gegen transformers (Ordner BF16, GGUF Q8_0/Q4_0, CPU und GPU,
   RTX und M5 Pro), der E2B-Tokenizer (andere Merges als 26B: eigene Fälle wie beim 12B),
   Tempo, die Beschneidung des Prefills (geteilte Layer schreiben keinen Cache: nur die

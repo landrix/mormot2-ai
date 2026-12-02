@@ -190,6 +190,36 @@ extern "C" __global__ void geglu(float* g, const float* u, unsigned int n)
   }
 }
 
+// the per-layer inputs of Gemma 4 E2B/E4B (slice 8b; TDecoderModel.
+// PerLayerInputs of every layer in one launch): per layer l (grid x) and
+// token r (grid y), a block of 128 over P values:
+//   a = proj[r, l * P + c] * pscale
+//   ple[l, r, c] = (w[c] * (a / sqrt(mean(a^2) + eps)) + ple[l, r, c]) * iscale
+// ple holds the table rows (times sqrt(P)) layer by layer on entry, the
+// inputs on exit; each value is read and written by its own thread
+extern "C" __global__ void pleinputs(const float* proj, const float* w,
+  float* ple, unsigned int rows, unsigned int layers, unsigned int p, float eps,
+  float pscale, float iscale)
+{
+  __shared__ float part[4];
+  unsigned int l = blockIdx.x;
+  unsigned int r = blockIdx.y;
+  unsigned long long src = ((unsigned long long)r * layers + l) * p;
+  unsigned long long dst = ((unsigned long long)l * rows + r) * p;
+  float s = 0.0f;
+  for (unsigned int c = threadIdx.x; c < p; c += BLOCK)
+  {
+    float a = proj[src + c] * pscale;
+    s += a * a;
+  }
+  float inv = rsqrtf(blockSum(s, part) / float(p) + eps);
+  for (unsigned int c = threadIdx.x; c < p; c += BLOCK)
+  {
+    float a = proj[src + c] * pscale;
+    ple[dst + c] = (w[c] * (a * inv) + ple[dst + c]) * iscale;
+  }
+}
+
 // x[i] *= s over n values (the layer scalar of Gemma 4, slice D6e1)
 extern "C" __global__ void scale(float* x, unsigned int n, float s)
 {

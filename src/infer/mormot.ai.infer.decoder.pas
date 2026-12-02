@@ -334,10 +334,12 @@ const
   DECODER_EXTRAS_GPTOSS = [dxSinks, dxOutputBias, dxRouterBias, dxExpertBias,
     dxSwiGluLimit];
 
-  /// the extras of Gemma 4, which the CUDA device computes (slice D6e1)
+  /// the extras of Gemma 4, which the GPU devices compute (slices D6e1 and
+  // D6e2; those of E2B / E4B since slice 8b)
   DECODER_EXTRAS_GEMMA4 = [dxLayerShapes, dxAttentionScale, dxGeluTanh,
     dxSandwichNorm, dxValueNorm, dxSharedKv, dxEmbedScale, dxLogitSoftcap,
-    dxLayerScalar, dxSecondRope, dxDenseMoe];
+    dxLayerScalar, dxSecondRope, dxDenseMoe, dxKvShare, dxPerLayerInput,
+    dxFfnWidth];
 
 type
 
@@ -888,6 +890,25 @@ type
     /// the layer whose cache layer aLayer reads: itself, or the source of a
     // layer with Spec.KvShare
     function KvLayer(aLayer: PtrInt): PtrInt;
+    /// the widest dense feed-forward block of any layer (FfnWidth)
+    function MaxFfnWidth: PtrInt;
+    /// raise EInferError for a model without per-layer inputs, an id outside
+    // the vocabulary or a row of the per-layer table with a block scale that
+    // is not finite - before anything is computed (a device checks every id
+    // of a Forward before its first chunk)
+    procedure CheckPerLayerRows(aIds: PIntegerArray; aRows: PtrInt);
+    /// the table rows of aIds times sqrt(P), layer by layer, into aDest
+    // ([Layers, aRows, P]) - unchecked: CheckPerLayerRows first; aRow is
+    // scratch of Layers * P floats
+    procedure PerLayerTokens(aIds: PIntegerArray; aRows: PtrInt;
+      aRow, aDest: PSingleArray);
+    /// the projection of the scaled embedding to the per-layer inputs, as
+    // used ([Layers * P, Hidden]; no data without per-layer inputs)
+    property PerLayerProjection: TInferWeight
+      read fPleProj;
+    /// the norm over P of the per-layer inputs (nil without them)
+    property PerLayerNorm: PSingleArray
+      read fPleNorm;
     /// the channels of the convolution of a dmDeltaNet layer: Q, K and V
     // (the rows a device keeps per token of such a layer)
     function LinChannels: PtrInt;
@@ -3203,45 +3224,78 @@ begin
     result := aLayer;
 end;
 
-procedure TDecoderModel.PerLayerRows(aCtx: TDecoderContext; aIds: PIntegerArray;
-  aRows: PtrInt);
+function TDecoderModel.MaxFfnWidth: PtrInt;
+begin
+  result := fMaxFfn;
+end;
+
+// the byte size of a row of the per-layer table: it may hold more values
+// than a 32-bit index reaches (E2B: 2.35 billion), so a row is addressed in
+// bytes
+function PleRowBytes(aModel: TDecoderModel; aSrc: PInferTensor;
+  aWidth: PtrInt): Int64;
+begin
+  if not InferDTypeBytes(aSrc^.DType, aWidth, result) then
+    EInferError.RaiseUtf8('%: per-layer rows of % values as %',
+      [aModel, aWidth, INFER_DTYPE_NAME[aSrc^.DType]]);
+end;
+
+procedure TDecoderModel.CheckPerLayerRows(aIds: PIntegerArray; aRows: PtrInt);
 var
-  t, l, j, p, w, nb: PtrInt;
+  t, w, nb: PtrInt;
+  bytes: Int64;
+begin
+  if fPleSrc = nil then
+    EInferError.RaiseUtf8('%: no per-layer inputs', [self]);
+  // no row address is formed for an id outside the table
+  for t := 0 to aRows - 1 do
+    if (aIds^[t] < 0) or (aIds^[t] >= fConfig.VocabSize) then
+      EInferError.RaiseUtf8('%: token id % outside the vocabulary', [self, aIds^[t]]);
+  // the scales of a row are checked as it is read, not the whole table at
+  // load: that would read all of it from the disk
+  if not (fPleSrc^.DType in INFER_BLOCK_DTYPES) then
+    exit;
+  w := fConfig.Layers * fConfig.PerLayerInput;
+  bytes := PleRowBytes(self, fPleSrc, w);
+  nb := w div INFER_DTYPE_BLOCK[fPleSrc^.DType];
+  for t := 0 to aRows - 1 do
+    CheckScaleBlocks(PAnsiChar(fPleSrc^.Data) + Int64(aIds^[t]) * bytes,
+      fPleSrc^.DType, nb, aIds^[t] * nb, 'the per-layer table', self);
+end;
+
+procedure TDecoderModel.PerLayerTokens(aIds: PIntegerArray; aRows: PtrInt;
+  aRow, aDest: PSingleArray);
+var
+  t, l, j, p, w: PtrInt;
   bytes: Int64;
   scale: single;
-  row: PAnsiChar;
   src, dst: PSingleArray;
 begin
   p := fConfig.PerLayerInput;
   w := fConfig.Layers * p;
-  // the byte size of a row: the table may hold more values than a 32-bit
-  // index reaches (E2B: 2.35 billion), so a row is addressed in bytes
-  if not InferDTypeBytes(fPleSrc^.DType, w, bytes) then
-    EInferError.RaiseUtf8('%: per-layer rows of % values as %',
-      [self, w, INFER_DTYPE_NAME[fPleSrc^.DType]]);
+  bytes := PleRowBytes(self, fPleSrc, w);
   // embed_scale of the table: sqrt(P) in float32
   scale := Sqrt(p);
   for t := 0 to aRows - 1 do
   begin
-    row := PAnsiChar(fPleSrc^.Data) + Int64(aIds^[t]) * bytes;
-    // the scales of a row are checked as it is read, not the whole table at
-    // load: that would read all of it from the disk
-    if fPleSrc^.DType in INFER_BLOCK_DTYPES then
-    begin
-      nb := w div INFER_DTYPE_BLOCK[fPleSrc^.DType];
-      CheckScaleBlocks(row, fPleSrc^.DType, nb, aIds^[t] * nb,
-        'the per-layer table', self);
-    end;
-    InferRowToF32(row, fPleSrc^.DType, 0, w, pointer(aCtx.fPleRow));
+    InferRowToF32(PAnsiChar(fPleSrc^.Data) + Int64(aIds^[t]) * bytes,
+      fPleSrc^.DType, 0, w, aRow);
     // layer by layer: the rows of one layer next to each other
     for l := 0 to fConfig.Layers - 1 do
     begin
-      src := @aCtx.fPleRow[l * p];
-      dst := @aCtx.fPleTok[(l * aRows + t) * p];
+      src := @aRow^[l * p];
+      dst := @aDest^[(l * aRows + t) * p];
       for j := 0 to p - 1 do
         dst^[j] := src^[j] * scale;
     end;
   end;
+end;
+
+procedure TDecoderModel.PerLayerRows(aCtx: TDecoderContext; aIds: PIntegerArray;
+  aRows: PtrInt);
+begin
+  CheckPerLayerRows(aIds, aRows);
+  PerLayerTokens(aIds, aRows, pointer(aCtx.fPleRow), pointer(aCtx.fPleTok));
   MoveFast(aCtx.fX[0], aCtx.fX0[0], aRows * fConfig.Hidden * SizeOf(single));
 end;
 

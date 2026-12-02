@@ -128,6 +128,12 @@ type
     fDevSlotConv, fDevSlotState: array of TInferCuBufferDynArray;
     // Gemma 4 (dfDenseMoe): the router input, the experts' sum
     fDevH2, fDevMoeOut: TInferCuBuffer;
+    // Gemma 4 E2B / E4B: the projection of the embeddings to the per-layer
+    // inputs ([rows, Layers * P]), the inputs ([Layers, rows, P]; uploaded as
+    // the table rows), the gated input of a layer ([rows, P]); a table row
+    // on the host
+    fDevPleProj, fDevPle, fDevPleH: TInferCuBuffer;
+    fPleRow: TSingleDynArray;
     procedure FreeScratch;
     procedure FreeCache;
     procedure FreeStates;
@@ -183,7 +189,7 @@ type
     // Gemma 4: the kernels of heads of up to 512, GeGLU and the layer scalar;
     // the widest query and KV rows and head of all layers, and the rotary
     // factors per row of the second set (Rope2HeadDim / 2, 0 without)
-    fAttention512, fAttention512_16, fGeGlu, fScale: TCuHandle;
+    fAttention512, fAttention512_16, fGeGlu, fScale, fPleInputs: TCuHandle;
     fMaxQw, fMaxKvw, fMaxHeadDim, fHalf2: PtrInt;
     procedure UploadWeights;
     function Vector(v: PSingleArray; aCount: PtrInt): TCuDevicePtr;
@@ -207,6 +213,11 @@ type
     procedure EnqueueGlu(g, u: TCuDevicePtr; aCount: PtrInt);
     /// the dense feed-forward block of layer aLayer: fDevH in, fDevTmp out
     procedure EnqueueDense(aCtx: TQwen3CuContext; aLayer, aRows: PtrInt);
+    /// Gemma 4 E2B / E4B: the per-layer inputs of every layer from fDevX (the
+    // scaled embeddings) and the table rows in fDevPle, into fDevPle
+    procedure EnqueuePerLayerInputs(aCtx: TQwen3CuContext; aRows: PtrInt);
+    /// Gemma 4 E2B / E4B: the per-layer input of layer aLayer gated into fDevX
+    procedure EnqueuePerLayer(aCtx: TQwen3CuContext; aLayer, aRows: PtrInt);
     /// the experts of layer aLayer: the router on aRouterIn, the experts on
     // fDevH, their weighted sum into aOut
     procedure EnqueueMoe(aCtx: TQwen3CuContext; aLayer, aRows: PtrInt;
@@ -435,6 +446,9 @@ begin
   FreeAndNil(fDevCore);
   FreeAndNil(fDevH2);
   FreeAndNil(fDevMoeOut);
+  FreeAndNil(fDevPleProj);
+  FreeAndNil(fDevPle);
+  FreeAndNil(fDevPleH);
   fRows := 0;
 end;
 
@@ -605,6 +619,7 @@ begin
   fAttention512_16 := fOps.Kernel('attention512_16');
   fGeGlu := fOps.Kernel('geglu');
   fScale := fOps.Kernel('scale');
+  fPleInputs := fOps.Kernel('pleinputs');
   fMerge := fOps.Kernel('attnmerge');
   fFill0 := fOps.Kernel('fill0');
   fGather := fOps.Kernel('gatherrows');
@@ -657,7 +672,7 @@ end;
 procedure TQwen3Cuda.UploadWeights;
 var
   c: TQwen3Config;
-  l, qw, kvw, cd, vd, hd: PtrInt;
+  l, qw, kvw, cd, vd, hd, f: PtrInt;
   ly: ^TQwen3Layer;
 
   // a vector that may be absent
@@ -811,9 +826,14 @@ begin
         Matrix(ly^.Q, 2 * qw, c.Hidden)
       else
         Matrix(ly^.Q, qw, c.Hidden);
-      Matrix(ly^.K, kvw, c.Hidden);
-      if not c.Spec[l].KIsV then // K=V: the raw keys are the values
-        Matrix(ly^.V, kvw, c.Hidden);
+      // a layer sharing the cache of an earlier one (Gemma 4 E2B / E4B)
+      // has no K and V
+      if c.Spec[l].KvShare = 0 then
+      begin
+        Matrix(ly^.K, kvw, c.Hidden);
+        if not c.Spec[l].KIsV then // K=V: the raw keys are the values
+          Matrix(ly^.V, kvw, c.Hidden);
+      end;
       Matrix(ly^.O, c.Hidden, qw);
     end;
     if c.Spec[l].Ffn in [dfMoe, dfDenseMoe] then
@@ -833,16 +853,22 @@ begin
     end;
     if c.Spec[l].Ffn in [dfDense, dfDenseMoe] then
     begin
-      Matrix(ly^.Gate, c.Intermediate, c.Hidden);
-      Matrix(ly^.Up, c.Intermediate, c.Hidden);
-      Matrix(ly^.Down, c.Hidden, c.Intermediate);
+      f := fModel.FfnWidth(l); // Gemma 4 E2B: twice as wide in some layers
+      Matrix(ly^.Gate, f, c.Hidden);
+      Matrix(ly^.Up, f, c.Hidden);
+      Matrix(ly^.Down, c.Hidden, f);
     end;
     Vector(ly^.InputNorm, c.Hidden);
     Vector(ly^.PostNorm, c.Hidden);
-    if ly^.QNorm <> nil then
+    // a layer sharing the cache of an earlier one has a q_norm only
+    Maybe(ly^.QNorm, hd);
+    Maybe(ly^.KNorm, hd);
+    // Gemma 4 E2B / E4B: the gate and projection of the per-layer input
+    if c.PerLayerInput > 0 then
     begin
-      Vector(ly^.QNorm, hd);
-      Vector(ly^.KNorm, hd);
+      Matrix(ly^.PleGate, c.PerLayerInput, c.Hidden);
+      Matrix(ly^.PleProj, c.Hidden, c.PerLayerInput);
+      Vector(ly^.PleNorm, c.Hidden);
     end;
     // Gemma 4: the norms around both blocks, those of the dense block beside
     // the experts, the router scale and the expert scales
@@ -875,6 +901,13 @@ begin
       Vector(ly^.ExpertDownBias, c.Experts * c.Hidden);
   end;
   Vector(fModel.FinalNorm, c.Hidden);
+  // the projection of the embeddings to the per-layer inputs of every layer
+  // and their norm (the table stays on the host)
+  if c.PerLayerInput > 0 then
+  begin
+    Matrix(fModel.PerLayerProjection, c.Layers * c.PerLayerInput, c.Hidden);
+    Vector(fModel.PerLayerNorm, c.PerLayerInput);
+  end;
   // a stack without one: the normed state only; with several (CreateStack)
   // every one, picked per pass
   for l := 0 to fModel.HeadCount - 1 do
@@ -964,8 +997,10 @@ begin
     try
       for l := 0 to c.Layers - 1 do
       begin
-        if c.Spec[l].Mixer <> dmAttention then
-          continue; // a DeltaNet layer keeps its state instead
+        // a DeltaNet layer keeps its state instead, a layer sharing the cache
+        // of an earlier one (Gemma 4 E2B / E4B) reads that one
+        if (c.Spec[l].Mixer <> dmAttention) or (c.Spec[l].KvShare > 0) then
+          continue;
         kvw := c.Spec[l].KvHeads * c.Spec[l].HeadDim; // of this layer
         keys[l] := TInferCuBuffer.Create(fCu, Int64(cap) * kvw * es);
         values[l] := TInferCuBuffer.Create(fCu, Int64(cap) * kvw * es);
@@ -1006,11 +1041,19 @@ begin
     NeedDevice(fCu, aCtx.fDevK, Int64(aRows) * MaxPtrInt(fMaxKvw, 1) * 4);
     NeedDevice(fCu, aCtx.fDevV, Int64(aRows) * MaxPtrInt(fMaxKvw, 1) * 4);
     NeedDevice(fCu, aCtx.fDevGate, Int64(aRows) *
-      MaxPtrInt(c.Intermediate, c.ExpertIntermediate) * 4);
+      MaxPtrInt(fModel.MaxFfnWidth, c.ExpertIntermediate) * 4);
     NeedDevice(fCu, aCtx.fDevUp, Int64(aRows) *
-      MaxPtrInt(c.Intermediate, c.ExpertIntermediate) * 4);
+      MaxPtrInt(fModel.MaxFfnWidth, c.ExpertIntermediate) * 4);
     NeedDevice(fCu, aCtx.fDevCos, Int64(aRows) * half * 2 * 4); // cos, then sin
-    SetLength(aCtx.fIn, aRows * (c.Hidden + 2 * half));
+    // and the table rows of the per-layer inputs (Gemma 4 E2B / E4B)
+    SetLength(aCtx.fIn, aRows * (c.Hidden + 2 * half + c.Layers * c.PerLayerInput));
+    if c.PerLayerInput > 0 then
+    begin
+      NeedDevice(fCu, aCtx.fDevPleProj, Int64(aRows) * c.Layers * c.PerLayerInput * 4);
+      NeedDevice(fCu, aCtx.fDevPle, Int64(aRows) * c.Layers * c.PerLayerInput * 4);
+      NeedDevice(fCu, aCtx.fDevPleH, Int64(aRows) * c.PerLayerInput * 4);
+      SetLength(aCtx.fPleRow, c.Layers * c.PerLayerInput);
+    end;
     if dxOutputGate in fModel.Extras then
     begin
       NeedDevice(fCu, aCtx.fDevQg, Int64(aRows) * 2 * MaxPtrInt(fMaxQw, 1) * 4);
@@ -1122,11 +1165,60 @@ var
 begin
   ly := @fModel.Layers[aLayer];
   h := fModel.Config.Hidden;
-  f := fModel.Config.Intermediate;
+  f := fModel.FfnWidth(aLayer); // Gemma 4 E2B: twice as wide in some layers
   fBackend.EnqueueLinear(aCtx.fDevH, aRows, h, ly^.Gate, f, aCtx.fDevGate);
   fBackend.EnqueueLinear(aCtx.fDevH, aRows, h, ly^.Up, f, aCtx.fDevUp);
   EnqueueGlu(aCtx.fDevGate.Ptr, aCtx.fDevUp.Ptr, aRows * f);
   fBackend.EnqueueLinear(aCtx.fDevGate, aRows, f, ly^.Down, h, aCtx.fDevTmp);
+end;
+
+procedure TQwen3Cuda.EnqueuePerLayerInputs(aCtx: TQwen3CuContext; aRows: PtrInt);
+var
+  c: TQwen3Config;
+  pp, pw, pl: TCuDevicePtr;
+  rows, layers, p: cardinal;
+  eps, pscale, iscale: single;
+begin
+  c := fModel.Config;
+  // the projection of every layer at once ([rows, Layers * P]), then per layer
+  // and row: times Hidden^-0.5, normed over P, plus the table rows, times
+  // 1 / sqrt(2) - as TDecoderModel.PerLayerInputs
+  fBackend.EnqueueLinear(aCtx.fDevX, aRows, c.Hidden, fModel.PerLayerProjection,
+    c.Layers * c.PerLayerInput, aCtx.fDevPleProj);
+  pp := aCtx.fDevPleProj.Ptr;
+  pw := Vector(fModel.PerLayerNorm, c.PerLayerInput);
+  pl := aCtx.fDevPle.Ptr;
+  rows := aRows;
+  layers := c.Layers;
+  p := c.PerLayerInput;
+  eps := c.RmsEps;
+  pscale := 1 / Sqrt(c.Hidden);
+  iscale := Sqrt(0.5);
+  fCu.Enqueue(fPleInputs, [@pp, @pw, @pl, @rows, @layers, @p, @eps, @pscale,
+    @iscale], c.Layers, OPS_BLOCK, aRows);
+end;
+
+procedure TQwen3Cuda.EnqueuePerLayer(aCtx: TQwen3CuContext; aLayer, aRows: PtrInt);
+var
+  ly: ^TQwen3Layer;
+  h, p: PtrInt;
+  px, pt: TCuDevicePtr;
+  count: cardinal;
+begin
+  ly := @fModel.Layers[aLayer];
+  h := fModel.Config.Hidden;
+  p := fModel.Config.PerLayerInput;
+  // act(gate x) * the inputs of this layer, projected back, normed, added
+  fBackend.EnqueueLinear(aCtx.fDevX, aRows, h, ly^.PleGate, p, aCtx.fDevPleH);
+  EnqueueGlu(aCtx.fDevPleH.Ptr, aCtx.fDevPle.Ptr +
+    TCuDevicePtr(Int64(aLayer) * aRows * p * 4), aRows * p);
+  fBackend.EnqueueLinear(aCtx.fDevPleH, aRows, p, ly^.PleProj, h, aCtx.fDevTmp);
+  EnqueueNorm(aCtx.fDevTmp, aRows, h, ly^.PleNorm, aCtx.fDevTmp);
+  px := aCtx.fDevX.Ptr;
+  pt := aCtx.fDevTmp.Ptr;
+  count := aRows * h;
+  fCu.Enqueue(fAdd, [@px, @pt, @px, @count], (count + OPS_BLOCK - 1) div OPS_BLOCK,
+    OPS_BLOCK);
 end;
 
 procedure TQwen3Cuda.EnqueueMoe(aCtx: TQwen3CuContext; aLayer, aRows: PtrInt;
@@ -1418,7 +1510,7 @@ procedure TQwen3Cuda.Chunk(aCtx: TQwen3CuContext; aIds: PIntegerArray;
   aNormed: PSingleArray; aHead: PtrInt);
 var
   c: TQwen3Config;
-  n, h, qw, kvw, hd, half, past, l, outRows, most, last, block: PtrInt;
+  n, h, qw, kvw, hd, half, past, l, outRows, most, last, block, w, src: PtrInt;
   plan: TQwen3CuAttnPlan;
   ly: ^TQwen3Layer;
   p: PSingleArray;
@@ -1427,7 +1519,7 @@ var
   rows, heads, kvHeads, headDim, ppast, nsplits, hblock, rblock, count,
     norm, rope, window, rot, vnorm: cardinal;
   eps, ascale, scalar: single;
-  capture, device: boolean;
+  capture, device, share: boolean;
   qkrope, attention, attention512, att: TCuHandle;
 begin
   c := fModel.Config;
@@ -1480,8 +1572,17 @@ begin
   if fHalf2 > 0 then
     fModel.Rotary2(past, n, @p^[n * h + 2 * n * half],
       @p^[n * h + 2 * n * half + n * fHalf2]);
+  // Gemma 4 E2B / E4B: the table rows of the per-layer inputs, layer by layer
+  // (the ids are there: ForwardRows refuses rows without, and has checked
+  // the rows)
+  w := c.Layers * c.PerLayerInput;
+  if w > 0 then
+    fModel.PerLayerTokens(aIds, n, pointer(aCtx.fPleRow),
+      @p^[n * h + 2 * n * (half + fHalf2)]);
   aCtx.fDevX.Upload(0, p, Int64(n) * h * 4);
   aCtx.fDevCos.Upload(0, @p^[n * h], Int64(n) * (half + fHalf2) * 2 * 4);
+  if w > 0 then
+    aCtx.fDevPle.Upload(0, @p^[n * h + 2 * n * (half + fHalf2)], Int64(n) * w * 4);
   // a new sequence: the states of the DeltaNet layers start at 0 (outside a
   // graph: it would replay the fill at every step)
   aCtx.fStateOk := false;
@@ -1518,6 +1619,9 @@ begin
   if capture then
     fCu.CaptureBegin;
   try
+    // the per-layer inputs of every layer, from the embeddings
+    if w > 0 then
+      EnqueuePerLayerInputs(aCtx, n);
     // the input norm of layer 0; every later one comes with the residual of the
     // layer before (addnorm)
     EnqueueNorm(aCtx.fDevX, n, h, fModel.Layers[0].InputNorm, aCtx.fDevH);
@@ -1534,6 +1638,10 @@ begin
         kvw := c.Spec[l].KvHeads * hd;
         headDim := hd;
         kvHeads := c.Spec[l].KvHeads;
+        // Gemma 4 E2B / E4B: a layer sharing the cache of an earlier one has
+        // its queries only, and attends to the keys and values of that layer
+        share := c.Spec[l].KvShare > 0;
+        src := fModel.KvLayer(l);
         // attention block: the projections, per head the norms, rotary positions
         // and the store of k and v into the cache, the attention, the output
         if c.Spec[l].OutputGate then
@@ -1548,10 +1656,11 @@ begin
         end
         else
           fBackend.EnqueueLinear(aCtx.fDevH, n, h, ly^.Q, qw, aCtx.fDevQ, ly^.QBias);
-        fBackend.EnqueueLinear(aCtx.fDevH, n, h, ly^.K, kvw, aCtx.fDevK, ly^.KBias);
+        if not share then
+          fBackend.EnqueueLinear(aCtx.fDevH, n, h, ly^.K, kvw, aCtx.fDevK, ly^.KBias);
         // K=V (Gemma 4): the raw keys are the values, read before qkrope
-        // norms the keys (it only reads k)
-        if c.Spec[l].KIsV then
+        // norms the keys (it only reads k); a shared layer: not read at all
+        if c.Spec[l].KIsV or share then
           pv := pk
         else
         begin
@@ -1586,19 +1695,25 @@ begin
         pqn := 0;
         pkn := 0;
         if ly^.QNorm <> nil then
-        begin
           pqn := Vector(ly^.QNorm, hd);
+        if ly^.KNorm <> nil then // none in a shared layer
           pkn := Vector(ly^.KNorm, hd);
-        end;
-        pkc := aCtx.fDevKeys[l].Ptr;
-        pvc := aCtx.fDevValues[l].Ptr;
+        pkc := aCtx.fDevKeys[src].Ptr;
+        pvc := aCtx.fDevValues[src].Ptr;
         // the attention sinks of gpt-oss, 0 without
         psk := 0;
         if ly^.Sinks <> nil then
           psk := Vector(ly^.Sinks, c.Heads);
-        fCu.Enqueue(qkrope, [@pq, @pk, @pv, @pqn, @pkn, @prs, @pkc, @pvc, @rows,
-          @heads, @kvHeads, @headDim, @ppast, @eps, @norm, @rope, @rot, @vnorm],
-          c.Heads + c.Spec[l].KvHeads, OPS_BLOCK, n);
+        // the blocks of the KV heads store into the cache: none in a shared
+        // layer (a block works on its head alone)
+        if share then
+          fCu.Enqueue(qkrope, [@pq, @pk, @pv, @pqn, @pkn, @prs, @pkc, @pvc, @rows,
+            @heads, @kvHeads, @headDim, @ppast, @eps, @norm, @rope, @rot, @vnorm],
+            c.Heads, OPS_BLOCK, n)
+        else
+          fCu.Enqueue(qkrope, [@pq, @pk, @pv, @pqn, @pkn, @prs, @pkc, @pvc, @rows,
+            @heads, @kvHeads, @headDim, @ppast, @eps, @norm, @rope, @rot, @vnorm],
+            c.Heads + c.Spec[l].KvHeads, OPS_BLOCK, n);
         att := attention;
         if hd > 256 then
           att := attention512;
@@ -1667,9 +1782,10 @@ begin
       if (c.SandwichNorm and (c.Spec[l].Ffn = dfDense)) or
          (c.Spec[l].Ffn = dfDenseMoe) then
         EnqueueNorm(aCtx.fDevTmp, n, h, ly^.FfnNorm, aCtx.fDevTmp);
-      // the residual, and the input norm of the next layer - Gemma 4 scales
-      // the whole state by the layer scalar in between
-      if (l < c.Layers - 1) and (ly^.Scalar = nil) then
+      // the residual, and the input norm of the next layer - Gemma 4 gates
+      // the per-layer input in, then scales the whole state by the layer
+      // scalar in between
+      if (l < c.Layers - 1) and (ly^.Scalar = nil) and (w = 0) then
         EnqueueAddNorm(aCtx.fDevX, aCtx.fDevTmp, n, h, fModel.Layers[l + 1].InputNorm,
           aCtx.fDevH)
       else
@@ -1679,14 +1795,16 @@ begin
         count := n * h;
         fCu.Enqueue(fAdd, [@px, @pt, @px, @count],
           (count + OPS_BLOCK - 1) div OPS_BLOCK, OPS_BLOCK);
+        if w > 0 then
+          EnqueuePerLayer(aCtx, l, n);
         if ly^.Scalar <> nil then
         begin
           scalar := ly^.Scalar^[0];
           fCu.Enqueue(fScale, [@px, @count, @scalar],
             (count + OPS_BLOCK - 1) div OPS_BLOCK, OPS_BLOCK);
-          if l < c.Layers - 1 then
-            EnqueueNorm(aCtx.fDevX, n, h, fModel.Layers[l + 1].InputNorm, aCtx.fDevH);
         end;
+        if (l < c.Layers - 1) and ((ly^.Scalar <> nil) or (w > 0)) then
+          EnqueueNorm(aCtx.fDevX, n, h, fModel.Layers[l + 1].InputNorm, aCtx.fDevH);
       end;
     end;
     last := 0;
@@ -1763,6 +1881,15 @@ begin
       if (aIds^[i] < 0) or (aIds^[i] >= vocab) then
         EInferError.RaiseUtf8('%.Forward: token id % outside the vocabulary',
           [self, aIds^[i]]);
+  // Gemma 4 E2B / E4B: the per-layer inputs are looked up by id, and every
+  // row of this Forward is checked before its first chunk changes the cache
+  if fModel.Config.PerLayerInput > 0 then
+  begin
+    if aIds = nil then
+      EInferError.RaiseUtf8('%.ForwardEmbeds: the per-layer inputs need the ' +
+        'token ids', [self]);
+    fModel.CheckPerLayerRows(aIds, aCount);
+  end;
   // an undone recurrent state refused, a part noted that a fresh pass would
   // not make (as TDecoderModel.Forward)
   ctx.CheckPart(aIds, aCount);

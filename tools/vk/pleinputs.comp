@@ -1,0 +1,50 @@
+// LandrixAI - the per-layer inputs of Gemma 4 E2B/E4B (slice 8b;
+// TDecoderModel.PerLayerInputs of every layer in one dispatch): per layer l
+// (work group x) and token r (work group y) over P values
+//   a = proj[r, l * P + c] * pscale
+//   ple[l, r, c] = (w[c] * (a / sqrt(mean(a^2) + eps)) + ple[l, r, c]) * iscale
+// - ple holds the table rows (times sqrt(P)) layer by layer on entry, the
+//   inputs on exit; each value is read and written by its own invocation
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer BufP { float proj[]; };
+layout(std430, binding = 1) readonly buffer BufW { float w[]; };
+layout(std430, binding = 2) buffer BufO { float ple[]; };
+
+layout(push_constant) uniform Push {
+  uint rows, layers, p;
+  float eps, pscale, iscale;
+} q;
+
+shared float partial[128];
+
+void main()
+{
+  uint t = gl_LocalInvocationID.x;
+  uint l = gl_WorkGroupID.x;
+  uint r = gl_WorkGroupID.y;
+  uint src = (r * q.layers + l) * q.p;
+  uint dst = (l * q.rows + r) * q.p;
+  float s = 0.0;
+  for (uint c = t; c < q.p; c += 128u)
+  {
+    float a = proj[src + c] * q.pscale;
+    s += a * a;
+  }
+  partial[t] = s;
+  barrier();
+  for (uint h = 64u; h > 0u; h >>= 1)
+  {
+    if (t < h)
+      partial[t] += partial[t + h];
+    barrier();
+  }
+  float inv = inversesqrt(partial[0] / float(q.p) + q.eps);
+  for (uint c = t; c < q.p; c += 128u)
+  {
+    float a = proj[src + c] * q.pscale;
+    ple[dst + c] = (w[c] * (a * inv) + ple[dst + c]) * q.iscale;
+  }
+}

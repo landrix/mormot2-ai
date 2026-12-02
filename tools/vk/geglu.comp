@@ -2,6 +2,8 @@
 // (phase D slice D6e2; TInferCpuBackend.GeluTanhGlu in float)
 // - the argument of tanh clamped to +-20, where the CPU takes +-1 (and a
 //   tanh built from exp would overflow to inf / inf on some drivers)
+// - u read from the value off on: the per-layer inputs of one layer of Gemma 4
+//   E2B/E4B (slice 8b), a slice of a buffer of every layer
 #version 450
 
 layout(local_size_x = 128) in;
@@ -9,7 +11,7 @@ layout(local_size_x = 128) in;
 layout(std430, binding = 0) buffer BufG { float g[]; };
 layout(std430, binding = 1) readonly buffer BufU { float u[]; };
 
-layout(push_constant) uniform Push { uint n; } p;
+layout(push_constant) uniform Push { uint n, off; } p;
 
 void main()
 {
@@ -18,6 +20,6 @@ void main()
   {
     float a = g[i];
     float t = tanh(clamp(0.7978845608028654 * (a + 0.044715 * a * a * a), -20.0, 20.0));
-    g[i] = (0.5 * a * (1.0 + t)) * u[i];
+    g[i] = (0.5 * a * (1.0 + t)) * u[p.off + i];
   }
 }
