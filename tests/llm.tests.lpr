@@ -22,7 +22,8 @@ uses
   test.llm.rag,
   test.llm.rag.tool,
   test.llm.vectorstore.native,
-  test.llm.governor;
+  test.llm.governor,
+  test.net.asyncstream;
 
 type
   TLlmTests = class(TSynTestsLogged)
@@ -42,7 +43,8 @@ begin
     TTestLlmRag,
     TTestLlmRagTool,
     TTestVectorStoreNative,
-    TTestLoadGovernor
+    TTestLoadGovernor,
+    TTestAsyncStream
   ]);
 end;
 

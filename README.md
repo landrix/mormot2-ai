@@ -492,6 +492,14 @@ API key. It checks request construction (system hoisting, `input_schema`, tool r
 response parsing (text/tool/usage, stop-reason mapping) and SSE decoding against canned
 payloads, and runs as part of the suite.
 
+The server side of a stream is covered too: `tests/test.net.asyncstream.pas` checks mORMot's
+chunked async responses (`THttpAsyncServer.AsyncResponseStart/Chunk/End/Pending`), which a
+gateway needs to relay an LLM stream as SSE. It is also part of the LLM suite and covers
+incremental delivery, a stream that holds no worker thread, backpressure, client disconnect,
+abort and HTTP/1.0. Two Linux timings are only measured, not asserted, until the upstream
+answer (see the comments in the unit): `AsyncResponseEnd` blocks while the client has unread
+data, and a start attempted inside `Request()` is answered with `acrClosed`.
+
 **Native libraries are handled defensively.** `sqlite-vec` and `lembed` are external
 `.so`/`.dll` files; the suite must catch the dynamic load and **skip cleanly** when they are
 missing, never crash (see the env-gated `VectorStoreKeyedOps` test). That constraint goes
