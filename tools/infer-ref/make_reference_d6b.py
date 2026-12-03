@@ -7,19 +7,25 @@ Targets (none by default - each needs its model, tens of GB; name them):
   gemma4-31b       tests/data/infer-ref/gemma4-31b: google/gemma-4-31B-it
   gemma4-12b       tests/data/infer-ref/gemma4-12b: google/gemma-4-12B-it (model_type
                    gemma4_unified - the text model is a dense Gemma 4)
+  gemma4-e2b       tests/data/infer-ref/gemma4-e2b: google/gemma-4-E2B-it (per-layer
+                   inputs, shared KV, the double wide MLP - slice 8c)
+  gemma4-e4b       tests/data/infer-ref/gemma4-e4b: google/gemma-4-E4B-it (per-layer
+                   inputs, shared KV)
   upcast-check     no dataset: tiny-gemma4 (both folders) loaded in float32 and loaded in
                    BF16 with upcast_gemma give the same bits - the experts included
 
 Per case: the ids, the logits of the last position, the row of the last position of
-every state and a greedy continuation, as make_reference_d7.py writes them for Qwen3.5.
+every state and a greedy continuation, as make_reference_d7.py writes them for Qwen3.5;
+for E2B / E4B also the per-layer inputs of the last position (last.ple, [layers * P]).
 A model is loaded in BF16 and every matrix (Linear, the embedding, the experts) taken to
 float32 only inside its product (upcast_gemma): the arithmetic of a float32 load in half
 the RAM. LAI_GEMMA_F32=1 loads it in float32 instead and writes <dataset>-f32 - to check
 the upcast path on a real checkpoint (the 12B: 48 GB in float32).
 
-The folders: $LAI_GEMMA4_26B_DIR, $LAI_GEMMA4_31B_DIR, $LAI_GEMMA4_12B_DIR, by default
-vendor/models/gemma-4-26B-A4B-it, gemma-4-31B-it, gemma-4-12B-it (nothing is
-downloaded; the pinned hashes are checked). Same environment and format as
+The folders: $LAI_GEMMA4_26B_DIR, $LAI_GEMMA4_31B_DIR, $LAI_GEMMA4_12B_DIR,
+$LAI_GEMMA4_E2B_DIR, $LAI_GEMMA4_E4B_DIR, by default vendor/models/gemma-4-26B-A4B-it,
+gemma-4-31B-it, gemma-4-12B-it, gemma-4-E2B-it, gemma-4-E4B-it (nothing is downloaded;
+the pinned hashes are checked). Same environment and format as
 make_reference.py; LAI_THREADS sets the torch threads (default 1; the datasets were
 made with 16 - the 12B gives the same bits in both load paths with them).
 """
@@ -71,6 +77,28 @@ MODELS = {
                 "5a84cb313260ac447237b890387116dfa8682e49a6b44bc585ae8353abbff18d",
             "tokenizer.json":
                 "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+        },
+    },
+    "gemma4-e2b": {
+        "id": "google/gemma-4-E2B-it",
+        "revision": "4adf15748de9e1a0097b6274cee9c15836c41c37",
+        "env": "LAI_GEMMA4_E2B_DIR", "folder": "gemma-4-E2B-it",
+        "sha256": {
+            "model.safetensors":
+                "2db5482b20d746879bb3ef79b5203e9075a2e2b98f54ec7c2f281c1477ddc550",
+            "tokenizer.json":
+                "ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2",
+        },
+    },
+    "gemma4-e4b": {
+        "id": "google/gemma-4-E4B-it",
+        "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+        "env": "LAI_GEMMA4_E4B_DIR", "folder": "gemma-4-E4B-it",
+        "sha256": {
+            "model.safetensors":
+                "cfbd3d2f1cd71bd471c37fe2bf8546d5028d41e5736f64e1ca6c6b8893125503",
+            "tokenizer.json":
+                "91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc",
         },
     },
 }
@@ -291,12 +319,30 @@ def gemma_real(dataset):
             if getattr(layer, "router", None) is not None:
                 hooks.append(layer.router.register_forward_hook(route))
         hooks.append(inner.norm.register_forward_hook(keep("norm")))
+        # E2B / E4B: the per-layer inputs [1, n, layers, P] as
+        # project_per_layer_inputs returns them (a method, no module: wrapped for
+        # the call, as make_reference_d6.py does)
+        project = None
+        if inner.config.hidden_size_per_layer_input:
+            project = inner.project_per_layer_inputs
+
+            def wrapped(*args, **kwargs):
+                r = project(*args, **kwargs)
+                if r.dtype != torch.float32:
+                    raise ValueError(f"ple: {r.dtype}")
+                taken["ple"] = r[0, -1].detach().float().reshape(-1).clone()
+                return r
+            inner.project_per_layer_inputs = wrapped
         try:
             with torch.no_grad():
                 out = model(input_ids=x, use_cache=False)
         finally:
             for h in hooks:
                 h.remove()
+            if project is not None:
+                del inner.project_per_layer_inputs
+        if project is not None and "ple" not in taken:
+            raise ValueError("no per-layer inputs taken")
         if out.logits.dtype != torch.float32:
             raise ValueError(f"logits: {out.logits.dtype}")
         logits = out.logits[0, -1].float().numpy()
@@ -332,7 +378,9 @@ def gemma_real(dataset):
                 "none), case 3 the chat template "
                 "with the generation prompt and enable_thinking false), logits_last (after "
                 "the soft cap), last.embed / last.layerNN / last.norm: the row of the last "
-                "position, for a model with experts route_ids / route_weights (the choice of its router in every layer for every token of the prompt), greedy up to 24 tokens with the cache (eos: <turn|> and the "
+                "position, for E2B / E4B last.ple: the per-layer inputs of the last "
+                "position [layers * P] (after the projection, the norm, the table and the "
+                "scale 2^-0.5), for a model with experts route_ids / route_weights (the choice of its router in every layer for every token of the prompt), greedy up to 24 tokens with the cache (eos: <turn|> and the "
                 "eos_token_id of text_config) and the top-2 margin per step",
         "model": {"id": m["id"], "revision": m["revision"], "sha256": m["sha256"],
                   "files": files},
@@ -345,18 +393,32 @@ def gemma_real(dataset):
 
 
 def upcast_check():
-    """tiny-gemma4 (experts) and its dense folder: float32 load and BF16 load with
-    upcast_gemma give the same logits and states, bit for bit"""
-    for sub in ["tiny-gemma4", os.path.join("tiny-gemma4", "dense")]:
+    """tiny-gemma4 (experts), its dense folder and the per-layer input folders ple and
+    ple32 (E2B and E4B in small): float32 load and BF16 load with upcast_gemma give the
+    same logits and states, bit for bit"""
+    for sub in ["tiny-gemma4", os.path.join("tiny-gemma4", "dense"),
+                os.path.join("tiny-gemma4", "ple"), os.path.join("tiny-gemma4", "ple32")]:
         folder = os.path.join(mr.OUT, sub)
         a, _ = load(folder, True)
         b, experts = load(folder, False)
         ids = torch.tensor([[2, 5, 9, 17, 33, 41, 60, 7, 3, 88, 12]])
+        ple = []
+        for m in (a, b):
+            # the per-layer inputs as they leave project_per_layer_inputs (ple*)
+            inner = text_model(m)
+            if inner.config.hidden_size_per_layer_input:
+                def wrapped(*args, _f=inner.project_per_layer_inputs, **kwargs):
+                    r = _f(*args, **kwargs)
+                    ple.append(r.detach().clone())
+                    return r
+                inner.project_per_layer_inputs = wrapped
         with torch.no_grad():
             la = a(input_ids=ids, use_cache=False, output_hidden_states=True)
             lb = b(input_ids=ids, use_cache=False, output_hidden_states=True)
         same = torch.equal(la.logits, lb.logits) and all(
             torch.equal(x, y) for x, y in zip(la.hidden_states, lb.hidden_states))
+        if ple:
+            same = same and len(ple) == 2 and torch.equal(ple[0], ple[1])
         print(f"{sub}: {experts} expert blocks, {'SAME-BITS' if same else 'DIFFERENT'}"
               f" (max {float((la.logits - lb.logits).abs().max()):.3g})", flush=True)
         if not same:
@@ -366,6 +428,8 @@ def upcast_check():
 TARGETS = {"gemma4-26b-a4b": lambda: gemma_real("gemma4-26b-a4b"),
            "gemma4-31b": lambda: gemma_real("gemma4-31b"),
            "gemma4-12b": lambda: gemma_real("gemma4-12b"),
+           "gemma4-e2b": lambda: gemma_real("gemma4-e2b"),
+           "gemma4-e4b": lambda: gemma_real("gemma4-e4b"),
            "upcast-check": upcast_check}
 
 if __name__ == "__main__":

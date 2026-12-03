@@ -183,6 +183,15 @@ type
     // a branch behind the window; a bad table row refused before the first
     // chunk, ForwardEmbeds refused
     procedure Gemma4PerLayerMatchesCpu;
+    /// slice 8c2: the shared tail of Gemma 4 E2B / E4B (tiny-gemma4 ple, ple32,
+    // ple-k) for the last row alone - against every row's logits on the
+    // device and the CPU, over chunks across the window, a chunk for the
+    // cache alone (the tail not run), decode steps after (the same bits)
+    procedure Gemma4SharedTail;
+    /// slice 8c2: the normed last row (aNormed) through the shared tail -
+    // tiny-gemma4 without per-layer inputs, two shared layers, embedding rows
+    // over chunks: against all rows, without the head, and the CPU
+    procedure Gemma4SharedTailEmbeds;
     /// D6e1: Gemma 4 12B and 26B-A4B (Q8_0 GGUF) on the device against
     // transformers (the references of D6b), the 12B through TNativeLlmClient
     // on the device
@@ -4903,6 +4912,280 @@ begin
   end;
 end;
 
+procedure TTestInferCuda.Gemma4SharedTail;
+const
+  LEN = 60;
+  SUBS: array[0..4] of RawUtf8 = ('ple', 'ple', 'ple32', 'ple-k', 'ple');
+  NAMES: array[0..4] of RawUtf8 = ('ple', 'ple KvF16', 'ple32', 'ple-k',
+    'ple split keys');
+  CHUNKS: array[0..2] of array[0..3] of integer = (
+    (100, 100, 100, 100), (3, 9, 1, 20), (13, 2, 13, 2));
+  /// the last row through the tail alone against the same row of all rows:
+  // other kernels for one row - measured up to 6.0e-7 (RTX 5090)
+  TAILTOL = 1e-5;
+  /// against the CPU (its tail for the last row alone too, a cache of
+  // floats): of single rows, a cache of half floats measured up to 0.018
+  // (RTX 5090; the device without the tail as far off)
+  TOL: array[boolean] of double = (1e-4, 3e-2);
+var
+  dir: TFileName;
+  gpu: TInferCudaBackend;
+  ref: TInferCpuFastBackend;
+  model: TDecoderModel;
+  dev: TQwen3Cuda;
+  ctx: array[0..2] of TQwen3Context;
+  cpu: TQwen3Context;
+  seq: TIntegerDynArray;
+  wide, one, two, cl: TSingleDynArray;
+  step: array[0..2] of TSingleDynArray;
+  k, c, i, j, p, v, chunk: PtrInt;
+  seed: cardinal;
+  worst, worstCpu, e: double;
+  same, rows: boolean;
+  id: integer;
+begin
+  if not HasDevice then
+    exit;
+  dir := FindInferRefDir('tiny-gemma4');
+  if CheckFailed(dir <> '', 'tiny-gemma4 found') then
+    exit;
+  for k := 0 to high(SUBS) do
+  begin
+    gpu := TInferCudaBackend.Create;
+    ref := TInferCpuFastBackend.Create;
+    model := nil;
+    dev := nil;
+    cpu := nil;
+    FillCharFast(ctx, SizeOf(ctx), 0);
+    try
+      model := NewDecoderModel(MakePath([dir, SUBS[k]]), ref);
+      dev := TQwen3Cuda.Create(model, gpu);
+      dev.KvF16 := k = 1;
+      // more key ranges in the tail than in any layer before it: few groups
+      // (the rows of the front share them), short ranges, no decode kernel -
+      // fPart sized for the row of the tail, not the rows of the chunk
+      if k = 4 then
+      begin
+        dev.UseDecodeAttention := false;
+        dev.SplitKeys := 4;
+        dev.SplitGroups := 4;
+      end;
+      v := model.Config.VocabSize;
+      SetLength(seq, LEN);
+      seed := 71 + k;
+      for i := 0 to LEN - 1 do
+      begin
+        seed := seed * 1103515245 + 12345;
+        seq[i] := 3 + PtrInt(seed shr 16) mod (v - 4);
+      end;
+      SetLength(one, v);
+      SetLength(two, v);
+      SetLength(cl, v);
+      for c := 0 to high(CHUNKS) do
+      begin
+        // 0: every row's logits (the whole tail), 1: the last row's (the
+        // tail for it alone), 2: none but in the last chunk (no tail before)
+        for j := 0 to 2 do
+        begin
+          FreeAndNil(ctx[j]);
+          ctx[j] := dev.NewContext;
+        end;
+        FreeAndNil(cpu);
+        cpu := model.NewContext;
+        worst := 0;
+        worstCpu := 0;
+        same := true;
+        rows := true;
+        p := 0;
+        i := 0;
+        while p < LEN do
+        begin
+          chunk := MinPtrInt(CHUNKS[c][i and 3], LEN - p);
+          inc(i);
+          SetLength(wide, chunk * v);
+          dev.Forward(ctx[0], @seq[p], chunk, pointer(wide), true);
+          dev.Forward(ctx[1], @seq[p], chunk, pointer(one));
+          model.Forward(cpu, @seq[p], chunk, pointer(cl));
+          if p + chunk < LEN then
+            dev.Forward(ctx[2], @seq[p], chunk, nil)
+          else
+          begin
+            dev.Forward(ctx[2], @seq[p], chunk, pointer(two));
+            same := same and CompareMem(pointer(two), pointer(one), v * 4);
+          end;
+          e := RelError(pointer(one), @wide[(chunk - 1) * v], v);
+          if e > worst then
+            worst := e;
+          e := RelError(pointer(one), pointer(cl), v);
+          if e > worstCpu then
+            worstCpu := e;
+          // a chunk of one row is a decode step: nothing to leave out
+          if chunk > 1 then
+            rows := rows and (ctx[0].TailRows = chunk) and (ctx[1].TailRows = 1) and
+              ((ctx[2].TailRows = 0) = (p + chunk < LEN));
+          inc(p, chunk);
+        end;
+        AddConsole(FormatString('Gemma 4 % chunks of %: tail % CPU %',
+          [NAMES[k], CHUNKS[c][0], worst, worstCpu]));
+        CheckUtf8(worst <= TAILTOL, 'Gemma 4 % chunks of %: the last row as of ' +
+          'every row: relative error %', [NAMES[k], CHUNKS[c][0], worst]);
+        CheckUtf8(worstCpu <= TOL[dev.KvF16], 'Gemma 4 % chunks of %: against ' +
+          'the CPU: relative error %', [NAMES[k], CHUNKS[c][0], worstCpu]);
+        CheckUtf8(same, 'Gemma 4 % chunks of %: the tail skipped before',
+          [NAMES[k], CHUNKS[c][0]]);
+        CheckUtf8(rows, 'Gemma 4 % chunks of %: the rows of the tail',
+          [NAMES[k], CHUNKS[c][0]]);
+        // the caches alike: three decode steps on each, the same bits
+        for j := 0 to 2 do
+          SetLength(step[j], 3 * v);
+        for i := 0 to 2 do
+        begin
+          id := 3 + i * 11;
+          for j := 0 to 2 do
+            dev.Forward(ctx[j], @id, 1, @step[j][i * v]);
+        end;
+        CheckUtf8(CompareMem(pointer(step[1]), pointer(step[0]), 3 * v * 4) and
+          CompareMem(pointer(step[2]), pointer(step[0]), 3 * v * 4),
+          'Gemma 4 % chunks of %: the caches alike', [NAMES[k], CHUNKS[c][0]]);
+      end;
+    finally
+      cpu.Free;
+      for j := 0 to 2 do
+        ctx[j].Free;
+      dev.Free;
+      model.Free;
+      ref.Free;
+      gpu.Free;
+    end;
+  end;
+end;
+
+procedure TTestInferCuda.Gemma4SharedTailEmbeds;
+const
+  LEN = 40;
+  CHUNKS: array[0..3] of integer = (3, 9, 1, 20);
+  /// the last row through the tail alone against the same row of all rows
+  // (as Gemma4SharedTail)
+  TAILTOL = 1e-5;
+  /// against the CPU, a cache of floats (as Gemma4SharedTail)
+  TOL = 1e-4;
+var
+  dir: TFileName;
+  gpu: TInferCudaBackend;
+  ref: TInferCpuFastBackend;
+  model: TDecoderModel;
+  dev: TQwen3Cuda;
+  ctx: array[0..2] of TQwen3Context;
+  cpu: TDecoderContext;
+  emb, wide, one: TSingleDynArray;
+  normed: array[0..3] of TSingleDynArray;
+  h, v, i, j, p, chunk: PtrInt;
+  worst, worstCpu, e: double;
+  same, rows: boolean;
+  tape: TDecoderRouteTape;
+begin
+  if not HasDevice then
+    exit;
+  dir := TinyGemma4SharedCopy(2);
+  if CheckFailed(dir <> '', 'tiny-gemma4 found') then
+    exit;
+  gpu := nil;
+  ref := nil;
+  model := nil;
+  dev := nil;
+  cpu := nil;
+  FillCharFast(ctx, SizeOf(ctx), 0);
+  try
+    gpu := TInferCudaBackend.Create;
+    ref := TInferCpuFastBackend.Create;
+    model := NewDecoderModel(dir, ref);
+    CheckEqual(model.SharedTail, model.Config.Layers - 2, 'the shared tail');
+    CheckEqual(model.Config.PerLayerInput, 0, 'no per-layer inputs');
+    dev := TQwen3Cuda.Create(model, gpu);
+    dev.KvF16 := false;
+    h := model.Config.Hidden;
+    v := model.Config.VocabSize;
+    Fill(emb, LEN * h, 97, 1);
+    for j := 0 to 2 do
+      ctx[j] := dev.NewDeviceContext;
+    cpu := model.NewContext;
+    for j := 0 to 3 do
+      SetLength(normed[j], h);
+    SetLength(one, v);
+    worst := 0;
+    worstCpu := 0;
+    same := true;
+    rows := true;
+    p := 0;
+    i := 0;
+    while p < LEN do
+    begin
+      chunk := MinPtrInt(CHUNKS[i and 3], LEN - p);
+      inc(i);
+      SetLength(wide, chunk * v);
+      // 0: every row (the whole tail), 1: the last row's logits and normed
+      // row (the tail for it alone), 2: the normed row alone (no head)
+      dev.ForwardEmbeds(ctx[0], @emb[p * h], chunk, pointer(wide), true,
+        pointer(normed[0]));
+      dev.ForwardEmbeds(ctx[1], @emb[p * h], chunk, pointer(one), false,
+        pointer(normed[1]));
+      dev.ForwardEmbeds(ctx[2], @emb[p * h], chunk, nil, false, pointer(normed[2]));
+      model.ForwardEmbeds(cpu, @emb[p * h], chunk, nil, false, nil,
+        pointer(normed[3]));
+      same := same and CompareMem(pointer(normed[2]), pointer(normed[1]), h * 4);
+      e := RelError(pointer(normed[1]), pointer(normed[0]), h);
+      if e > worst then
+        worst := e;
+      e := RelError(pointer(normed[1]), pointer(normed[3]), h);
+      if e > worstCpu then
+        worstCpu := e;
+      if chunk > 1 then
+        rows := rows and (ctx[0].TailRows = chunk) and (ctx[1].TailRows = 1) and
+          (ctx[2].TailRows = 1) and (cpu.TailRows = 1);
+      inc(p, chunk);
+    end;
+    AddConsole(FormatString('Gemma 4 normed rows: tail % CPU %', [worst, worstCpu]));
+    CheckUtf8(worst <= TAILTOL, 'the normed row as of every row: relative ' +
+      'error %', [worst]);
+    CheckUtf8(worstCpu <= TOL, 'the normed row against the CPU: relative ' +
+      'error %', [worstCpu]);
+    Check(same, 'the normed row without the head');
+    Check(rows, 'the rows of the tail');
+    // a RouteTape follows every row: the CPU's choice of three rows in every
+    // layer replayed on the device - all of it taken, the tail not pruned
+    FreeAndNil(cpu);
+    cpu := model.NewContext;
+    FreeAndNil(ctx[0]);
+    ctx[0] := dev.NewDeviceContext;
+    SetLength(wide, v);
+    tape := TDecoderRouteTape.Create;
+    try
+      model.RouteTape := tape;
+      tape.Mode := drmRecord;
+      model.ForwardEmbeds(cpu, pointer(emb), 3, pointer(wide));
+      CheckEqual(tape.Pending, 3 * model.Config.Layers, 'recorded on the CPU');
+      tape.Mode := drmReplay;
+      dev.ForwardEmbeds(ctx[0], pointer(emb), 3, pointer(one));
+      CheckUtf8((tape.Pending = 0) and (ctx[0].TailRows = 3), 'a route tape: ' +
+        '% left, tail %', [tape.Pending, ctx[0].TailRows]);
+      e := RelError(pointer(one), pointer(wide), v);
+      CheckUtf8(e <= TOL, 'a route tape against the CPU: relative error %', [e]);
+    finally
+      model.RouteTape := nil;
+      tape.Free;
+    end;
+  finally
+    cpu.Free;
+    for j := 0 to 2 do
+      ctx[j].Free;
+    dev.Free;
+    model.Free;
+    ref.Free;
+    gpu.Free;
+    Check(TinyGemma4SharedDelete(dir), 'the temporary copy deleted');
+  end;
+end;
+
 procedure TTestInferCuda.Gemma4PerLayerMatchesCpu;
 const
   PROMPT = 300; // more than one chunk of the device forward pass (256)
@@ -5221,10 +5504,16 @@ end;
 
 procedure TTestInferCuda.Gemma4OnDevice;
 const
-  FILES: array[0..2] of RawUtf8 = ('gemma-4-12b-it-q8_0.gguf',
-    'gemma-4-26b-a4b-it-q8_0.gguf', 'gemma-4-12b-it-q4_0.gguf');
-  DATASETS: array[0..2] of RawUtf8 = ('gemma4-12b', 'gemma4-26b-a4b',
-    'gemma4-12b');
+  FILES: array[0..6] of RawUtf8 = ('gemma-4-12b-it-q8_0.gguf',
+    'gemma-4-26b-a4b-it-q8_0.gguf', 'gemma-4-12b-it-q4_0.gguf',
+    'gemma-4-e2b-it-q8_0.gguf', 'gemma-4-e4b-it-q8_0.gguf',
+    'gemma-4-e2b-it-q4_0.gguf', 'gemma-4-e4b-it-q4_0.gguf');
+  DATASETS: array[0..6] of RawUtf8 = ('gemma4-12b', 'gemma4-26b-a4b',
+    'gemma4-12b', 'gemma4-e2b', 'gemma4-e4b', 'gemma4-e2b', 'gemma4-e4b');
+  // the Q4_0 files: the QAT checkpoints (other weights than the reference)
+  FROMQAT: array[0..6] of boolean = (false, false, true, false, false, true, true);
+  // through TNativeLlmClient too (not the 26B-A4B: the CPU test has it)
+  VIACLIENT: array[0..6] of boolean = (true, false, true, true, false, true, true);
   // the bounds of the raw text case 0 of the CPU from the same file (D6d):
   // 12B logits cosine 0.9854 and max 6.9, 26B-A4B 0.9953 - the other cases
   // closer; the reference was float32 transformers, the device computes in
@@ -5232,8 +5521,11 @@ const
   // weights than the reference) against the CPU on the same file, which
   // quantizes the activations to Q8_0: cosine 0.9927 and max 3.57 at worst
   // (case 2, RTX 5090, CUDA and Vulkan alike)
-  COS: array[0..2] of double = (0.98, 0.99, 0.99);
-  MAXABS: array[0..2] of double = (8, 12, 5);
+  // E2B / E4B (8c), measured 2026-12-03 on the RTX 5090 (CUDA and Vulkan
+  // alike): Q8_0 against the reference cosine 0.99995 / 0.99983, max 0.84 /
+  // 0.81; Q4_0 (QAT) against the CPU 0.99877 / 0.99967, max 1.26 / 0.81
+  COS: array[0..6] of double = (0.98, 0.99, 0.99, 0.9995, 0.999, 0.995, 0.998);
+  MAXABS: array[0..6] of double = (8, 12, 5, 2, 2, 3, 2.5);
 var
   fn, refdir: TFileName;
   gpu: TInferCudaBackend;
@@ -5280,7 +5572,7 @@ begin
           [FILES[f], fCu.DeviceName, timer.Stop, dev.DeviceRoutable]));
         CheckUtf8(dev.DeviceRoutable = (model.Config.Experts > 0),
           '% routed on the device', [FILES[f]]);
-        if f = 2 then
+        if FROMQAT[f] then
           // QAT: other weights than the float32 reference - against the CPU
           CheckDeviceAgainstCpu(self, model, dev, ref, FormatUtf8('% on the device',
             [FILES[f]]), COS[f], MAXABS[f])
@@ -5296,8 +5588,8 @@ begin
       finally
         ref.Free;
       end;
-      // the 12B through TNativeLlmClient on the device, from Q8_0 and Q4_0
-      if f <> 1 then
+      // the 12B, E2B and E4B through TNativeLlmClient on the device
+      if VIACLIENT[f] then
       begin
         timer.Start;
         client := TNativeLlmClient.CreateFromGguf(fn, '', gpu);

@@ -101,9 +101,10 @@ type
   // 31B and 12B, whose GGUF all name the architecture gemma4), the types the
   // file holds (block types in place, BF16 / F16 widened; the per-layer table
   // in place and read per token); E2B and E4B with feed_forward_length per
-  // layer, but the shared layers only where llama.cpp reads the same cache
-  // (the first shared layer minus 2 for a sliding one, minus 1 for a full
-  // one); refused as from a folder, and a rope scaling, an output.weight
+  // layer, but the shared layers only in the layout of the published E2B /
+  // E4B files (the source of a sliding one the first shared layer minus 2, of
+  // a full one minus 1; any other is not decided: refused); refused as from a
+  // folder, and a rope scaling, an output.weight
   TGemma4Model = class(TDecoderModel)
   protected
     procedure LoadConfig(const aConfigFile: TFileName); override;
@@ -683,8 +684,8 @@ begin
   end;
   // E2B and E4B: the per-layer inputs, the shared layers - their cache as
   // transformers takes it (the last layer of their type before the first
-  // shared one), and only where llama.cpp takes the same: a file it computes
-  // otherwise is refused
+  // shared one), and only in the layout of the published files: any other
+  // is not decided, a file with it refused
   // Int64 checked before it narrows: a 32-bit PtrInt would wrap
   ple := 0;
   if fGguf.Has(a + 'embedding_length_per_layer_input') then
@@ -715,7 +716,8 @@ begin
         r := first - 1;
       if src <> r then
         EInferError.RaiseUtf8('%: shared layer % reads layer % as transformers ' +
-          'computes it, layer % as llama.cpp does', [self, i, src, r]);
+          'computes it - a GGUF file only where that is layer % (the layout of ' +
+          'the published files; others not decided)', [self, i, src, r]);
       fConfig.Spec[i].KvShare := src + 1;
       fConfig.Spec[i].KIsV := false; // no attn_v, but no attn_k either
     end;
@@ -947,17 +949,18 @@ begin
         inc(used);
       end;
     end
-    else if fGguf = nil then
+    else
       // the published E2B / E4B keep K, V and the K norm of a shared layer
-      // (transformers skips them on load): checked as far as they are there,
-      // never used
+      // (transformers skips them on load), and so does the Q8_0 GGUF file of
+      // ggml-org (its Q4_0 file of the QAT checkpoint has none): checked as
+      // far as they are there, never used
       for j := 0 to high(STALE_KV) do
         if Find(p + STALE_KV[j]) <> nil then
         begin
           if j = 2 then
             Checked(p + STALE_KV[j], [hd], false)
           else
-            Checked(p + STALE_KV[j], [kvw, h], false);
+            Checked(p + STALE_KV[j], [kvw, h], fGguf <> nil);
           inc(used);
         end;
     l^.O := Matrix(p + 'self_attn.o_proj.weight', h, qw, fWeights);

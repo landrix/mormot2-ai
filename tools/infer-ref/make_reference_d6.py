@@ -452,9 +452,10 @@ def kv_sources(text):
     return {i: first - 1 - head[::-1].index(types[i]) for i in range(first, len(types))}
 
 
-def llama_cpp_sources(text):
-    """the same as llama.cpp computes it (src/models/gemma4.cpp of the pinned commit:
-    the first shared layer minus 2 for a sliding layer, minus 1 for a full one)"""
+def gguf_layout_sources(text):
+    """the sources in the layout of the published E2B / E4B GGUF files (the first
+    shared layer minus 2 for a sliding layer, minus 1 for a full one): the only one
+    the GGUF loader takes, any other is not decided"""
     types = text["layer_types"]
     first = len(types) - text["num_kv_shared_layers"]
     return {i: first - (2 if types[i] == "sliding_attention" else 1)
@@ -527,7 +528,7 @@ def tiny_gemma4_ple(name, types, ple, shared, double, k_eq_v, seed, note):
         "environment": mr.environment(),
         "seed": seed,
         "kv_sources": {str(k): v for k, v in src.items()},
-        "llama_cpp_sources": {str(k): v for k, v in llama_cpp_sources(text).items()},
+        "gguf_layout_sources": {str(k): v for k, v in gguf_layout_sources(text).items()},
         "window_effect": effect,
         "cases": entries,
     }
@@ -551,7 +552,8 @@ def tiny_gemma4_ple_all():
     tiny_gemma4_ple(
         "ple-k", "sFsssF", 8, 3, False, True, TINY_SEED + 4,
         "seeded Gemma 4, 6 layers s F s | s s F: the shared layers read layer 2 "
-        "(sliding) and layer 1 (full) - llama.cpp's formula would take 1 and 2; "
+        "(sliding) and layer 1 (full) - the layout of the published GGUF files would "
+        "take 1 and 2; "
         "attention_k_eq_v true (layer 1 without v_proj, 1 KV head of 32); per-layer "
         "inputs of width 8, no double-wide MLP")
 

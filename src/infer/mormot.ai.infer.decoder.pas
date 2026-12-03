@@ -467,6 +467,7 @@ type
     fConv, fState: array of TSingleDynArray;
     fRecurrent: boolean; // a layer carries a state
     fStateOk: boolean; // the states hold exactly the fLength tokens
+    fTailRows: PtrInt; // the rows the shared tail computed in the last Forward
     // the restore points of the states, the oldest first: [0, fCheckpointCount)
     // in use, the others buffers to take again
     fCheckpoints: array of TDecoderCheckpoint;
@@ -547,6 +548,13 @@ type
     // empty context; false by default
     property FullCache: boolean
       read fFullCache write SetFullCache;
+    /// the rows the layers of TDecoderModel.SharedTail computed in the last
+    // chunk of the last Forward on this context (each chunk sets it: a device
+    // runs a long prompt in chunks, today of 256 rows at most, the CPU splits
+    // only at restore points of a recurrent layer): all its rows, 1 (the last row
+    // alone) or 0 (skipped: no output asked for) - a diagnostic, for the tests
+    property TailRows: PtrInt
+      read fTailRows;
     /// true when the KV cache holds IEEE halves: on the CPU TDecoderModel.KvF16
     // as the rows were laid out (where the backend supports it), on a device
     // the KvF16 of the device when its cache was allocated
@@ -626,6 +634,9 @@ type
     fMaxQw, fMaxKvw, fMaxHeadDim: PtrInt;
     // the widest dense block of a layer (Spec.FfnWidth or Intermediate)
     fMaxFfn: PtrInt;
+    // the first of the layers that all read the cache of an earlier one
+    // (Gemma 4 E2B / E4B), Layers without such a tail
+    fSharedTail: PtrInt;
     // per-layer inputs: the table as stored, read per token ([VocabSize,
     // Layers * P]), the projection of the embedding ([Layers * P, Hidden])
     // and the weight of its norm ([P])
@@ -728,7 +739,9 @@ type
     // at aPast: older keys than the window of aPast moved out first
     procedure Slide(aCtx: TDecoderContext; aLayer, aPast, aRows: PtrInt);
     procedure RopeFactors(aCtx: TDecoderContext; aRows, aFirstPos: PtrInt);
-    procedure Attention(aCtx: TDecoderContext; aLayer, aRows: PtrInt);
+    /// the attention of aRows queries at aPast.. over the cache of aLayer
+    // (or its source), the rows up to aPast + aRows stored
+    procedure Attention(aCtx: TDecoderContext; aLayer, aRows, aPast: PtrInt);
     /// the dmAttention mixer of layer aLayer over aRows new tokens, its output
     // added to fX
     procedure AttentionBlock(aCtx: TDecoderContext; aLayer, aRows, aPast: PtrInt;
@@ -892,6 +905,13 @@ type
     function KvLayer(aLayer: PtrInt): PtrInt;
     /// the widest dense feed-forward block of any layer (FfnWidth)
     function MaxFfnWidth: PtrInt;
+    /// the first layer of the tail of layers that all read the cache of an
+    // earlier one (Spec.KvShare) - Layers when the last layer has a cache of
+    // its own
+    // - a prompt needs this tail only for the rows it outputs: Forward runs
+    // it for the last row alone (or not at all without logits), unless every
+    // row's logits, the states or a route tape are asked for
+    function SharedTail: PtrInt;
     /// raise EInferError for a model without per-layer inputs, an id outside
     // the vocabulary or a row of the per-layer table with a block scale that
     // is not finite - before anything is computed (a device checks every id
@@ -1820,6 +1840,11 @@ begin
         [self, aSource, fConfig.Spec[i].FfnWidth, i]);
     fMaxFfn := MaxPtrInt(fMaxFfn, FfnWidth(i));
   end;
+  // the layers at the end that store no keys (CheckConfig proved each one
+  // an attention layer on an earlier cache of its own window and rotary set)
+  fSharedTail := fConfig.Layers;
+  while (fSharedTail > 0) and (fConfig.Spec[fSharedTail - 1].KvShare <> 0) do
+    dec(fSharedTail);
   // the per-layer inputs: P values per layer and token
   if (fConfig.PerLayerInput < 0) or (fConfig.PerLayerInput > 4096) or
      (fConfig.PerLayerInput * fConfig.Layers > 1 shl 18) then
@@ -2828,7 +2853,8 @@ begin
       aDest^[i] := aDest^[i] * fConfig.EmbedScale;
 end;
 
-procedure TDecoderModel.Attention(aCtx: TDecoderContext; aLayer, aRows: PtrInt);
+procedure TDecoderModel.Attention(aCtx: TDecoderContext; aLayer, aRows,
+  aPast: PtrInt);
 var
   kv: PtrInt;
 begin
@@ -2842,13 +2868,13 @@ begin
   if aCtx.fKvF16 then
     fBackend.CausalAttentionF16(pointer(aCtx.fQ), aRows, fConfig.Heads,
       fConfig.Spec[aLayer].HeadDim, pointer(aCtx.fKeysH[kv]),
-      pointer(aCtx.fValuesH[kv]), aCtx.fLength - aCtx.fBase[kv],
+      pointer(aCtx.fValuesH[kv]), aPast - aCtx.fBase[kv],
       fConfig.Spec[aLayer].KvHeads, pointer(aCtx.fAttn), fConfig.Spec[aLayer].Window,
       fLayer[aLayer].Sinks, fConfig.AttentionScale)
   else
     fBackend.CausalAttention(pointer(aCtx.fQ), aRows, fConfig.Heads,
       fConfig.Spec[aLayer].HeadDim, pointer(aCtx.fKeys[kv]),
-      pointer(aCtx.fValues[kv]), aCtx.fLength - aCtx.fBase[kv],
+      pointer(aCtx.fValues[kv]), aPast - aCtx.fBase[kv],
       fConfig.Spec[aLayer].KvHeads, pointer(aCtx.fAttn), fConfig.Spec[aLayer].Window,
       fLayer[aLayer].Sinks, fConfig.AttentionScale);
 end;
@@ -2928,7 +2954,7 @@ begin
   end
   else
     QueryKeys(aCtx, aLayer, n, aPast);
-  Attention(aCtx, aLayer, n);
+  Attention(aCtx, aLayer, n, aPast);
   if sp^.OutputGate then
     GateBySigmoid(pointer(aCtx.fAttn), pointer(aCtx.fGateQ), n * qw);
   fBackend.Linear(pointer(aCtx.fAttn), n, qw, ly^.O, h, ly^.OBias, pointer(aCtx.fTmp));
@@ -3227,6 +3253,11 @@ end;
 function TDecoderModel.MaxFfnWidth: PtrInt;
 begin
   result := fMaxFfn;
+end;
+
+function TDecoderModel.SharedTail: PtrInt;
+begin
+  result := fSharedTail;
 end;
 
 // the byte size of a row of the per-layer table: it may hold more values
@@ -3716,7 +3747,7 @@ procedure TDecoderModel.ForwardPart(aCtx: TDecoderContext; aIds: PIntegerArray;
   aAllLogits: boolean; const aOnState: TOnDecoderState; aNormed: PSingleArray;
   aHead: PtrInt);
 var
-  i, l, n, h, f, qw, past, id: PtrInt;
+  i, l, n, h, f, qw, p, past, id, rows, at, tail: PtrInt;
   scalar: single;
 begin
   if aCtx = nil then
@@ -3793,34 +3824,67 @@ begin
     if Assigned(aOnState) then
       PerLayerState(aCtx, n, aOnState);
   end;
+  // the layers of the shared tail store nothing: a prompt needs them only for
+  // the rows it outputs - the last one alone, at its own position, or none
+  // without logits (unless every row, the states or the routes are asked for)
+  tail := fConfig.Layers;
+  if (n > 1) and not aAllLogits and not Assigned(aOnState) and
+     (fRouteTape = nil) then
+    tail := fSharedTail;
+  rows := n;
+  at := past;
+  aCtx.fTailRows := 0;
   for l := 0 to fConfig.Layers - 1 do
   begin
+    if l = tail then
+    begin
+      if (aLogits = nil) and (aNormed = nil) then
+        break;
+      // the last row to row 0: the state, the embedding the per-layer inputs
+      // project, the table rows of every tail layer ([l, n - 1] to [l, 0],
+      // ascending: no row is overwritten before it is read), and both rotary
+      // sets of its position
+      MoveFast(aCtx.fX[(n - 1) * h], aCtx.fX[0], h * SizeOf(single));
+      p := fConfig.PerLayerInput;
+      if p > 0 then
+      begin
+        MoveFast(aCtx.fX0[(n - 1) * h], aCtx.fX0[0], h * SizeOf(single));
+        for i := tail to fConfig.Layers - 1 do
+          MoveFast(aCtx.fPleTok[(i * n + n - 1) * p], aCtx.fPleTok[i * p],
+            p * SizeOf(single));
+      end;
+      rows := 1;
+      at := past + n - 1;
+      RopeFactors(aCtx, 1, at);
+    end;
+    if l >= fSharedTail then
+      aCtx.fTailRows := rows;
     case fConfig.Spec[l].Mixer of
       dmAttention:
-        AttentionBlock(aCtx, l, n, past, aOnState);
+        AttentionBlock(aCtx, l, rows, at, aOnState);
       dmDeltaNet:
-        DeltaNetBlock(aCtx, l, n, past, aOnState);
+        DeltaNetBlock(aCtx, l, rows, at, aOnState);
     end;
     case fConfig.Spec[l].Ffn of
       dfDense:
-        DenseBlock(aCtx, l, n, aOnState);
+        DenseBlock(aCtx, l, rows, aOnState);
       dfMoe:
-        MoeBlock(aCtx, l, n, aOnState);
+        MoeBlock(aCtx, l, rows, aOnState);
       dfDenseMoe:
-        DenseMoeBlock(aCtx, l, n, aOnState);
+        DenseMoeBlock(aCtx, l, rows, aOnState);
     end;
     // Gemma 4 E2B / E4B: the per-layer input gated in, before the scalar
     if fConfig.PerLayerInput > 0 then
-      PerLayerBlock(aCtx, l, n);
+      PerLayerBlock(aCtx, l, rows);
     // Gemma: the whole state times the scalar of the layer (0 too)
     if fLayer[l].Scalar <> nil then
     begin
       scalar := fLayer[l].Scalar^[0];
-      for i := 0 to n * h - 1 do
+      for i := 0 to rows * h - 1 do
         aCtx.fX[i] := aCtx.fX[i] * scalar;
     end;
     if Assigned(aOnState) then
-      aOnState(LayerName(l), pointer(aCtx.fX), n, h);
+      aOnState(LayerName(l), pointer(aCtx.fX), rows, h);
   end;
   if aIds <> nil then
     MoveFast(aIds^[0], aCtx.fIds[past], n * SizeOf(integer))
@@ -3830,19 +3894,21 @@ begin
   aCtx.fStateOk := true;
   if (aLogits = nil) and (aNormed = nil) and not Assigned(aOnState) then
     exit;
-  fBackend.RmsNorm(pointer(aCtx.fX), n, h, fNorm, fConfig.RmsEps, pointer(aCtx.fH));
+  // rows: 1 after the shared tail ran for the last row alone
+  fBackend.RmsNorm(pointer(aCtx.fX), rows, h, fNorm, fConfig.RmsEps,
+    pointer(aCtx.fH));
   if Assigned(aOnState) then
-    aOnState('norm', pointer(aCtx.fH), n, h);
+    aOnState('norm', pointer(aCtx.fH), rows, h);
   if aNormed <> nil then
-    MoveFast(aCtx.fH[(n - 1) * h], aNormed^[0], h * SizeOf(single));
+    MoveFast(aCtx.fH[(rows - 1) * h], aNormed^[0], h * SizeOf(single));
   if aLogits = nil then
     exit;
   if aAllLogits then
     fBackend.Linear(pointer(aCtx.fH), n, h, HeadOf(aHead), fConfig.VocabSize, nil,
       aLogits)
   else
-    fBackend.Linear(@aCtx.fH[(n - 1) * h], 1, h, HeadOf(aHead), fConfig.VocabSize,
-      nil, aLogits);
+    fBackend.Linear(@aCtx.fH[(rows - 1) * h], 1, h, HeadOf(aHead),
+      fConfig.VocabSize, nil, aLogits);
   if fConfig.LogitSoftcap > 0 then
     if aAllLogits then
       InferSoftcap(aLogits, n * fConfig.VocabSize, fConfig.LogitSoftcap)

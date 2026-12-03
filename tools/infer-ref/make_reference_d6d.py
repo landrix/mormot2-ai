@@ -15,6 +15,13 @@ Targets (all of them when called without arguments):
                         tokenizer.json in $LAI_GEMMA4_12B_TOKENIZER (sha256 pinned) and
                         the 26B-A4B one in $LAI_GEMMA4_DIR (default
                         vendor/models/gemma-4-26B-A4B-it)
+  gemma4-tokens-e2b     tests/data/infer-ref/gemma4-tokens/e2b: the tokenizer of
+                        google/gemma-4-E2B-it @ 4adf157 (267 merges fewer, token 249788
+                        renamed) - in $LAI_GEMMA4_E2B_TOKENIZER or
+                        vendor/models/gemma-4-E2B-it (sha256 pinned)
+  gemma4-tokens-e4b     tests/data/infer-ref/gemma4-tokens/e4b: the tokenizer of
+                        google/gemma-4-E4B-it @ 4ecc2ba (253 merges fewer) - in
+                        $LAI_GEMMA4_E4B_TOKENIZER or vendor/models/gemma-4-E4B-it
   gemma4-tokenizer-gguf vendor/models/gemma-4-26B-A4B-it/tokenizer.gguf (gitignored): the
                         metadata of ggml-org/gemma-4-26B-A4B-it-GGUF (the Q8_0 file at its
                         pinned revision, read by an HTTP range: the first 40 MiB) without
@@ -70,8 +77,9 @@ LAYER_NAMES = [
     ("per_layer_projection.weight", "proj.weight"),
     ("post_per_layer_input_norm.weight", "post_norm.weight"),
 ]
-# what a shared KV layer of E2B / E4B keeps in the published safetensors and the
-# converter drops (the GGUF files of ggml-org have none of them)
+# what a shared KV layer of E2B / E4B keeps in the published safetensors; these
+# fixtures leave them out as the Q4_0 files of ggml-org do (the Q8_0 file of
+# E2B keeps them: ple-stale.gguf holds that layout)
 STALE_KV = ("self_attn.k_proj.weight", "self_attn.v_proj.weight",
             "self_attn.k_norm.weight")
 
@@ -255,7 +263,7 @@ def tiny_gemma4_gguf():
     n = moe["num_hidden_layers"]
     files["bad-arch.gguf"] = (kv(km, "general.architecture", "str", "gemma3"), head)
     files["bad-ple.gguf"] = (kv(km, a + "embedding_length_per_layer_input", "u32", 8), head)
-    # 3 of 4 layers shared: llama.cpp needs 2 layers before them
+    # 3 of 4 layers shared: the loader wants 2 layers before them
     files["bad-shared.gguf"] = (kv(km, a + "attention.shared_kv_layers", "u32", 3), head)
     files["bad-ffn.gguf"] = (kv(km, a + "feed_forward_length", "arr",
                                 ("u32", [moe["intermediate_size"]] * (n - 1))), head)
@@ -334,7 +342,10 @@ def tiny_gemma4_gguf():
         files[name] = (bad, [])
     # E2B / E4B: the per-layer inputs and the shared layers (tiny-gemma4/ple in BF16,
     # tiny-gemma4/ple32 in Q8_0 with its projection in BF16); ple-k reads other
-    # layers than llama.cpp would: refused, as is a shared layer with its stale K
+    # layers than the layout of the published files: refused. The Q8_0 E2B file of ggml-org keeps
+    # K, V and the K norm of its shared layers (601 tensors, 60 of them those):
+    # ple-stale has them too (shaped as their source layer, loads), bad-stale
+    # one K shaped as another layer (refused)
     pl, psd = source("ple")
     p32, p32sd = source("ple32")
     pk, pksd = source("ple-k")
@@ -344,8 +355,19 @@ def tiny_gemma4_gguf():
                                 gguf_tensors(g, p32, p32sd, "q8"))
     files["bad-kvsource.gguf"] = (gguf_kvs(pk, "tiny-gemma4-ple-k"),
                                   gguf_tensors(g, pk, pksd, "bf16"))
+    stale = []
+    for i in range(pl["num_hidden_layers"] - pl["num_kv_shared_layers"],
+                   pl["num_hidden_layers"]):
+        # the source of a shared layer: the last earlier one of its kind
+        kind = pl["layer_types"][i]
+        src = max(j for j in range(pl["num_hidden_layers"] - pl["num_kv_shared_layers"])
+                  if pl["layer_types"][j] == kind)
+        for t in ("attn_k.weight", "attn_v.weight", "attn_k_norm.weight"):
+            stale += [(f"blk.{i}.{t}",) + tuple(x[1:]) for x in pb
+                      if x[0] == f"blk.{src}.{t}"]
+    files["ple-stale.gguf"] = (gguf_kvs(pl, "tiny-gemma4-ple"), pb + stale)
     files["bad-stale.gguf"] = (gguf_kvs(pl, "tiny-gemma4-ple"), pb + [
-        ("blk.5.attn_k.weight",) + tuple(x[1:]) for x in pb if x[0] == "blk.3.attn_k.weight"])
+        ("blk.5.attn_k.weight",) + tuple(x[1:]) for x in pb if x[0] == "blk.4.attn_k.weight"])
     # the table of ple32-q8_0 with an infinite scale in the first block of row 7:
     # loads (the table is not read at load), refused where token 7 is read
     q8 = files["ple32-q8_0.gguf"]
@@ -409,12 +431,15 @@ def tiny_gemma4_gguf():
                         "<|turn>; merges a b, U+2581 a); bad-tokenizer, bad-tokenizer-x: "
                         "one more byte token <0xZZ>, <0X41> (the decoder reads <0x only). "
                         "8a: ple-bf16 (tiny-gemma4/ple: per-layer inputs, 3 shared layers, "
-                        "feed_forward_length per layer, the stale K/V of the shared layers "
-                        "dropped as the converter drops them), ple32-q8_0 (tiny-gemma4/ple32 "
+                        "feed_forward_length per layer, without the stale K/V of the shared "
+                        "layers), ple32-q8_0 (tiny-gemma4/ple32 "
                         "in Q8_0, per_layer_model_proj kept in BF16 as in the files of "
-                        "ggml-org), bad-kvsource (tiny-gemma4/ple-k: sources llama.cpp "
-                        "computes otherwise), bad-stale (ple-bf16 with an attn_k in shared "
-                        "layer 5), bad-plescale (ple32-q8_0 with an infinite scale in the "
+                        "ggml-org), bad-kvsource (tiny-gemma4/ple-k: the sources of its shared "
+                        "layers in another layout than the published E2B / E4B "
+                        "files), ple-stale (ple-bf16 with the K, V and K norm of "
+                        "the shared layers 5-7, shaped as their sources: as the Q8_0 E2B "
+                        "file of ggml-org keeps them), bad-stale (ple-bf16 with an attn_k "
+                        "in shared layer 5 shaped as full layer 4), bad-plescale (ple32-q8_0 with an infinite scale in the "
                         "first block of table row 7), ple32-q4_0 (tiny-gemma4/ple32 as "
                         "the Q4_0 files of ggml-org: matrices and table Q4_0, token_embd "
                         "Q8_0, per_layer_model_proj BF16). q4-values: one Q4_0 tensor "
@@ -439,44 +464,108 @@ def plain_tokenizer(path):
     return Tokenizer.from_str(json.dumps(t))
 
 
-def tokens_12b():
-    """the tokenizer.json of google/gemma-4-12B-it after the fix of its 210 glitch
-    tokens (revision 43c9d01, the one ggml-org/gemma-4-12B-it-GGUF was converted from):
-    the vocabulary of 4d7ae49 (26B-A4B), 239 merges fewer, order kept - none of the
-    3197 cases of gemma4-tokens changes. One case per dropped merge: the text of its
-    two parts, ids of the fixed file (and those of the old one, which joined them)"""
-    print("Gemma 4 12B tokenizer cases (the dropped merges)")
+# the tokenizers with their glitch tokens fixed: the merges of 4d7ae49 (26B-A4B) minus
+# some, order kept, no new one; E2B also renames one token it can no longer reach
+FIXED_TOKENIZERS = {
+    "12b": {
+        "id": "google/gemma-4-12B-it", "revision": GEMMA4_12B_TOKENIZER_REVISION,
+        "sha256": GEMMA4_12B_TOKENIZER_SHA256, "env": "LAI_GEMMA4_12B_TOKENIZER",
+        "default": None, "dropped": 239, "renamed": [],
+        "note": "the tokenizer.json of google/gemma-4-12B-it @ 43c9d01 (its 210 glitch "
+                "tokens fixed: 239 merges of 4d7ae49 dropped, the vocabulary and every "
+                "other setting the same; ggml-org/gemma-4-12B-it-GGUF holds these "
+                "tables). One case per dropped merge: the text of its two parts "
+                "(U+2581 as a space), the ids of the fixed file without its added "
+                "tokens, no special tokens added; old_ids where the old file gives "
+                "others (it joins the parts)",
+    },
+    "e2b": {
+        "id": "google/gemma-4-E2B-it", "revision": "4adf15748de9e1a0097b6274cee9c15836c41c37",
+        "sha256": "ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2",
+        "env": "LAI_GEMMA4_E2B_TOKENIZER", "default": "gemma-4-E2B-it",
+        "dropped": 267, "renamed": [249788],
+        "note": "the tokenizer.json of google/gemma-4-E2B-it @ 4adf157 (267 merges of "
+                "4d7ae49 dropped, token 249788 renamed <glitch_pruned_249788>, every "
+                "other token and setting the same; the Q8_0 file of ggml-org/gemma-4-E2B-it-GGUF holds "
+                "these tables). One case per dropped merge: the text of its two parts "
+                "(U+2581 as a space), then one per renamed token: its old text; the ids "
+                "of the fixed file without its added tokens, no special tokens added; "
+                "old_ids where the old file gives others",
+    },
+    "e4b": {
+        "id": "google/gemma-4-E4B-it", "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+        "sha256": "91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc",
+        "env": "LAI_GEMMA4_E4B_TOKENIZER", "default": "gemma-4-E4B-it",
+        "dropped": 253, "renamed": [],
+        "note": "the tokenizer.json of google/gemma-4-E4B-it @ 4ecc2ba (253 merges of "
+                "4d7ae49 dropped, the vocabulary and every other setting the same; "
+                "the Q8_0 file of ggml-org/gemma-4-E4B-it-GGUF holds these tables). One case per "
+                "dropped merge: the text of its two parts (U+2581 as a space), the ids "
+                "of the fixed file without its added tokens, no special tokens added; "
+                "old_ids where the old file gives others (it joins the parts)",
+    },
+}
+
+
+def tokens_fixed(name):
+    """the tokenizer.json of a Gemma 4 model with its glitch tokens fixed against the
+    one of 4d7ae49 (26B-A4B): merges dropped (the rest in the same order, none new),
+    maybe tokens renamed, nothing else - none of the 3197 cases of gemma4-tokens
+    changes (checked by the tests). One case per dropped merge (the text of its two
+    parts) and per renamed token (its old text): ids of the fixed file, and those of
+    the old one where they differ"""
+    spec = FIXED_TOKENIZERS[name]
+    print(f"Gemma 4 {name} tokenizer cases (the dropped merges)")
     old_path = os.path.join(os.environ.get(
         "LAI_GEMMA4_DIR", os.path.join(mr.ROOT, "vendor", "models", "gemma-4-26B-A4B-it")),
         "tokenizer.json")
-    new_path = os.environ.get("LAI_GEMMA4_12B_TOKENIZER", "")
-    if not new_path or mr.sha256_file(new_path) != GEMMA4_12B_TOKENIZER_SHA256:
-        raise SystemExit("LAI_GEMMA4_12B_TOKENIZER: the tokenizer.json of "
-                         f"google/gemma-4-12B-it @ {GEMMA4_12B_TOKENIZER_REVISION} "
-                         f"(sha256 {GEMMA4_12B_TOKENIZER_SHA256})")
+    new_path = os.environ.get(spec["env"], "")
+    if not new_path and spec["default"]:
+        new_path = os.path.join(mr.ROOT, "vendor", "models", spec["default"],
+                                "tokenizer.json")
+    if not new_path or not os.path.exists(new_path) or \
+            mr.sha256_file(new_path) != spec["sha256"]:
+        raise SystemExit(f"{spec['env']}: the tokenizer.json of {spec['id']} @ "
+                         f"{spec['revision']} (sha256 {spec['sha256']})")
     old, new = plain_tokenizer(old_path), plain_tokenizer(new_path)
     with open(old_path, encoding="utf-8") as f:
-        om = [tuple(m) for m in json.load(f)["model"]["merges"]]
+        oj = json.load(f)
     with open(new_path, encoding="utf-8") as f:
-        nm = [tuple(m) for m in json.load(f)["model"]["merges"]]
+        nj = json.load(f)
+    om = [tuple(m) for m in oj["model"]["merges"]]
+    nm = [tuple(m) for m in nj["model"]["merges"]]
     kept = set(nm)
     dropped = [m for m in om if m not in kept]
-    if [m for m in om if m in kept] != nm or len(dropped) != 239:
-        raise ValueError("the fixed merges are not the old ones minus 239")
+    if [m for m in om if m in kept] != nm or len(dropped) != spec["dropped"]:
+        raise ValueError(f"the fixed merges are not the old ones minus {spec['dropped']}")
+    ov = {i: t for t, i in oj["model"]["vocab"].items()}
+    nv = {i: t for t, i in nj["model"]["vocab"].items()}
+    if len(ov) != len(nv) or [i for i in ov if ov[i] != nv.get(i)] != spec["renamed"]:
+        raise ValueError(f"the vocabulary differs at other ids than {spec['renamed']}")
+    for k in oj:
+        if k != "model" and oj[k] != nj[k]:
+            raise ValueError(f"{k} differs")
+    for k in oj["model"]:
+        if k not in ("vocab", "merges") and oj["model"][k] != nj["model"][k]:
+            raise ValueError(f"model.{k} differs")
+    texts = [("dropped", left + right) for left, right in dropped]
+    texts += [("renamed", ov[i]) for i in spec["renamed"]]
     flat, offsets, cases = [], [], []
     text_bytes, text_offsets = bytearray(), []
     changed = 0
-    for i, (left, right) in enumerate(dropped):
-        text = (left + right).replace(chr(0x2581), " ")
+    count = {"dropped": 0, "renamed": 0}
+    for kind, raw in texts:
+        text = raw.replace(chr(0x2581), " ")
         ids = new.encode(text, add_special_tokens=False).ids
         before = old.encode(text, add_special_tokens=False).ids
         if new.decode(ids, skip_special_tokens=False) != text:
-            raise ValueError(f"merge {i}: decode differs")
+            raise ValueError(f"{kind} {count[kind]}: decode differs")
         offsets.append(len(flat))
         flat += ids
         text_offsets.append(len(text_bytes))
         text_bytes += text.encode("utf-8")
-        e = {"id": f"dropped_{i:03d}", "text": text, "tokens": len(ids)}
+        e = {"id": f"{kind}_{count[kind]:03d}", "text": text, "tokens": len(ids)}
+        count[kind] += 1
         if before != ids:
             e["old_ids"] = before
             changed += 1
@@ -492,22 +581,15 @@ def tokens_12b():
     blob.add("offsets", np.array(offsets, dtype=np.int64),
              "case i = ids[offsets[i] .. offsets[i+1]-1]")
     manifest = {
-        "dataset": "gemma4-tokens/12b",
-        "note": "the tokenizer.json of google/gemma-4-12B-it @ 43c9d01 (its 210 glitch "
-                "tokens fixed: 239 merges of 4d7ae49 dropped, the vocabulary and every "
-                "other setting the same; ggml-org/gemma-4-12B-it-GGUF holds these "
-                "tables). One case per dropped merge: the text of its two parts "
-                "(U+2581 as a space), the ids of the fixed file without its added "
-                "tokens, no special tokens added; old_ids where the old file gives "
-                "others (it joins the parts)",
-        "model": {"id": "google/gemma-4-12B-it",
-                  "revision": GEMMA4_12B_TOKENIZER_REVISION,
-                  "files": {"tokenizer.json": GEMMA4_12B_TOKENIZER_SHA256}},
+        "dataset": f"gemma4-tokens/{name}",
+        "note": spec["note"],
+        "model": {"id": spec["id"], "revision": spec["revision"],
+                  "files": {"tokenizer.json": spec["sha256"]}},
         "environment": mr.environment(),
         "changed": changed,
         "cases": cases,
     }
-    blob.write(os.path.join(mr.OUT, "gemma4-tokens", "12b"), manifest)
+    blob.write(os.path.join(mr.OUT, "gemma4-tokens", name), manifest)
     print(f"  {len(cases)} cases, {changed} with other ids than the old file")
 
 
@@ -572,7 +654,10 @@ def tokenizer_gguf():
     print(f"  {path}: {n_kv} keys, {len(out)} bytes, sha256 {sha}")
 
 
-TARGETS = {"tiny-gemma4-gguf": tiny_gemma4_gguf, "gemma4-tokens-12b": tokens_12b,
+TARGETS = {"tiny-gemma4-gguf": tiny_gemma4_gguf,
+           "gemma4-tokens-12b": lambda: tokens_fixed("12b"),
+           "gemma4-tokens-e2b": lambda: tokens_fixed("e2b"),
+           "gemma4-tokens-e4b": lambda: tokens_fixed("e4b"),
            "gemma4-tokenizer-gguf": tokenizer_gguf}
 
 if __name__ == "__main__":

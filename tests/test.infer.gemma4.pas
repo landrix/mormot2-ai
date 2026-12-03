@@ -86,6 +86,10 @@ type
     // reference case (12B: its fixed file, 239 merges fewer) - where a file
     // was put (tokenizer.gguf: the metadata of the 26B-A4B file alone)
     procedure Gemma4GgufTokenizer;
+    /// 8c: the tokenizer.json of E2B and E4B - the merges of the 26B-A4B one
+    // minus 267 / 253, E2B with token 249788 renamed; every reference case and
+    // one per dropped merge - where the files were put
+    procedure Gemma4FixedTokenizers;
     /// D6d: the client from a GGUF file alone (26B-A4B Q8_0: an answer and a
     // tool call; 12B Q4_0 from the QAT checkpoint: an answer) - only where
     // the files were put
@@ -1386,23 +1390,33 @@ end;
 procedure TTestInferGemma4.Gemma4GgufTokenizer;
 const
   // the published files and the metadata of the 26B-A4B one alone
-  FILES: array[0..3] of RawUtf8 = ('tokenizer.gguf', 'gemma-4-26b-a4b-it-q8_0.gguf',
-    'gemma-4-31b-it-q8_0.gguf', 'gemma-4-12b-it-q8_0.gguf');
+  FILES: array[0..7] of RawUtf8 = ('tokenizer.gguf', 'gemma-4-26b-a4b-it-q8_0.gguf',
+    'gemma-4-31b-it-q8_0.gguf', 'gemma-4-12b-it-q8_0.gguf',
+    'gemma-4-e2b-it-q8_0.gguf', 'gemma-4-e2b-it-q4_0.gguf',
+    'gemma-4-e4b-it-q8_0.gguf', 'gemma-4-e4b-it-q4_0.gguf');
+  // the fixed tokenizers (12B, E2B, E4B): merges dropped, tokens renamed, the
+  // cases of the dropped merges - the Q4_0 files of E2B / E4B (of the QAT
+  // checkpoints) carry the merges and tokens of the 26B-A4B instead
+  DROPPED: array[0..7] of integer = (0, 0, 0, 239, 267, 0, 253, 0);
+  RENAMED: array[0..7] of integer = (0, 0, 0, 0, 1, 0, 0, 0);
+  FIXED: array[0..7] of RawUtf8 = ('', '', '', '12b', 'e2b', '', 'e4b', '');
+  // E2B (8c): the Q8_0 file keeps the K of its 20 shared layers too (601
+  // tensors), the Q4_0 file not (541) - the loader takes both
+  TENSORS: array[0..7] of integer = (-1, -1, -1, -1, 601, 541, -1, -1);
+  ATTNK: array[0..7] of integer = (-1, -1, -1, -1, 35, 15, -1, -1);
   CONTROLS: array[0..9] of RawUtf8 = ('<pad>', '<eos>', '<bos>', '<|turn>',
     '<turn|>', '<|think|>', '<|channel>', '<|tool_call>', '<|"|>', '<|video|>');
 var
-  fn, dir, dir12: TFileName;
+  fn, dir: TFileName;
   g: TGgufFile;
   t: TSpBpeTokenizer;
-  f, i, bad, found: PtrInt;
-  is12: boolean;
+  f, i, bad, found, keys: PtrInt;
 begin
   if not Ready then
     exit;
   dir := FindInferRefDir('gemma4-tokens');
   if CheckFailed(dir <> '', 'gemma4-tokens found') then
     exit;
-  dir12 := MakePath([dir, '12b']);
   found := 0;
   for f := 0 to high(FILES) do
   begin
@@ -1421,9 +1435,18 @@ begin
     if fn = '' then
       continue;
     inc(found);
-    is12 := f = 3;
     g := TGgufFile.Create(fn);
     try
+      if TENSORS[f] >= 0 then
+      begin
+        keys := 0;
+        for i := 0 to high(g.Tensors) do
+          if (copy(g.Tensors[i].Name, 1, 4) = 'blk.') and
+             (PosEx('.attn_k.weight', g.Tensors[i].Name) > 0) then
+            inc(keys);
+        CheckUtf8((length(g.Tensors) = TENSORS[f]) and (keys = ATTNK[f]),
+          '% tensors, % keys of % layers', [length(g.Tensors), keys, FILES[f]]);
+      end;
       t := TSpBpeTokenizer.CreateFromGguf(g);
       try
         // the tables of tokenizer.json: the same tokens, bytes and controls
@@ -1434,20 +1457,21 @@ begin
         for i := 0 to fTokenizer.VocabSize - 1 do
           if t.TokenBytes(i) <> fTokenizer.TokenBytes(i) then
             inc(bad);
-        CheckUtf8(bad = 0, '% tokens of % decode otherwise', [bad, FILES[f]]);
+        CheckUtf8(bad = RENAMED[f], '% tokens of % decode otherwise', [bad, FILES[f]]);
+        // E2B: the renamed one is token 249788, spelled as in its tokenizer.json
+        if RENAMED[f] > 0 then
+          CheckEqual(t.TokenBytes(249788), '<glitch_pruned_249788>', FILES[f]);
         for i := 0 to high(CONTROLS) do
           CheckUtf8((t.TokenId(CONTROLS[i]) >= 0) and
             (t.TokenId(CONTROLS[i]) = fTokenizer.TokenId(CONTROLS[i])),
             '% control token %', [FILES[f], CONTROLS[i]]);
-        // 12B: the tokenizer.json of 43c9d01, 239 merges dropped
-        if is12 then
-          CheckEqual(t.MergeCount, fTokenizer.MergeCount - 239, '12B merges')
-        else
-          CheckEqual(t.MergeCount, fTokenizer.MergeCount, 'merges');
+        // 12B: the tokenizer.json of 43c9d01, 239 merges dropped; E2B / E4B
+        // theirs (8c)
+        CheckEqual(t.MergeCount, fTokenizer.MergeCount - DROPPED[f], FILES[f]);
         // none of the 3197 cases changes with the dropped merges
         CheckRefIds(t, dir, 3000);
-        if is12 then
-          CheckRefIds(t, dir12, 239);
+        if FIXED[f] <> '' then
+          CheckRefIds(t, MakePath([dir, FIXED[f]]), DROPPED[f]);
       finally
         t.Free;
       end;
@@ -1466,10 +1490,70 @@ begin
     {$endif CPU32}
 end;
 
+procedure TTestInferGemma4.Gemma4FixedTokenizers;
+const
+  FOLDERS: array[0..1] of RawUtf8 = ('gemma-4-E2B-it', 'gemma-4-E4B-it');
+  FIXED: array[0..1] of RawUtf8 = ('e2b', 'e4b');
+  DROPPED: array[0..1] of integer = (267, 253);
+  // E2B: the token it can no longer reach, renamed <glitch_pruned_249788>
+  RENAMED: array[0..1] of integer = (249788, -1);
+var
+  fn, dir: TFileName;
+  t: TSpBpeTokenizer;
+  f, i, bad, found, hits: PtrInt;
+begin
+  if not Ready then
+    exit;
+  dir := FindInferRefDir('gemma4-tokens');
+  if CheckFailed(dir <> '', 'gemma4-tokens found') then
+    exit;
+  found := 0;
+  for f := 0 to high(FOLDERS) do
+  begin
+    fn := FindVendorModel(Utf8ToString(FOLDERS[f]) + PathDelim + 'tokenizer.json');
+    if fn = '' then
+      continue;
+    inc(found);
+    t := TSpBpeTokenizer.Create(fn);
+    try
+      CheckUtf8((t.VocabSize = fTokenizer.VocabSize) and
+        (t.BpeCount = fTokenizer.BpeCount), '% vocabulary % / %',
+        [FOLDERS[f], t.VocabSize, t.BpeCount]);
+      CheckEqual(t.MergeCount, fTokenizer.MergeCount - DROPPED[f], FOLDERS[f]);
+      bad := 0;
+      hits := 0;
+      for i := 0 to fTokenizer.VocabSize - 1 do
+        if t.TokenBytes(i) <> fTokenizer.TokenBytes(i) then
+          if i = RENAMED[f] then
+          begin
+            CheckEqual(t.TokenBytes(i), '<glitch_pruned_249788>', 'renamed');
+            inc(hits);
+          end
+          else
+            inc(bad);
+      CheckUtf8(bad = 0, '% tokens of % decode otherwise', [bad, FOLDERS[f]]);
+      // the rename itself must be there: a file without it fails
+      CheckEqual(hits, ord(RENAMED[f] >= 0), 'the renamed token');
+      // none of the 3197 cases changes; each dropped merge (and the renamed
+      // token, whose text is now four byte tokens) as the fixed file encodes it
+      CheckRefIds(t, dir, 3000);
+      CheckRefIds(t, MakePath([dir, FIXED[f]]), DROPPED[f]);
+    finally
+      t.Free;
+    end;
+  end;
+  if found = 0 then
+    AddConsole('SKIP Gemma 4 E2B / E4B tokenizers: no vendor/models/gemma-4-E2B-it ' +
+      'or gemma-4-E4B-it tokenizer.json (revisions in UPSTREAM_BASE)');
+end;
+
 procedure TTestInferGemma4.Gemma4GgufChat;
 const
-  FILES: array[0..1] of RawUtf8 = ('gemma-4-26b-a4b-it-q8_0.gguf',
-    'gemma-4-12b-it-q4_0.gguf');
+  // E2B / E4B (8c): the small template, Q8_0 of the weights of the folders,
+  // Q4_0 of the QAT checkpoints
+  FILES: array[0..4] of RawUtf8 = ('gemma-4-26b-a4b-it-q8_0.gguf',
+    'gemma-4-12b-it-q4_0.gguf', 'gemma-4-e2b-it-q8_0.gguf',
+    'gemma-4-e2b-it-q4_0.gguf', 'gemma-4-e4b-it-q4_0.gguf');
 var
   fn: TFileName;
   llm: TNativeLlmClient;
@@ -1497,6 +1581,9 @@ begin
       Check((llm.Family.Tokenizer = TSpBpeTokenizer) and (llm.Model.Gguf <> nil),
         'the tokenizer of the file');
       // the 12B Q4_0 file: the QAT checkpoint, its Q4_0 weights trained for it
+      if f >= 2 then
+        Check(llm.Template is TGemma4SmallChatTemplate, 'E2B / E4B: the small ' +
+          'template');
       CheckGemma4Client(self, llm, false);
     finally
       llm.Free;

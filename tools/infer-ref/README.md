@@ -172,8 +172,9 @@ LAI_THREADS=16 python tools/infer-ref/make_reference_d6b.py gemma4-12b gemma4-26
   alone (valid, and with a byte token that is no `<0xHH>`). Their expected values are those
   of the tiny folders. Since 8a also `tiny-gemma4/ple` (BF16) and `ple32` (Q8_0, the
   per-layer projection kept in BF16 as ggml-org writes E2B) with `feed_forward_length` per
-  layer and without the stale K/V of the shared layers (the converter drops them), and
-  `ple-k` (sources llama.cpp computes otherwise: refused).
+  layer and without the stale K/V of the shared layers (as the Q4_0 files of ggml-org; their
+  Q8_0 file of E2B keeps them, which `ple-stale.gguf` covers), and
+  `ple-k` (shared sources in another layout than the published GGUF files: refused).
 - `gemma4-tokens-12b`: the tokenizer.json of `google/gemma-4-12B-it` at `43c9d01` - the file
   its GGUF holds, 239 merges fewer than `4d7ae49` - gives other ids only where a dropped
   merge would join two parts. One case per dropped merge, ids from the tokenizers library.

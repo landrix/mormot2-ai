@@ -138,6 +138,16 @@ function InferL2Norm(aValues: PSingleArray; aCount: PtrInt): double;
 /// tests/data/infer-ref/<aDataset>/ found from the executable upwards, or ''
 function FindInferRefDir(const aDataset: RawUtf8): TFileName;
 
+/// a copy of tiny-gemma4 (no per-layer inputs) in a new temporary folder,
+// its last aShared layers reading the cache of earlier ones: a shared tail a
+// device reaches through ForwardEmbeds (a model with per-layer inputs needs
+// the ids); '' without the dataset - the caller deletes the folder
+// (TinyGemma4SharedDelete)
+function TinyGemma4SharedCopy(aShared: integer): TFileName;
+
+/// delete a folder of TinyGemma4SharedCopy: true when it is gone
+function TinyGemma4SharedDelete(const aDir: TFileName): boolean;
+
 
 /// TDecoderModel.Route written out, the choice then sorted by id as the route
 // kernels of the devices write it (slice D3c) - checked against the model's
@@ -423,6 +433,58 @@ begin
     end;
     dir := ExtractFileDir(dir);
   end;
+end;
+
+function TinyGemma4SharedCopy(aShared: integer): TFileName;
+var
+  dir, tmp: TFileName;
+  cfg: TDocVariantData;
+  w: RawByteString;
+  i: integer;
+begin
+  result := '';
+  dir := FindInferRefDir('tiny-gemma4');
+  if dir = '' then
+    exit;
+  // a folder of its own: CreateDir fails on an existing one (another run's,
+  // which the caller would delete) - then another name
+  tmp := '';
+  for i := 1 to 20 do
+  begin
+    tmp := MakePath([GetSystemPath(spTemp), 'lai-tail-' +
+      Int64ToUtf8(GetTickCount64) + '-' + Int64ToUtf8(Random32)]);
+    if CreateDir(tmp) then
+      break;
+    tmp := '';
+  end;
+  if tmp = '' then
+    raise EInferRef.Create('TinyGemma4SharedCopy: no temporary folder');
+  tmp := IncludeTrailingPathDelimiter(tmp);
+  try
+    w := StringFromFile(dir + 'model.safetensors');
+    if w = '' then
+      raise EInferRef.CreateUtf8('TinyGemma4SharedCopy: % not read',
+        [dir + 'model.safetensors']);
+    cfg.InitJsonFromFile(dir + 'config.json', JSON_FAST_FLOAT);
+    cfg.SetValueByPath('text_config.num_kv_shared_layers', aShared, true, '.');
+    // the weights rewritten, not copied: a copy keeps a read-only attribute
+    // of the source, and the caller could not delete it
+    if not FileFromString(cfg.ToJson, tmp + 'config.json') or
+       not FileFromString(w, tmp + 'model.safetensors') then
+      raise EInferRef.CreateUtf8('TinyGemma4SharedCopy: % not written', [tmp]);
+  except
+    DirectoryDeleteAll(tmp);
+    RemoveDir(tmp);
+    raise;
+  end;
+  result := tmp;
+end;
+
+function TinyGemma4SharedDelete(const aDir: TFileName): boolean;
+begin
+  DirectoryDeleteAll(aDir);
+  RemoveDir(aDir);
+  result := not DirectoryExists(aDir);
 end;
 
 procedure RouteRef(aLogits: PSingleArray; aExperts, aK: PtrInt; aNorm: boolean;

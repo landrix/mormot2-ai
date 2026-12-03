@@ -222,7 +222,10 @@ type
     // scaled embeddings) and the table rows in fDevPle, into fDevPle
     procedure RecordPerLayerInputs(aCtx: TQwen3VkContext; aRows: PtrInt);
     /// Gemma 4 E2B / E4B: the per-layer input of layer aLayer gated into fDevX
-    procedure RecordPerLayer(aCtx: TQwen3VkContext; aLayer, aRows: PtrInt);
+    // - aRows rows from row aFirst of the aStride rows of fDevPle (the shared
+    // tail: the last row alone)
+    procedure RecordPerLayer(aCtx: TQwen3VkContext; aLayer, aRows, aStride,
+      aFirst: PtrInt);
     function ChunkRows(aCount: PtrInt; aAllLogits: boolean): PtrInt;
     /// the buffers of a chunk: aOutRows rows of logits, aNormed the normed
     // last row read back too
@@ -1492,8 +1495,10 @@ begin
     NeedDevice(fVk, aCtx.fDevCos, Int64(aRows) * MaxPtrInt(half, 1) * 2 * 4); // cos, sin
     // host-visible: embeddings, then cos, then sin - of both sets, then the
     // table rows of the per-layer inputs (Gemma 4 E2B / E4B)
-    aCtx.fIn := TInferVkBuffer.Create(fVk, Int64(aRows) *
-      (c.Hidden + 2 * half + 2 * fHalf2 + c.Layers * c.PerLayerInput) * 4);
+    // (and the rotary factors of one row for the shared tail, Chunk)
+    aCtx.fIn := TInferVkBuffer.Create(fVk, (Int64(aRows) *
+      (c.Hidden + 2 * half + 2 * fHalf2 + c.Layers * c.PerLayerInput) + 2 * half +
+      2 * fHalf2) * 4);
     if c.PerLayerInput > 0 then
     begin
       NeedDevice(fVk, aCtx.fDevPleProj, Int64(aRows) * c.Layers * c.PerLayerInput * 4);
@@ -2030,7 +2035,8 @@ begin
     aRows);
 end;
 
-procedure TQwen3Vulkan.RecordPerLayer(aCtx: TQwen3VkContext; aLayer, aRows: PtrInt);
+procedure TQwen3Vulkan.RecordPerLayer(aCtx: TQwen3VkContext; aLayer, aRows, aStride,
+  aFirst: PtrInt);
 var
   ly: ^TQwen3Layer;
   h, p: PtrInt;
@@ -2043,7 +2049,7 @@ begin
   // a binding offset would have to be aligned), projected back, normed, added
   fBackend.RecordLinear(aCtx.fDevX, aRows, h, ly^.PleGate, p, aCtx.fDevPleH);
   push.N := aRows * p;
-  push.Off := aLayer * aRows * p;
+  push.Off := (aLayer * aStride + aFirst) * p;
   fVk.BatchDispatch(fGeGlu, [aCtx.fDevPleH, aCtx.fDevPle], @push,
     (aRows * p + 127) div 128);
   fBackend.RecordLinear(aCtx.fDevPleH, aRows, p, ly^.PleProj, h, aCtx.fDevTmp);
@@ -2063,7 +2069,8 @@ procedure TQwen3Vulkan.Chunk(aCtx: TQwen3VkContext; aIds: PIntegerArray;
   aNormed: PSingleArray; aHead: PtrInt);
 var
   c: TQwen3Config;
-  n, h, qw, kvw, hd, half, past, l, outRows, most, last, w, src, groups: PtrInt;
+  n, h, qw, kvw, hd, half, past, l, outRows, most, last, w, src, groups, tail, m,
+    at, tailIn, nsplits: PtrInt;
   pl: TVkAttentionPlan;
   layerAtt: TInferVkPipeline;
   qn, kn, vb, cs: TInferVkBuffer;
@@ -2077,7 +2084,7 @@ var
   sc: TScalePush;
   sinks: TInferVkBuffer;
   part: TInferVkBuffer;
-  device, share: boolean;
+  device, share, parts: boolean;
 begin
   c := fModel.Config;
   n := aCount;
@@ -2091,20 +2098,54 @@ begin
     else
       outRows := 1;
   Prepare(aCtx, past + n, n, outRows, aNormed <> nil);
-  // the key ranges of the widest split of any layer (Gemma 4: the layers
-  // group their heads differently)
-  most := 1;
+  // the shared tail computed for the last row alone, unless every row's
+  // logits are asked for or a RouteTape follows every row (as
+  // TDecoderModel.ForwardPart; a device gives no states)
+  tail := c.Layers;
+  if (n > 1) and not aAllLogits and (fModel.RouteTape = nil) then
+    tail := fModel.SharedTail;
+  // the key ranges of all rows of the widest layer (Gemma 4: the layers
+  // group their heads differently) - per layer its own rows: the one row of
+  // the shared tail may have many ranges, which times the rows of the chunk
+  // could pass the binding limit (Codex review)
+  // - in floats, each layer with its own head width (the parts of a range
+  // are HeadDim + 2 wide): the most ranges times the widest head together
+  // could pass the binding limit where no layer does (Codex review); the
+  // tail of a chunk without output never runs
+  most := 0;
+  parts := false;
   for l := 0 to c.Layers - 1 do
-    if c.Spec[l].Mixer = dmAttention then
+    if (c.Spec[l].Mixer = dmAttention) and
+       ((l < tail) or (outRows > 0) or (aNormed <> nil)) then
     begin
-      Plan(aCtx, c.Heads div c.Spec[l].KvHeads, c.Spec[l].HeadDim, c.Spec[l].Window,
-        n, past, pl);
-      most := MaxPtrInt(most, MaxPtrInt(pl.Splits, pl.WSplits));
+      // a layer of the shared tail: one row at past + n - 1
+      if l >= tail then
+      begin
+        Plan(aCtx, c.Heads div c.Spec[l].KvHeads, c.Spec[l].HeadDim,
+          c.Spec[l].Window, 1, past + n - 1, pl);
+        m := 1;
+      end
+      else
+      begin
+        Plan(aCtx, c.Heads div c.Spec[l].KvHeads, c.Spec[l].HeadDim,
+          c.Spec[l].Window, n, past, pl);
+        m := n;
+      end;
+      // the plan the dispatch below takes: the windowed one for a sliding
+      // layer (the other one is never run there - Codex review)
+      if c.Spec[l].Window > 0 then
+        nsplits := pl.WSplits
+      else
+        nsplits := pl.Splits;
+      if nsplits > 1 then
+      begin
+        parts := true;
+        most := MaxPtrInt(most, m * PartRanges(nsplits, m) * (c.Spec[l].HeadDim + 2));
+      end;
     end;
-  if most > 1 then
+  if parts then
   begin
-    NeedDevice(fVk, aCtx.fPart, Int64(c.Heads) * n *
-      PartRanges(most, n) * (fMaxHeadDim + 2) * 4);
+    NeedDevice(fVk, aCtx.fPart, Int64(c.Heads) * most * 4);
     part := aCtx.fPart;
   end
   else
@@ -2128,6 +2169,16 @@ begin
   if w > 0 then
     fModel.PerLayerTokens(aIds, n, pointer(aCtx.fPleRow),
       @p^[n * h + 2 * n * (half + fHalf2)]);
+  // the shared tail: the rotary factors of its row at past + n - 1 behind the
+  // rest (copied into place when the tail starts)
+  tailIn := n * h + 2 * n * (half + fHalf2) + n * w;
+  if tail < c.Layers then
+  begin
+    fModel.Rotary(past + n - 1, 1, @p^[tailIn], @p^[tailIn + half]);
+    if fHalf2 > 0 then
+      fModel.Rotary2(past + n - 1, 1, @p^[tailIn + 2 * half],
+        @p^[tailIn + 2 * half + fHalf2]);
+  end;
   // a single token with experts chosen on the device: no submit in between,
   // unless a RouteTape needs the host's choice (TDecoderModel.Route)
   device := (n = 1) and fRouteOnDevice and fDeviceRoutable and
@@ -2168,6 +2219,9 @@ begin
     att.Scale := c.AttentionScale; // 0: 1 / sqrt(headDim) in the shader
     merge.Rows := n;
     merge.Heads := c.Heads;
+    m := n;
+    at := past;
+    aCtx.fTailRows := 0;
     // the input norm of layer 0; every later one comes with the residual of
     // the layer before (addnorm) - the zeroing may have filled the batch
     NeedRoom(3);
@@ -2178,9 +2232,39 @@ begin
     for l := 0 to c.Layers - 1 do
     begin
       NeedRoom(LAYER_ROOM);
+      // the shared tail (Gemma 4 E2B / E4B): its layers store no keys or
+      // values, so only the row of the output goes on - none in a chunk for
+      // the cache alone; the last row of the state and of the input norm of
+      // this layer to row 0, the rotary factors of its position to the start
+      // of the sets (a binding offset would have to be aligned; the barriers
+      // of the batch order them after every read of the rows before)
+      if l = tail then
+      begin
+        if (outRows = 0) and (aNormed = nil) then
+          break;
+        fVk.BatchCopy(aCtx.fDevX, Int64(n - 1) * h * 4, aCtx.fDevX, 0, Int64(h) * 4);
+        fVk.BatchCopy(aCtx.fDevH, Int64(n - 1) * h * 4, aCtx.fDevH, 0, Int64(h) * 4);
+        if half > 0 then
+          fVk.BatchCopy(aCtx.fIn, Int64(tailIn) * 4, aCtx.fDevCos, 0,
+            Int64(half) * 2 * 4);
+        if fHalf2 > 0 then
+          fVk.BatchCopy(aCtx.fIn, (Int64(tailIn) + 2 * half) * 4, aCtx.fDevCos2, 0,
+            Int64(fHalf2) * 2 * 4);
+        m := 1;
+        at := past + n - 1;
+        qk.Rows := 1;
+        qk.Past := at;
+        split.N := c.Heads;
+        norm.Rows := 1;
+        att.Rows := 1;
+        att.Past := at;
+        merge.Rows := 1;
+      end;
+      if l >= fModel.SharedTail then
+        aCtx.fTailRows := m;
       ly := @fModel.Layers[l];
       if c.Spec[l].Mixer = dmDeltaNet then
-        RecordDeltaNet(aCtx, l, n)
+        RecordDeltaNet(aCtx, l, m)
       else
       begin
         // the shape of the heads of this layer (Gemma 4: per layer)
@@ -2193,7 +2277,7 @@ begin
         att.HeadDim := hd;
         att.KvHeads := c.Spec[l].KvHeads;
         merge.HeadDim := hd;
-        Plan(aCtx, c.Heads div c.Spec[l].KvHeads, hd, c.Spec[l].Window, n, past, pl);
+        Plan(aCtx, c.Heads div c.Spec[l].KvHeads, hd, c.Spec[l].Window, m, at, pl);
         // Gemma 4 E2B / E4B: a layer sharing the cache of an earlier one has
         // its queries only, and attends to the keys and values of that layer
         share := c.Spec[l].KvShare > 0;
@@ -2204,9 +2288,9 @@ begin
         // (a shared layer: no K and V after it, the barrier comes with Q)
         if c.Spec[l].OutputGate then
           // per head the query, then its gate - apart after the projections
-          fBackend.RecordLinear(aCtx.fDevH, n, h, ly^.Q, 2 * qw, aCtx.fDevQg, share)
+          fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.Q, 2 * qw, aCtx.fDevQg, share)
         else
-          fBackend.RecordLinear(aCtx.fDevH, n, h, ly^.Q, qw, aCtx.fDevQ, share, nil,
+          fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.Q, qw, aCtx.fDevQ, share, nil,
             ly^.QBias);
         // K=V (Gemma 4): the raw keys are the values, read before qkrope.comp
         // norms the keys (it only reads k); a shared layer: bound, not read
@@ -2214,21 +2298,21 @@ begin
           vb := aCtx.fDevV
         else if c.Spec[l].KIsV then
         begin
-          fBackend.RecordLinear(aCtx.fDevH, n, h, ly^.K, kvw, aCtx.fDevK, true, nil,
+          fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.K, kvw, aCtx.fDevK, true, nil,
             ly^.KBias);
           vb := aCtx.fDevK;
         end
         else
         begin
-          fBackend.RecordLinear(aCtx.fDevH, n, h, ly^.K, kvw, aCtx.fDevK, false, nil,
+          fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.K, kvw, aCtx.fDevK, false, nil,
             ly^.KBias);
-          fBackend.RecordLinear(aCtx.fDevH, n, h, ly^.V, kvw, aCtx.fDevV, true, nil,
+          fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.V, kvw, aCtx.fDevV, true, nil,
             ly^.VBias);
           vb := aCtx.fDevV;
         end;
         if c.Spec[l].OutputGate then
           fVk.BatchDispatch(fSplitGate, [aCtx.fDevQg, aCtx.fDevQ, aCtx.fDevGateQ], @split,
-            (n * qw + 127) div 128);
+            (m * qw + 127) div 128);
         // without head norms (Qwen2) the shader reads no qn or kn: bound to
         // the rotary factors, any buffer would do
         qk.Norm := ord(ly^.QNorm <> nil);
@@ -2259,6 +2343,13 @@ begin
           att.RowBlock := 1;
           merge.Splits := pl.WSplits;
         end;
+        // the same plans sized fPart above: never more ranges than it holds -
+        // cannot fire as the code is, kept as an assertion (a device overrun,
+        // or with one range fDevAttn bound as the parts)
+        if (att.Splits > 1) and
+           (not parts or (m * PtrInt(att.Splits) * (hd + 2) > most)) then
+          EInferError.RaiseUtf8('%.Chunk: % key ranges of % rows in layer % - % ' +
+            'floats sized', [self, att.Splits, m, l, most]);
         if (layerAtt = fDecode) or (layerAtt = fDecode16) or (layerAtt = fDecode2) or
            (layerAtt = fDecode2_16) then
           inc(fDecodeRuns);
@@ -2275,10 +2366,10 @@ begin
           groups := c.Heads;
         if aCtx.fKvF16 then
           fVk.BatchDispatch(fQkRope16, [aCtx.fDevQ, aCtx.fDevK, vb, qn, kn, cs,
-            aCtx.fDevKeys[src], aCtx.fDevValues[src]], @qk, groups, n)
+            aCtx.fDevKeys[src], aCtx.fDevValues[src]], @qk, groups, m)
         else
           fVk.BatchDispatch(fQkRope, [aCtx.fDevQ, aCtx.fDevK, vb, qn, kn, cs,
-            aCtx.fDevKeys[src], aCtx.fDevValues[src]], @qk, groups, n);
+            aCtx.fDevKeys[src], aCtx.fDevValues[src]], @qk, groups, m);
         // the attention sinks of gpt-oss; without, any buffer is bound
         att.HasSinks := ord(ly^.Sinks <> nil);
         merge.HasSinks := att.HasSinks;
@@ -2288,48 +2379,48 @@ begin
           sinks := aCtx.fDevCos;
         fVk.BatchDispatch(layerAtt, [aCtx.fDevQ, aCtx.fDevKeys[src],
           aCtx.fDevValues[src], aCtx.fDevAttn, part, sinks], @att, c.Heads div PtrInt(att.HeadBlock),
-          (n + PtrInt(att.RowBlock) - 1) div PtrInt(att.RowBlock), att.Splits);
+          (m + PtrInt(att.RowBlock) - 1) div PtrInt(att.RowBlock), att.Splits);
         if att.Splits > 1 then
-          fVk.BatchDispatch(fMerge, [part, aCtx.fDevAttn, sinks], @merge, c.Heads, n);
+          fVk.BatchDispatch(fMerge, [part, aCtx.fDevAttn, sinks], @merge, c.Heads, m);
         if c.Spec[l].OutputGate then
-          RecordElementwise(fGateMul, [aCtx.fDevAttn, aCtx.fDevGateQ], n * qw);
-        fBackend.RecordLinear(aCtx.fDevAttn, n, qw, ly^.O, h, aCtx.fDevTmp, true, nil,
+          RecordElementwise(fGateMul, [aCtx.fDevAttn, aCtx.fDevGateQ], m * qw);
+        fBackend.RecordLinear(aCtx.fDevAttn, m, qw, ly^.O, h, aCtx.fDevTmp, true, nil,
           ly^.OBias);
         // Gemma: the attention output normed before the residual
         if c.SandwichNorm then
-          RecordNorm(aCtx.fDevTmp, n, h, ly^.AttnNorm, aCtx.fDevTmp);
+          RecordNorm(aCtx.fDevTmp, m, h, ly^.AttnNorm, aCtx.fDevTmp);
       end;
       // residual and the feed-forward pre-norm, then the block
       fVk.BatchDispatch(fAddNorm, [aCtx.fDevX, aCtx.fDevTmp, Vector(ly^.PostNorm, h),
-        aCtx.fDevH], @norm, n);
+        aCtx.fDevH], @norm, m);
       case c.Spec[l].Ffn of
         dfMoe:
           if device then
             RecordMoeDevice(aCtx, l, aCtx.fDevH, aCtx.fDevTmp)
           else
-            RecordMoe(aCtx, l, n, aCtx.fDevH, aCtx.fDevTmp);
+            RecordMoe(aCtx, l, m, aCtx.fDevH, aCtx.fDevTmp);
         dfDenseMoe:
           begin
             // Gemma 4: the dense block on the pre-FFN norm, its output normed;
             // the router on its own norm of the residual, the experts on
             // theirs, their sum normed; both added
             NeedRoom(DENSEMOE_ROOM);
-            RecordDense(aCtx, l, n);
-            RecordNorm(aCtx.fDevTmp, n, h, ly^.DenseOutNorm, aCtx.fDevTmp);
-            RecordNorm(aCtx.fDevX, n, h, ly^.RouterScale, aCtx.fDevH2);
-            RecordNorm(aCtx.fDevX, n, h, ly^.MoeInNorm, aCtx.fDevH);
+            RecordDense(aCtx, l, m);
+            RecordNorm(aCtx.fDevTmp, m, h, ly^.DenseOutNorm, aCtx.fDevTmp);
+            RecordNorm(aCtx.fDevX, m, h, ly^.RouterScale, aCtx.fDevH2);
+            RecordNorm(aCtx.fDevX, m, h, ly^.MoeInNorm, aCtx.fDevH);
             if device then
               RecordMoeDevice(aCtx, l, aCtx.fDevH2, aCtx.fDevMoeOut)
             else
-              RecordMoe(aCtx, l, n, aCtx.fDevH2, aCtx.fDevMoeOut);
+              RecordMoe(aCtx, l, m, aCtx.fDevH2, aCtx.fDevMoeOut);
             // the rest of the layer: RecordMoe may leave a batch with 2 sets
             // to spare (Codex review)
             NeedRoom(DENSEMOE_TAIL);
-            RecordNorm(aCtx.fDevMoeOut, n, h, ly^.MoeOutNorm, aCtx.fDevMoeOut);
-            RecordElementwise(fAdd, [aCtx.fDevTmp, aCtx.fDevMoeOut, aCtx.fDevTmp], n * h);
+            RecordNorm(aCtx.fDevMoeOut, m, h, ly^.MoeOutNorm, aCtx.fDevMoeOut);
+            RecordElementwise(fAdd, [aCtx.fDevTmp, aCtx.fDevMoeOut, aCtx.fDevTmp], m * h);
           end;
       else
-        RecordDense(aCtx, l, n);
+        RecordDense(aCtx, l, m);
       end;
       // the rest of the layer (the experts may have left a batch with 2 sets
       // to spare), with the per-layer input
@@ -2342,26 +2433,26 @@ begin
       // (TDecoderModel.DenseBlock, DenseMoeBlock; MoeBlock has none)
       if (c.SandwichNorm and (c.Spec[l].Ffn = dfDense)) or
          (c.Spec[l].Ffn = dfDenseMoe) then
-        RecordNorm(aCtx.fDevTmp, n, h, ly^.FfnNorm, aCtx.fDevTmp);
+        RecordNorm(aCtx.fDevTmp, m, h, ly^.FfnNorm, aCtx.fDevTmp);
       // the residual, and the input norm of the next layer - Gemma 4 gates
       // the per-layer input in, then scales the whole state by the layer
       // scalar in between
       if (l < c.Layers - 1) and (ly^.Scalar = nil) and (w = 0) then
         fVk.BatchDispatch(fAddNorm, [aCtx.fDevX, aCtx.fDevTmp,
-          Vector(fModel.Layers[l + 1].InputNorm, h), aCtx.fDevH], @norm, n)
+          Vector(fModel.Layers[l + 1].InputNorm, h), aCtx.fDevH], @norm, m)
       else
       begin
-        RecordElementwise(fAdd, [aCtx.fDevX, aCtx.fDevTmp, aCtx.fDevX], n * h);
+        RecordElementwise(fAdd, [aCtx.fDevX, aCtx.fDevTmp, aCtx.fDevX], m * h);
         if w > 0 then
-          RecordPerLayer(aCtx, l, n);
+          RecordPerLayer(aCtx, l, m, n, n - m);
         if ly^.Scalar <> nil then
         begin
-          sc.N := n * h;
+          sc.N := m * h;
           sc.S := ly^.Scalar^[0];
-          fVk.BatchDispatch(fScale, [aCtx.fDevX], @sc, (n * h + 127) div 128);
+          fVk.BatchDispatch(fScale, [aCtx.fDevX], @sc, (m * h + 127) div 128);
         end;
         if (l < c.Layers - 1) and ((ly^.Scalar <> nil) or (w > 0)) then
-          RecordNorm(aCtx.fDevX, n, h, fModel.Layers[l + 1].InputNorm, aCtx.fDevH);
+          RecordNorm(aCtx.fDevX, m, h, fModel.Layers[l + 1].InputNorm, aCtx.fDevH);
       end;
       // the device starts on the first layer, then gets every fourth while
       // the host records the rest (BatchFlush: at most 7 per batch)
@@ -2376,7 +2467,7 @@ begin
       if outRows <= 1 then
       begin
         // the last row only: to the start of the scratch, its norm, the head
-        fVk.BatchCopy(aCtx.fDevX, Int64(n - 1) * h * 4, aCtx.fDevTmp, 0, Int64(h) * 4);
+        fVk.BatchCopy(aCtx.fDevX, Int64(m - 1) * h * 4, aCtx.fDevTmp, 0, Int64(h) * 4);
         RecordNorm(aCtx.fDevTmp, 1, h, fModel.FinalNorm, aCtx.fDevH);
         last := 0;
       end

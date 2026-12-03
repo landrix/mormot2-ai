@@ -1,6 +1,6 @@
 {
  "dataset": "tiny-gemma4/ple-k",
- "note": "seeded Gemma 4, 6 layers s F s | s s F: the shared layers read layer 2 (sliding) and layer 1 (full) - llama.cpp's formula would take 1 and 2; attention_k_eq_v true (layer 1 without v_proj, 1 KV head of 32); per-layer inputs of width 8, no double-wide MLP; the cases of tiny-gemma4 plus case3 (9 tokens with the padding id 0 and the highest id) and per case ple [n, layers, P]: what project_per_layer_inputs returns",
+ "note": "seeded Gemma 4, 6 layers s F s | s s F: the shared layers read layer 2 (sliding) and layer 1 (full) - the layout of the published GGUF files would take 1 and 2; attention_k_eq_v true (layer 1 without v_proj, 1 KV head of 32); per-layer inputs of width 8, no double-wide MLP; the cases of tiny-gemma4 plus case3 (9 tokens with the padding id 0 and the highest id) and per case ple [n, layers, P]: what project_per_layer_inputs returns",
  "config": {
   "architectures": [
    "Gemma4ForConditionalGeneration"
@@ -63,7 +63,7 @@
  },
  "safetensors_sha256": "ae3e15c28cf988fe23d3811a9499eb3cf755f1476bd3488ce5a1e72179a003a8",
  "environment": {
-  "created_utc": "2026-12-02T11:31:39Z",
+  "created_utc": "2026-12-03T14:16:19Z",
   "platform": "Linux aarch64",
   "python": "3.12.13",
   "torch": "2.14.1+cpu",
@@ -86,7 +86,7 @@
   "4": 2,
   "5": 1
  },
- "llama_cpp_sources": {
+ "gguf_layout_sources": {
   "3": 1,
   "4": 1,
   "5": 2

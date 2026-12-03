@@ -343,12 +343,42 @@ never a build input.
     tokenizer_config.json             9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633
     config.json                       1b28f3d2c3100f6c594754b81107428bd7b822a7f48272ca681dae9d2ec38330
     generation_config.json            d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de
+    model.safetensors                 2db5482b20d746879bb3ef79b5203e9075a2e2b98f54ec7c2f281c1477ddc550
   Dataset gemma4-chat/e2b (make_reference_d6c.py gemma4-chat-e2b, the tokenizer files and
     the template only): generated in the WSL reference (Linux aarch64), transformers
     5.19.0, tokenizers 0.23.3. Looked up for slice 8a as well: the settings of
     google/gemma-4-E4B-it @ 4ecc2ba63bcac23ba4a767fc87025b1450f84c9c and the tensors of
     ggml-org/gemma-4-E2B-it-GGUF @ 2a8538c2e2d4687953a86c422c7c623cfd022880 (Q4_0); the
     tiny models tiny-gemma4/ple* use the modeling code of transformers only.
+  Dataset gemma4-e2b (slice 8c, make_reference_d6b.py gemma4-e2b: BF16 with every matrix
+    taken to float32 inside its product): generated on the RTX computer (Windows AMD64,
+    CPU), Python 3.12.13, torch 2.14.1+cpu, transformers 5.19.0, tokenizers 0.23.3,
+    safetensors 0.8.0. Checked there: a float32 load gives byte-equal tensors.
+  Dataset gemma4-tokens/e2b (make_reference_d6d.py gemma4-tokens-e2b, the tokenizer.json
+    alone): generated in the WSL reference (Linux aarch64), tokenizers 0.23.3.
+
+  Model:     google/gemma-4-E4B-it (Apache-2.0) - https://huggingface.co/google/gemma-4-E4B-it
+  Revision:  4ecc2ba63bcac23ba4a767fc87025b1450f84c9c
+  Files (sha256), in vendor/models/gemma-4-E4B-it (gitignored; the weights only on the RTX
+  computer; chat_template.jinja, tokenizer_config.json and generation_config.json as E2B):
+    tokenizer.json                    91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc
+    config.json                       33b10c02df3c2e8536cf323d29d53262aaa2f4d11dbe19bc729373fbe90295d4
+    model.safetensors                 cfbd3d2f1cd71bd471c37fe2bf8546d5028d41e5736f64e1ca6c6b8893125503
+  Datasets gemma4-e4b and gemma4-tokens/e4b (slice 8c): as those of E2B, same environments.
+
+  Files: the GGUF files of E2B / E4B (slice 8c; gitignored, in vendor/models on the RTX
+  computer, the Q8_0 files also on the M5 Pro; stored there in lower case, the names the
+  tests look for: gemma-4-e2b-it-q8_0.gguf and so on):
+    ggml-org/gemma-4-E2B-it-GGUF @ 2a8538c2e2d4687953a86c422c7c623cfd022880
+      gemma-4-E2B-it-Q8_0.gguf        c36d5e6be0d91124d8b995f5ad4e1ab0d307f6d95cdd08308820350dbd96ad15
+      gemma-4-E2B-it-Q4_0.gguf        8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
+    ggml-org/gemma-4-E4B-it-GGUF @ 8903cb408c7df39cde2ed15fac397e6d7be92951
+      gemma-4-E4B-it-Q8_0.gguf        49008e7cc7edadf154c8748904a89ee86eb6905d220aac568f6b7b92ca6aa0c6
+      gemma-4-E4B-it-Q4_0.gguf        a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2
+    The Q8_0 files hold the weights of the folders (compared against the references); the
+    Q4_0 files those of the QAT checkpoints and the tokenizer of 26B-A4B (514906 merges,
+    no token renamed), checked against the CPU only. The Q8_0 E2B file keeps K, V and the
+    K norm of the 20 shared layers (601 tensors; the Q4_0 file 541).
 
   Model:     Qwen/Qwen3.5-0.8B (Apache-2.0) - https://huggingface.co/Qwen/Qwen3.5-0.8B
   Revision:  2fc06364715b967f1860aea9cf38778875588b17

@@ -51,6 +51,7 @@ uses
   mormot.ai.infer.threads,
   mormot.ai.infer.backend.cpu,
   mormot.ai.infer.kernels,
+  mormot.ai.infer.tokenizer,
   mormot.ai.infer.tokenizer.bpe,
   mormot.ai.infer.decoder,
   mormot.ai.infer.model.qwen3,
@@ -63,7 +64,8 @@ uses
   mormot.ai.infer.cuda,
   mormot.ai.infer.backend.cuda,
   mormot.ai.infer.model.qwen3.cuda,
-  mormot.ai.infer.sampler;
+  mormot.ai.infer.sampler,
+  mormot.ai.llm.native; // the tokenizer class of a model family
 
 type
   /// forwards to an inner backend and sums the time of Linear and Add
@@ -368,7 +370,9 @@ var
   promptLen, newTokens, threads, i, n: PtrInt;
   inner: TInferBackend;
   timed: TTimedBackend;
-  tok: TBpeTokenizer;
+  tok: TInferTokenizer;
+  family: TNativeFamily;
+  tokClass: TInferTokenizerClass;
   model: TDecoderModel;
   ctx: TQwen3Context;
   text: RawUtf8;
@@ -435,18 +439,26 @@ begin
     else
       ConsoleWrite('backend: scalar reference');
     QueryPerformanceMicroSeconds(t0);
+    // the tokenizer of the family as the client takes it (Gemma 4: its own
+    // pipeline), TBpeTokenizer for a model class without one
     if SameText(ExtractFileExt(folder), '.gguf') then
     begin
       // one llama.cpp file: its own weight types and tokenizer, the family
-      // its architecture names (qwen3 or qwen3moe)
+      // its architecture names
       model := NewDecoderModelFromGguf(folder, timed);
-      tok := TBpeTokenizer.CreateFromGguf(model.Gguf);
+      tokClass := TBpeTokenizer;
+      if NativeFamily(TDecoderModelClass(model.ClassType), family) then
+        tokClass := family.Tokenizer;
+      tok := tokClass.CreateFromGguf(model.Gguf);
     end
     else
     begin
-      tok := TBpeTokenizer.Create(IncludeTrailingPathDelimiter(folder) +
-        'tokenizer.json');
       model := NewDecoderModel(folder, timed, weights);
+      tokClass := TBpeTokenizer;
+      if NativeFamily(TDecoderModelClass(model.ClassType), family) then
+        tokClass := family.Tokenizer;
+      tok := tokClass.Create(IncludeTrailingPathDelimiter(folder) +
+        'tokenizer.json');
     end;
     QueryPerformanceMicroSeconds(t1);
     ConsoleWrite('loaded in % ms: % layers, hidden %, vocab %, weights %, peak % MB',
@@ -567,6 +579,14 @@ begin
       exit;
     end;
     model.KvF16 := GetEnvironmentVariable('LAI_KV_F16') = '1';
+    // warm-up: the pages of the mapped weights and the worker threads, with a
+    // short prompt in a context of its own
+    ctx := model.NewContext;
+    try
+      model.Forward(ctx, pointer(ids), MinPtrInt(length(ids), 64), pointer(logits));
+    finally
+      ctx.Free;
+    end;
     ctx := model.NewContext;
     try
       timed.Reset;

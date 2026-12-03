@@ -64,7 +64,7 @@
  },
  "safetensors_sha256": "2b62eafba8cff2225c002311c6bbe382d8c1dff9427e48398ef03f104aebcea9",
  "environment": {
-  "created_utc": "2026-12-02T11:31:32Z",
+  "created_utc": "2026-12-03T14:16:08Z",
   "platform": "Linux aarch64",
   "python": "3.12.13",
   "torch": "2.14.1+cpu",
@@ -87,7 +87,7 @@
   "6": 3,
   "7": 4
  },
- "llama_cpp_sources": {
+ "gguf_layout_sources": {
   "5": 3,
   "6": 3,
   "7": 4

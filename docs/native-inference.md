@@ -1858,6 +1858,89 @@ Gegenproben von 8b schlug `Gemma4MatchesCpu` dort für jeden Mutanten fehl.
   geschützten Block.
 - *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) FPC und Delphi 13 je 0 / 22.580, Delphi 7 0 / 10.168 (NVIDIA rundet `packHalf2x16` in allen 2009 Fällen zur nächsten geraden Zahl); Mac M5 Pro Vulkan 0 / 2.956; Snapdragon X Vulkan 0 / 3.019 - die erste ganz grüne Vulkan-Suite auf der Adreno.
 
+**Gemma 4 E2B/E4B, Scheibe 8c: echte Modelle und Beschneidung des Prefills (2026-12-03).**
+Anlass: Abschluss Inferenz, Punkt 8 (Konzept mit Codex-Review). Baut auf 8a und 8b auf.
+
+- *8c1, gegen transformers:* neue Datensätze `gemma4-e2b` und `gemma4-e4b`
+  (`make_reference_d6b.py`, BF16-Ordner in float32 gerechnet, vier Prompts, letzte Zeile
+  jedes Zustands, die Per-Layer-Eingaben der letzten Position, Logits, Greedy) und
+  `gemma4-tokens/e2b`, `e4b` (`make_reference_d6d.py`: E2B verwirft 267 Merges des 26B und
+  benennt Token 249788 in `<glitch_pruned_249788>` um, E4B verwirft 253; ein Fall je Merge
+  und je umbenanntem Token). `Gemma4Checkpoints` und `Gemma4GgufCheckpoints` nehmen E2B und
+  E4B auf (Form, 20 bzw. 18 geteilte Layer, Fenster 512); `Gemma4OnDevice` (CUDA, Vulkan)
+  dazu die vier GGUF-Dateien. `llm-bench` nimmt den Tokenizer der Modellfamilie und wärmt
+  die CPU vor der Messung an.
+- *Funde an den echten Dateien:* die Q8_0-Datei von E2B (`ggml-org`) enthält K, V und
+  `k_norm` der 20 geteilten Layer (601 Tensoren, die Q4_0-Datei 541) - der Lader nimmt sie
+  jetzt an, wenn sie die Form ihrer Quelle haben, und liest sie nie (Fixture
+  `ple-stale.gguf` mit Logits bitgleich zu `ple-bf16.gguf`, `bad-stale.gguf` mit falscher Form
+  abgelehnt). Die Q4_0-Dateien von E2B und E4B tragen den Tokenizer des 26B (alle 514906
+  Merges, kein Token umbenannt), die Q8_0-Dateien die korrigierten Tabellen; der
+  Tokenizer-Test erwartet das je Datei (dazu die Zahl der Tensoren und der `attn_k`).
+- *8c2, Beschneidung:* die Layer des geteilten Schlusses (`TDecoderModel.SharedTail`)
+  schreiben keinen Cache, sie lesen den einer früheren Schicht. Ein Teilstück ohne alle
+  Logits rechnet sie deshalb nur für die Ausgabezeile: beim Eintritt in den Schluss wandern
+  die letzte Zeile des Zustands (CPU auch der Einbettung für die Per-Layer-Projektion, die
+  Tabellenzeilen jedes Schluss-Layers) nach Zeile 0, die Rotationsfaktoren der Position
+  past+n-1 werden neu gesetzt, die Attention läuft mit einer Zeile an dieser Position. Ein
+  Teilstück ohne Logits und ohne `aNormed` überspringt den Schluss ganz. Nicht beschnitten
+  wird bei `aAllLogits`, bei `aOnState` (CPU), mit RouteTape und bei einer Zeile.
+  CUDA: ein zweiter Satz Rotationsfaktoren für eine Zeile wird hinter die n-Zeilen-Sätze
+  geladen (der Kernel liest die Sinuswerte bei `rows*half`), der PLE-Offset ist
+  `(l*n + n-1)*P`. Vulkan: derselbe Satz liegt hinter den Eingaben in `fIn` und wird beim
+  Eintritt an den Anfang von `fDevCos`/`fDevCos2` kopiert; die Push-Konstanten für eine
+  Zeile werden zurückgesetzt. `fPart` wird je Layer in Floats bemessen,
+  `rows * PartRanges * (HeadDim + 2)` (Codex: die Schlusszeile kann mehr Schlüsselbereiche
+  brauchen als die Zeilen davor, und die meisten Bereiche mal die breiteste Kopfdimension
+  konnten bei E2B über eine Bindung von 128 MiB gehen, wo es kein Layer tut), ohne den
+  Schluss eines Teilstücks ohne Ausgabe, mit einer Zusicherung an der Nutzung. `TailRows` am Kontext meldet für die Tests, wie viele
+  Zeilen der Schluss im letzten Teilstück gerechnet hat.
+- *Tempo* (1000 Tokens Prefill, tok/s, ohne → mit Beschneidung; Decode unverändert, auf den
+  GPUs die erzeugten Tokens gleich, per Hash verglichen):
+
+  | Gerät | E2B | E4B |
+  |---|---|---|
+  | M5 Pro CPU | 362 → 1068 | 183 → 307 |
+  | M5 Pro Vulkan | 923 → 2621 | 461 → 778 |
+  | RTX-Rechner CPU (i9-14900K) | 209 → 619 | 105 → 177 |
+  | RTX 5090 CUDA | 4727 → 9640 | 3049 → 4630 |
+  | RTX 5090 Vulkan | 2519 → 3631 | 1571 → 1950 |
+
+- *Tests:* `Gemma4SharedTail` (CPU mit Referenz- und schnellem Backend und Halbfloat-Cache;
+  CUDA, Vulkan mit `ple`, KvF16, `ple32`, `ple-k` und einem Fall mit geteilten
+  Schlüsselbereichen): Teilstücke über das Fenster, die letzte Zeile gegen alle Zeilen
+  (CPU bitgleich, Geräte in 1e-5, gegen die CPU in 1e-4 bzw. 3e-2 mit Halbfloat-Cache),
+  ein Teilstück nur für den Cache, danach drei Decode-Schritte bitgleich zu den anderen
+  Kontexten, `TailRows` je Teilstück, mit Zuständen der ganze Schluss.
+  `Gemma4SharedTailEmbeds` (CPU, CUDA, Vulkan): `aNormed` über `ForwardEmbeds` an einer
+  Kopie von `tiny-gemma4` ohne Per-Layer-Eingaben mit zwei geteilten Layern (ein Modell mit
+  Per-Layer-Eingaben braucht die Ids); an derselben Kopie (8 Experten) der RouteTape: die
+  CPU nimmt für drei Zeilen jede Wahl jedes Layers auf, das Gerät spielt sie ganz ab. `SameWeights` vergleicht die globale PLE-Projektion
+  (ein Ordner macht sie beim Laden zu Q8_0, die GGUF-Datei behält BF16: blockweise in einem
+  Quantisierungsschritt) und `PleTableNear` die Tabelle.
+- *Gegenproben:* CPU 11, Vulkan 12 (Snapdragon), CUDA 12 (RTX), alle gefangen: Position der
+  Schlusszeile, fehlende Kopie von Zustand, Einbettung oder Normzeile, PLE-Zeile 0,
+  Rotationsfaktoren nicht neu gesetzt, Schluss eine Schicht zu früh, Beschneidung trotz
+  `aAllLogits` oder Zuständen, Attention-Länge, Überspringen trotz `aNormed`, Beschneidung
+  trotz RouteTape, `fPart` nur für die vorderen Zeilen bemessen (über die Zusicherung).
+- *Reviews:* Konzept Codex. Code: Claude-Finder ohne P0/P1 (umgesetzt: der Fall mit
+  geteilten Schlüsselbereichen, Tensorzahl im Tokenizer-Test). Codex: umgesetzt die
+  `fPart`-Bemessung je Layer (P1), GGUF-only-Ordner in den Checkpoint-Tests, `SameWeights`
+  mit globaler Projektion und Tabelle, die Umbenennung als feste Erwartung, `aNormed`-Test,
+  Dateinamen in `UPSTREAM_BASE`, Tokenizer-Notizen auf die Q8_0-Dateien beschränkt. Zweite
+  Runde: `fPart` in Floats je Layer (P1), Ordner mit Index ohne Shards, `Q8RowsNear` mit der
+  gespeicherten Halbfloat-Skala und NaN-fest, der temporäre Ordner exklusiv, der
+  RouteTape-Test, die Schreibweise von Token 249788 auch aus dem GGUF. Dazu aus 8a: Lader,
+  Test, Generator und Doku schrieben die Anordnung der geteilten Quellen in GGUF-Dateien
+  llama.cpp zu, ohne Lauf dafür - jetzt „Anordnung der veröffentlichten Dateien, andere
+  nicht entschieden“ (auch die Felder der Referenz-Manifeste). Dritte Runde: `fPart` nach
+  dem Plan, den der Layer wirklich nimmt (gleitend oder voll), nur Pläne mit mehr als einem
+  Bereich; die gespeicherte Skala selbst gegen die der Quelle geprüft; beide Modelle mit
+  gleichen Formen, bevor `SameWeights` liest; die Kopie ohne Schreibschutz und ihr Löschen
+  geprüft.
+- *Offen:* die Vulkan-PLE-Projektion in Teilen (Backlog).
+- *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) FPC und Delphi 13 je 0 / 25.761, Delphi 7 0 / 10.410; Mac M5 Pro Qwen3 0 / 3.886, Gemma4 0 / 171, Vulkan 0 / 3.043 (vor der letzten Testverschärfung von `Q8RowsNear`); Snapdragon X Qwen3 0 / 5.395, Gemma4 0 / 235, GGUF 0 / 277, Vulkan 0 / 3.106. Gegenproben: Mutationen der Beschneidung auf CPU (m1-m11), Vulkan (v1-v12, Snapdragon) und CUDA (c1-c12, RTX), jede gefangen - die der Bemessung von `fPart` (v10, c10) über die Zusicherung an der Nutzung.
+
 **Gemma 4 E2B/E4B, Scheibe 8b: CUDA und Vulkan (2026-12-02).** Anlass: Abschluss Inferenz,
 Punkt 8 (Konzept mit Codex-Review). Baut auf 8a auf; die Rechnung ist die der CPU.
 
@@ -1983,13 +2066,12 @@ Punkt 8 (Konzept mit Codex-Review). Baut auf 8a auf; die Rechnung ist die der CP
   anderer unbekannter Tensor bleibt ein Fehler.
 - *Laden (GGUF):* `embedding_length_per_layer_input`, `attention.shared_kv_layers`,
   `feed_forward_length` als Array; `per_layer_token_embd`, `per_layer_model_proj`,
-  `per_layer_proj_norm`, `blk.N.inp_gate`, `proj`, `post_norm`. llama.cpp rechnet die Quelle
-  als „erster geteilter Layer minus 2 (gleitend) bzw. minus 1 (voll)“ (`kv_source_impl` in
-  `src/models/gemma4.cpp` Z. 11-17 des gepinnten Commits, gelesen, nicht ausgeführt) - bei
-  E2B/E4B dasselbe wie transformers; eine Datei, bei der beides abweicht, wird abgelehnt,
-  ebenso weniger als zwei Layer vor den geteilten (llama.cpp verlangt sie per Assert - wie
-  die Formel aus dem Quelltext, nicht mit llama.cpp ausgeführt; der Test prüft unseren
-  Lader, nicht llama.cpp).
+  `per_layer_proj_norm`, `blk.N.inp_gate`, `proj`, `post_norm`. Eine GGUF-Datei wird nur in
+  der Anordnung der veröffentlichten E2B/E4B-Dateien angenommen: Quelle eines geteilten
+  Layers „erster geteilter Layer minus 2 (gleitend) bzw. minus 1 (voll)“, bei E2B/E4B
+  dasselbe wie transformers; jede andere Anordnung ist nicht entschieden und wird
+  abgelehnt, ebenso weniger als zwei Layer vor den geteilten (Nachtrag 8c: eine frühere
+  Fassung schrieb die Regel einem anderen Werkzeug zu, ohne Lauf dafür).
   Die Zahlen aus `config.json` und den Metadaten werden als Int64 geprüft, bevor sie in
   `PtrInt` landen (auf Win32 würde ein riesiger Wert sonst umbrechen).
 - *GGUF-Leser (vorbestehend, Codex-Review):* er begrenzte die Werte eines Tensors durch die
@@ -2009,7 +2091,8 @@ Punkt 8 (Konzept mit Codex-Review). Baut auf 8a auf; die Rechnung ist die der CP
   - `Gemma4PerLayerMatchesReference`: drei Tiny-Modelle aus transformers
     (`tiny-gemma4/ple` in der Form von E2B: 8 Layer `s s F s F | s s F`, P = 8, geteilt 3,
     doppelt breit, mit den überzähligen K/V-Tensoren; `ple32` in der Form von E4B mit P = 32;
-    `ple-k`: Quellen, die llama.cpp anders rechnet, und K = V im Quell-Layer). Jeder Zustand
+    `ple-k`: Quellen in einer anderen Anordnung als die veröffentlichten Dateien, und K = V
+    im Quell-Layer). Jeder Zustand
     (auch die Per-Layer-Eingaben) in 3e-4 - in Layer 7 von `ple32` summieren sich Werte um 10
     zu einem nahe 0, gemessen 2,03e-4, die Logits in 1e-4 -, Greedy, ein Fall mit der
     Padding-Id und der höchsten Id. Der Cache (53 Positionen, das Fenster 5 wandert) in
@@ -2035,7 +2118,7 @@ Punkt 8 (Konzept mit Codex-Review). Baut auf 8a auf; die Rechnung ist die der CP
 - *Gegenproben:* 22 eingebaute Fehler, alle gefangen: Basis des eigenen Layers statt der
   Quelle, PLE nach dem Skalar, ohne 2^-0.5, ohne sqrt(P), Tabelle zeilen- statt
   schichtweise, immer die Projektion von Layer 0, die globale FFN-Breite, die falsche
-  Quelle, die llama.cpp-Prüfung aus, die überzähligen Tensoren nicht gezählt, keine
+  Quelle, die Prüfung der Anordnung aus, die überzähligen Tensoren nicht gezählt, keine
   Zeilenprüfung, `ForwardEmbeds` erlaubt, K = V im geteilten Layer behalten, ohne die PLE-
   Norm, ohne die Norm nach der Projektion, die falsche RoPE im geteilten Layer, die
   32er-Prüfung von P aus, das MLP nicht doppelt breit, das kleine Template mit leerem Kanal,

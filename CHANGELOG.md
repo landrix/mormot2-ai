@@ -9,6 +9,19 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-12
 
+- **2026-12-03 - Point 8c: Gemma 4 E2B and E4B against transformers, prefill pruning of
+  the shared tail.** New reference datasets `gemma4-e2b`, `gemma4-e4b` (the folders in
+  float32) and `gemma4-tokens/e2b`, `e4b` (E2B drops 267 merges of the 26B tokenizer and
+  renames token 249788, E4B drops 253); checkpoints of folder and GGUF, both GPUs. The
+  layers of the shared tail store no keys or values, so a prompt chunk now takes only its
+  output row through them (CPU, CUDA, Vulkan; not with all logits, states or a route tape;
+  a chunk without output skips them): prefill of 1000 tokens E2B 4,727 -> 9,640 tok/s on
+  CUDA, 209 -> 619 on the CPU of the RTX machine, M5 Pro Vulkan 923 -> 2,621; decode
+  unchanged. Found on the real files: the Q8_0 E2B file of ggml-org keeps K, V and the K
+  norm of the shared layers (now accepted when shaped as their source, never read); the
+  Q4_0 E2B/E4B files carry the 26B tokenizer. `fPart` sized per layer for the one-row tail
+  (Codex review). Runs: RTX (i9-14900K, RTX 5090, Windows x64) FPC and Delphi 13 0 / 25,761 each, Delphi 7 0 / 10,410; Mac M5 Pro Qwen3 0 / 3,886, Gemma4 0 / 171, Vulkan 0 / 3,043; Snapdragon X Qwen3 0 / 5,395, Gemma4 0 / 235, GGUF 0 / 277, Vulkan 0 / 3,106. Mutations of the pruning on CPU, Vulkan and CUDA each caught.
+
 - **2026-12-03 - B25: the Adreno X1-85 Vulkan comparisons.** `qkrope.comp` rounds the
   half-float KV cache to nearest even itself (`halfRne`): `packHalf2x16` truncated on that
   driver (a probe: 4096 of 4096 halves truncated), every cached value a little smaller - Gemma 4
@@ -37,7 +50,7 @@ RTX 5090 unless stated otherwise.
   layer, no K or V of their own, no rows held), a dense width per layer (`FfnWidth`, the
   double-wide MLP of E2B); `dxKvShare`, `dxPerLayerInput`, `dxFfnWidth` (the devices refuse
   them until 8b). Folder (the stale K/V of the shared layers in the published files checked
-  and skipped) and GGUF (refused where llama.cpp reads another cache).
+  and skipped) and GGUF (refused in another layout than the published files).
   `TGemma4SmallChatTemplate`: the template of E2B/E4B without the empty thought channel,
   picked by its jinja. New fixtures `tiny-gemma4/ple`, `ple32`, `ple-k`, their GGUF files and
   `gemma4-chat/e2b`. gemma-4-E2B-it answers behind `ILlmClient` from its folder and its Q4_0
