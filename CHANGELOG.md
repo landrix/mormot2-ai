@@ -9,6 +9,14 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-12
 
+- **2026-12-03 - B25: the Adreno X1-85 Vulkan comparisons.** `qkrope.comp` rounds the
+  half-float KV cache to nearest even itself (`halfRne`): `packHalf2x16` truncated on that
+  driver (a probe: 4096 of 4096 halves truncated), every cached value a little smaller - Gemma 4
+  with a half-float cache beyond its tolerance since the test came. New `HalfRounding` test on
+  Vulkan and CUDA (the stored halves bit for bit `InferSingleToHalf`). The Qwen2.5 Q4_K_M
+  comparison flipped with the vectorised exp of the CPU (B22 2b, bisected): a step where the
+  two choose otherwise must now be a near tie on both sides. Runs: RTX 5090 FPC and Delphi 13 0 / 22,580 each, Delphi 7 0 / 10,168; Mac M5 Pro Vulkan 0 / 2,956; Snapdragon X Vulkan 0 / 3,019 (the first fully green Vulkan suite on the Adreno).
+
 - **2026-12-02 - Point 8b: Gemma 4 E2B and E4B on CUDA and Vulkan.** The per-layer table
   stays on the host (`TDecoderModel.PerLayerTokens`, rows checked up front by
   `CheckPerLayerRows`); one projection over all layers and the new kernel / shader

@@ -13,8 +13,11 @@
 //   holds rot / 2 per row), the others pass as normed (Qwen3.5, slice D7e2);
 //   0: all of them
 // - -DKVF16 (SPV_QKROPE_F16): the cache holds k and v as half floats, two to
-//   a word (packHalf2x16: core GLSL, no 16-bit storage extension), each
-//   invocation storing whole words; headDim then a multiple of 4
+//   a word (core GLSL, no 16-bit storage extension), each invocation storing
+//   whole words; headDim then a multiple of 4; rounded to nearest even here
+//   (halfRne) - packHalf2x16 rounds as the driver chooses, and the Adreno
+//   X1-85 rounds toward zero (backlog B25: every value of the cache a little
+//   smaller, the logits of Gemma 4 beyond the tolerance)
 #version 450
 
 layout(local_size_x = 128) in;
@@ -44,6 +47,52 @@ layout(push_constant) uniform Push {
 
 shared float partial[128];
 shared float normed[512];
+
+#ifdef KVF16
+// the 16 bits of f as a half float, rounded to nearest even: the rounding of
+// InferSingleToHalf (the CPU) and of cvt.rn.f16.f32 (CUDA)
+uint halfRne(float f)
+{
+  uint b = floatBitsToUint(f);
+  uint s = (b >> 16) & 0x8000u;
+  int e = int((b >> 23) & 0xffu);
+  uint m = b & 0x7fffffu;
+  if (e == 255) // infinity, or NaN kept quiet with its top payload bits
+    return m == 0u ? (s | 0x7c00u) : (s | 0x7e00u | (m >> 13));
+  e = e - 127 + 15;
+  if (e >= 31) // too large: infinity
+    return s | 0x7c00u;
+  uint h;
+  uint rest;
+  uint mid;
+  if (e <= 0)
+  {
+    // a subnormal half (or zero): the implicit bit shifted in
+    if (e < -10)
+      return s;
+    m = m | 0x800000u;
+    uint r = uint(14 - e);
+    h = m >> r;
+    rest = m & ((1u << r) - 1u);
+    mid = 1u << (r - 1u);
+  }
+  else
+  {
+    h = (uint(e) << 10) | (m >> 13);
+    rest = m & 0x1fffu;
+    mid = 0x1000u;
+  }
+  // a carry into the exponent is the correct result, up to infinity
+  if ((rest > mid) || ((rest == mid) && ((h & 1u) != 0u)))
+    h++;
+  return s | h;
+}
+
+uint packHalfRne(vec2 v)
+{
+  return halfRne(v.x) | (halfRne(v.y) << 16);
+}
+#endif
 
 void main()
 {
@@ -127,10 +176,10 @@ void main()
         }
         o[e] = x;
       }
-      kc[(dst + c) >> 1] = packHalf2x16(o);
+      kc[(dst + c) >> 1] = packHalfRne(o);
     }
     for (uint c = 2u * t; c < d; c += 256u)
-      vc[(dst + c) >> 1] = packHalf2x16(vec2(v[src + c], v[src + c + 1u]) * vinv);
+      vc[(dst + c) >> 1] = packHalfRne(vec2(v[src + c], v[src + c + 1u]) * vinv);
     return;
   }
 #endif

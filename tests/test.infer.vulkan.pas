@@ -1822,12 +1822,21 @@ end;
 procedure TTestInferVulkan.Qwen25GgufMatchesCpu;
 const
   STEPS = 16;
+  /// a step where the two choose another token: the margin between both
+  // tokens on either side at most this (in logits of 12 to 18) - Q4_K_M on
+  // the Adreno X1-85 chose otherwise in 4 of 16 steps since the vectorised
+  // exp of the CPU (B22 2b), margins 0.018 to 0.073 there and 0.041 to 0.222
+  // on the device (backlog B25)
+  TIE = 0.3;
+  /// the steps that must agree: Q8_0 as before, Q4_K_M 12 (4 near ties
+  // measured on the Adreno)
+  MINAGREE: array[0..1] of PtrInt = (14, 12);
   FILES: array[0..1] of TFileName = (
     'qwen2.5-0.5b-instruct-q8_0.gguf', 'qwen2.5-0.5b-instruct-q4_k_m.gguf');
   KINDS: array[0..1] of RawUtf8 = ('Q8_0', 'Q4_K_M');
 var
   gguf: TFileName;
-  i, v, agree, f: PtrInt;
+  i, v, agree, ties, g, f: PtrInt;
   gpu: TInferVulkanBackend;
   cpu: TInferCpuFastBackend;
   model: TDecoderModel;
@@ -1897,6 +1906,7 @@ begin
       vk.Forward(c2, pointer(prompt), length(prompt), pointer(l2));
       worst := 1;
       agree := 0;
+      ties := 0;
       for i := 0 to STEPS - 1 do
       begin
         cmp := InferCompare(pointer(l2), pointer(l1), v, 0.05, 0.02);
@@ -1906,17 +1916,21 @@ begin
         if cmp.NonFinite <> 0 then
           worst := -1;
         id := InferArgMax(pointer(l1), v);
-        if InferArgMax(pointer(l2), v) = id then
-          inc(agree);
+        g := InferArgMax(pointer(l2), v);
+        if g = id then
+          inc(agree)
+        else if (l1[id] - l1[g] <= TIE) and (l2[g] - l2[id] <= TIE) then
+          inc(ties);
         // the CPU's token to both: the comparison stays on one path
         model.Forward(c1, @id, 1, pointer(l1));
         vk.Forward(c2, @id, 1, pointer(l2));
       end;
-      AddConsole('Qwen2.5-0.5B % on %: lowest logits cosine %, argmax agrees % of %',
-        [KINDS[f], fVk.DeviceName, worst, agree, STEPS]);
+      AddConsole('Qwen2.5-0.5B % on %: lowest logits cosine %, argmax agrees % of %, ' +
+        '% near ties', [KINDS[f], fVk.DeviceName, worst, agree, STEPS, ties]);
       CheckUtf8(worst >= 0.99, 'Qwen2.5 % logits cosine %', [KINDS[f], worst]);
-      CheckUtf8(agree >= STEPS - 2, 'Qwen2.5 % argmax agrees % of %',
-        [KINDS[f], agree, STEPS]);
+      // every other choice a near tie, and most of them the same
+      CheckUtf8((agree + ties = STEPS) and (agree >= MINAGREE[f]),
+        'Qwen2.5 % argmax agrees % of %, % near ties', [KINDS[f], agree, STEPS, ties]);
     finally
       c2.Free;
       c1.Free;
@@ -3702,7 +3716,12 @@ var
   begin
     result := TInferVkBuffer.Create(fVk, length(v) * 4 + 4, true);
     if v <> nil then
-      fVk.Upload(result, 0, pointer(v), length(v) * 4);
+      try
+        fVk.Upload(result, 0, pointer(v), length(v) * 4);
+      except
+        result.Free; // the caller never sees it
+        raise;
+      end;
   end;
 
   procedure Near(const a, b: TSingleDynArray; aTol: double; const aWhat: RawUtf8);
@@ -4002,6 +4021,141 @@ var
     end;
   end;
 
+  // h as the CPU rounds f, a NaN as any NaN
+  function SameHalf(h: word; f: single): boolean;
+  var
+    e: word;
+  begin
+    e := InferSingleToHalf(f);
+    if (e and $7c00 = $7c00) and (e and $3ff <> 0) then
+      result := (h and $7c00 = $7c00) and (h and $3ff <> 0)
+    else
+      result := h = e;
+  end;
+
+  // the half floats qkrope.comp stores, bit for bit those of the CPU
+  // (InferSingleToHalf: rounded to nearest even) - backlog B25: the Adreno
+  // X1-85 rounded toward zero through packHalf2x16
+  procedure HalfRounding;
+  var
+    kk, vv, cs: TSingleDynArray;
+    bk, bv, bcs, bkc, bvc: TInferVkBuffer;
+    hk, hv: array of word;
+    qk: TQkPush;
+    i, bad, rne, rtz, differ: PtrInt;
+    seed, h, b, n, t: cardinal;
+    probe: TInferVkPipeline;
+  begin
+    // 4096 keys and values: random ones, ties halfway between two halves
+    // (normal and subnormal, the lower one even or odd), beyond the largest
+    // half, below half the smallest one
+    Fill(kk, 4096, 77, 3);
+    seed := 5;
+    for i := 1024 to 3071 do
+    begin
+      seed := seed * 1103515245 + 12345;
+      h := (seed shr 8) mod $7bff;
+      kk[i] := (InferHalfToSingle(word(h)) + InferHalfToSingle(word(h + 1))) / 2;
+      if seed and $80000000 <> 0 then
+        kk[i] := -kk[i];
+    end;
+    kk[3072] := 65520; // halfway beyond the largest half: infinity
+    kk[3073] := -1e6;
+    kk[3074] := 2.9e-8; // below half the smallest subnormal: zero
+    kk[3075] := -3e-8; // above it: the smallest subnormal
+    kk[3076] := 0;
+    // both infinities, a NaN with a payload, minus zero - as bits, on the
+    // keys only: the values are multiplied by the value norm factor (1 here),
+    // and a driver need not keep a special value through it
+    PCardinal(@kk[3077])^ := $7f800000;
+    PCardinal(@kk[3078])^ := $ff800000;
+    PCardinal(@kk[3079])^ := $ffc12345;
+    PCardinal(@kk[3080])^ := $80000000;
+    SetLength(vv, 4096);
+    for i := 0 to 4095 do
+      vv[i] := kk[4095 - i];
+    for i := 3077 to 3080 do
+      vv[4095 - i] := 1.5;
+    SetLength(cs, 64);
+    bk := nil;
+    bv := nil;
+    bcs := nil;
+    bkc := nil;
+    bvc := nil;
+    try
+      bk := Up(kk);
+      bv := Up(vv);
+      bcs := Up(cs);
+      bkc := TInferVkBuffer.Create(fVk, 4096 * 2, true);
+      bvc := TInferVkBuffer.Create(fVk, 4096 * 2, true);
+      // 64 rows of one KV head of 64, stored as they are: no norm, no rotary
+      // positions, no value norm, no query head
+      qk.Rows := 64;
+      qk.Heads := 0;
+      qk.KvHeads := 1;
+      qk.HeadDim := 64;
+      qk.Past := 0;
+      qk.Eps := 1e-6;
+      qk.Norm := 0;
+      qk.Rope := 0;
+      qk.Rot := 0;
+      qk.VNorm := 0;
+      fVk.Run(pQk16, [bk, bk, bv, bcs, bcs, bcs, bkc, bvc], @qk, 1, 64);
+      SetLength(hk, 4096);
+      SetLength(hv, 4096);
+      fVk.Download(bkc, 0, pointer(hk), 4096 * 2);
+      fVk.Download(bvc, 0, pointer(hv), 4096 * 2);
+      bad := 0;
+      for i := 0 to 4095 do
+      begin
+        if not SameHalf(hk[i], kk[i]) then
+          inc(bad);
+        if not SameHalf(hv[i], vv[i]) then
+          inc(bad);
+      end;
+      CheckUtf8(bad = 0, 'cache halves rounded as on the CPU: % of 8192 otherwise',
+        [bad]);
+      // how the driver rounds in packHalf2x16, reported (halfprobe.comp): the
+      // Adreno X1-85 truncated (backlog B25)
+      probe := TInferVkPipeline.Create(fVk, @SPV_HALFPROBE, length(SPV_HALFPROBE), 2, 4);
+      try
+        n := 2048;
+        fVk.Run(probe, [bk, bkc], @n, (n + 127) div 128);
+        fVk.Download(bkc, 0, pointer(hk), 4096 * 2);
+      finally
+        probe.Free;
+      end;
+      // over the normal halves where the two roundings differ
+      differ := 0;
+      rne := 0;
+      rtz := 0;
+      for i := 0 to 4095 do
+      begin
+        b := PCardinal(@kk[i])^;
+        if (((b shr 23) and $ff) <= 112) or (((b shr 23) and $ff) >= 143) then
+          continue;
+        // truncated: the low 13 bits of the mantissa dropped
+        t := ((b shr 16) and $8000) or ((((b shr 23) and $ff) - 112) shl 10) or
+          ((b and $7fffff) shr 13);
+        if t = InferSingleToHalf(kk[i]) then
+          continue;
+        inc(differ);
+        if hk[i] = InferSingleToHalf(kk[i]) then
+          inc(rne);
+        if hk[i] = t then
+          inc(rtz);
+      end;
+      AddConsole('% packHalf2x16: of % values where the roundings differ, % ' +
+        'rounded to nearest even, % truncated', [fVk.DeviceName, differ, rne, rtz]);
+    finally
+      bvc.Free;
+      bkc.Free;
+      bcs.Free;
+      bv.Free;
+      bk.Free;
+    end;
+  end;
+
   procedure GeGluAndScale(aCount: PtrInt);
   var
     g, u, u2, gc: TSingleDynArray;
@@ -4110,6 +4264,7 @@ begin
   pPle := TInferVkPipeline.Create(fVk, @SPV_PLEINPUTS, length(SPV_PLEINPUTS), 3,
     SizeOf(TPlePush));
   try
+    HalfRounding;
     GeGluAndScale(100003);
     // the per-layer inputs of Gemma 4 E2B / E4B (slice 8b): P = 256 as there
     // (every lane takes two values), of 35 layers; a small projection where

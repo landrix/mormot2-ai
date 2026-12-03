@@ -1820,6 +1820,44 @@ Think-Id, auf Vulkan kein K-Bias und immer die Head-Norm, auf CUDA kein Bias und
 Head-Norm) - alle scheitern. Review: Claude-Finder und Codex ohne Befund; der Finder vermisste den Test
 für leere Argumente (`{}`), jetzt da.
 
+**B25: zwei Vulkan-Vergleiche auf der Adreno X1-85 (2026-12-03).** Anlass: die Vulkan-Suite
+auf dem Snapdragon-Laptop war seit 2e rot (2 Prüfungen) und verdeckte neue Fehler - bei den
+Gegenproben von 8b schlug `Gemma4MatchesCpu` dort für jeden Mutanten fehl.
+
+- *Eingegrenzt:* ältere Commits in einem Worktree gebaut und auf der Adreno gerechnet.
+  `Gemma4MatchesCpu` (F32 mit Halbfloat-Cache, relativer Fehler 0,0238 bei 0,015 erlaubt) war
+  schon beim Commit rot, der den Test brachte (`aaf53de`, D6e2) - keine Regression, die
+  Toleranz war auf der RTX gemessen. `Qwen25GgufMatchesCpu` (Q4_K_M, Argmax 12 von 16, 14
+  verlangt) war bis `6208e1a` grün und ab `5098254` rot: das vektorisierte `exp` des
+  schnellen CPU-Backends (B22 2b) - die Vulkan-Seite blieb gleich, die CPU-Referenz rückte.
+- *Halbfloat-Cache:* ein Messversuch speicherte 4096 bekannte Werte über `qkrope.comp -DKVF16`
+  (ohne Norm und RoPE): jeder gespeicherte Halbfloat glich dem abgeschnittenen Wert, nur 2002
+  dem zur nächsten geraden Zahl gerundeten - `packHalf2x16` schneidet auf diesem Treiber ab,
+  jeder Wert im Cache wird etwas kleiner. Die CPU (`InferSingleToHalf`) und CUDA
+  (`cvt.rn.f16.f32`) runden zur nächsten geraden Zahl. Behoben: `qkrope.comp` rundet selbst
+  (`halfRne`, eine Übertragung von `InferSingleToHalf` samt NaN, Unendlich und subnormalen
+  Werten), `packHalf2x16` wird nicht mehr zum Schreiben genutzt. Danach liegt
+  `Gemma4MatchesCpu` auf der Adreno in der Toleranz. Neuer Test `HalfRounding` (Vulkan und
+  CUDA): die gespeicherten Halbfloats Bit für Bit die von `InferSingleToHalf` (ein NaN als
+  irgendein NaN: CUDA behält die Nutzbits nicht) - zufällige
+  Werte, genau mittige zwischen zwei Halbfloats (gerade und ungerade, normal und subnormal),
+  Überlauf, Unterlauf, beide Unendlich, NaN, −0 (die Sonderwerte nur als Keys: Values
+  laufen durch die Multiplikation mit dem Normfaktor). Derselbe Test meldet über
+  `tools/vk/halfprobe.comp`, wie der Treiber in `packHalf2x16` rundet - die Adreno X1-85: von
+  2009 Werten, bei denen die beiden Rundungen auseinandergehen, alle abgeschnitten.
+- *Qwen2.5 Q4_K_M:* an den 4 abweichenden Schritten lagen die beiden besten Tokens auf der CPU
+  0,018 bis 0,073 und auf der Adreno 0,041 bis 0,222 auseinander (Logits 12 bis 18) - knappe
+  Entscheidungen, die Q8-Aktivierungen der CPU gegen float auf dem Gerät kippen. Der Test
+  verlangt jetzt: ein abweichender Schritt ist auf beiden Seiten knapp (Abstand ≤ 0,3),
+  bei Q4_K_M mindestens 12 von 16 gleich, bei Q8_0 wie bisher 14; der Kosinus ≥ 0,99
+  bleibt.
+- *Gegenproben:* 5, alle gefangen: `packHalf2x16` zurück für k, für v, Halbe aufgerundet statt
+  zur geraden Zahl, die Grenze der subnormalen Werte verschoben, die Knapp-Schranke 0,01.
+- *Reviews:* Codex: `halfRne` gleich `InferSingleToHalf` (an allen Mittelpunkten nachgerechnet);
+  umgesetzt Q8_0 wieder mit 14 von 16, Sonderwerte im Rundungstest, die Puffer im
+  geschützten Block.
+- *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) FPC und Delphi 13 je 0 / 22.580, Delphi 7 0 / 10.168 (NVIDIA rundet `packHalf2x16` in allen 2009 Fällen zur nächsten geraden Zahl); Mac M5 Pro Vulkan 0 / 2.956; Snapdragon X Vulkan 0 / 3.019 - die erste ganz grüne Vulkan-Suite auf der Adreno.
+
 **Gemma 4 E2B/E4B, Scheibe 8b: CUDA und Vulkan (2026-12-02).** Anlass: Abschluss Inferenz,
 Punkt 8 (Konzept mit Codex-Review). Baut auf 8a auf; die Rechnung ist die der CPU.
 

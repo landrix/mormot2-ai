@@ -303,18 +303,6 @@ Tencents AngelSpec).
   mit Review. Bezug zum Gateway: spekulatives Decoding und Batching mehrerer Anfragen konkurrieren
   um dieselbe freie Rechenleistung.
 
-## B25 — Adreno: zwei Vulkan-Vergleiche über der Toleranz (aufgenommen 2026-11-30)
-
-Befund beim 2e-Lauf auf dem Snapdragon X (Adreno X1-85), mit HEAD vor 2e identisch, also
-vorbestehend: `TTestInferVulkan.Qwen25GgufMatchesCpu` - Qwen2.5 Q4_K_M, Argmax stimmt in 12 von 16
-Schritten (verlangt 14) - und `Gemma4MatchesCpu` - Gemma 4 F32 mit F16-KV-Cache, relativer
-Fehler der Prompt-Logits 0,024. NVIDIA (RTX 5090) und Apple (M5 Pro) sind grün. Seit wann es
-so ist, ist offen (die Adreno-Vulkan-Suite lief zuletzt nicht in jeder Scheibe mit).
-
-- *Nächster Schritt:* den letzten grünen Adreno-Stand eingrenzen (ältere Commits bauen), dann
-  klären, ob Adreno-Arithmetik (F16-Rundung, `exp`) oder ein Kernel-Fehler dahintersteckt;
-  erst dann Toleranz oder Code ändern.
-
 ## Weitere Punkte nur bei Bedarf
 
 - **Metal-Backend (aus B8):** Unter MoltenVK ist die GPU des M2 Pro bei 200 Tokens im Prefill

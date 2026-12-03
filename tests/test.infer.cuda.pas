@@ -1477,6 +1477,95 @@ var
   end;
 
   // GeGLU (Gemma) and the layer scalar against the CPU
+  // h as the CPU rounds f, a NaN as any NaN
+  function SameHalf(h: word; f: single): boolean;
+  var
+    e: word;
+  begin
+    e := InferSingleToHalf(f);
+    if (e and $7c00 = $7c00) and (e and $3ff <> 0) then
+      result := (h and $7c00 = $7c00) and (h and $3ff <> 0)
+    else
+      result := h = e;
+  end;
+
+  // the half floats qkrope16 stores, bit for bit those of the CPU
+  // (InferSingleToHalf: rounded to nearest even; backlog B25)
+  procedure HalfRounding;
+  var
+    kk, vv, cs, hk, hv: TSingleDynArray;
+    pk, pv, pcs, pkc, pvc: TCuDevicePtr;
+    rows, heads, kvHeads, headDim, past, norm, rope, rot, vnorm: cardinal;
+    eps: single;
+    i, bad: PtrInt;
+    seed, h: cardinal;
+  begin
+    // 4096 keys and values: random ones, ties halfway between two halves
+    // (normal and subnormal, the lower one even or odd), beyond the largest
+    // half, below half the smallest one
+    Fill(kk, 4096, 77, 3);
+    seed := 5;
+    for i := 1024 to 3071 do
+    begin
+      seed := seed * 1103515245 + 12345;
+      h := (seed shr 8) mod $7bff;
+      kk[i] := (InferHalfToSingle(word(h)) + InferHalfToSingle(word(h + 1))) / 2;
+      if seed and $80000000 <> 0 then
+        kk[i] := -kk[i];
+    end;
+    kk[3072] := 65520; // halfway beyond the largest half: infinity
+    kk[3073] := -1e6;
+    kk[3074] := 2.9e-8; // below half the smallest subnormal: zero
+    kk[3075] := -3e-8; // above it: the smallest subnormal
+    kk[3076] := 0;
+    // both infinities, a NaN with a payload, minus zero - as bits, on the
+    // keys only: the values are multiplied by the value norm factor (1 here),
+    // and a driver need not keep a special value through it
+    PCardinal(@kk[3077])^ := $7f800000;
+    PCardinal(@kk[3078])^ := $ff800000;
+    PCardinal(@kk[3079])^ := $ffc12345;
+    PCardinal(@kk[3080])^ := $80000000;
+    SetLength(vv, 4096);
+    for i := 0 to 4095 do
+      vv[i] := kk[4095 - i];
+    for i := 3077 to 3080 do
+      vv[4095 - i] := 1.5;
+    SetLength(cs, 64);
+    SetLength(hk, 2048); // 4096 halves
+    SetLength(hv, 2048);
+    pk := Up(kk);
+    pv := Up(vv);
+    pcs := Up(cs);
+    pkc := Up(hk);
+    pvc := Up(hv);
+    // 64 rows of one KV head of 64, stored as they are: no norm, no rotary
+    // positions, no value norm, no query head
+    rows := 64;
+    heads := 0;
+    kvHeads := 1;
+    headDim := 64;
+    past := 0;
+    eps := 1e-6;
+    norm := 0;
+    rope := 0;
+    rot := 0;
+    vnorm := 0;
+    fCu.Enqueue(kQk16, [@pk, @pk, @pv, @pcs, @pcs, @pcs, @pkc, @pvc, @rows, @heads,
+      @kvHeads, @headDim, @past, @eps, @norm, @rope, @rot, @vnorm], 1, 128, 64);
+    Down(pkc, hk);
+    Down(pvc, hv);
+    bad := 0;
+    for i := 0 to 4095 do
+    begin
+      if not SameHalf(PWordArray(hk)^[i], kk[i]) then
+        inc(bad);
+      if not SameHalf(PWordArray(hv)^[i], vv[i]) then
+        inc(bad);
+    end;
+    CheckUtf8(bad = 0, 'cache halves rounded as on the CPU: % of 8192 otherwise',
+      [bad]);
+  end;
+
   // pleinputs (Gemma 4 E2B / E4B, slice 8b) against the scalar computation
   procedure PleInputs(aRows, aLayers, aP: PtrInt; aScale: single);
   var
@@ -1617,6 +1706,7 @@ begin
     AttentionCase(3, 4, 2, 64, 20, 2, 1, true, 0, true, false, false, 16);
     // D6e1: Gemma 4 - heads of 512 (16 of 2 KV heads, K=V, a quarter rotating),
     // of 256 with a window, the value norm, a scale of 1
+    HalfRounding;
     GeGluAndScale(100003);
     // the per-layer inputs of Gemma 4 E2B / E4B (slice 8b): P = 256 as there
     // (every lane takes two values), of 35 layers; a small projection where
