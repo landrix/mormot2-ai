@@ -1858,6 +1858,199 @@ Gegenproben von 8b schlug `Gemma4MatchesCpu` dort für jeden Mutanten fehl.
   geschützten Block.
 - *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) FPC und Delphi 13 je 0 / 22.580, Delphi 7 0 / 10.168 (NVIDIA rundet `packHalf2x16` in allen 2009 Fällen zur nächsten geraden Zahl); Mac M5 Pro Vulkan 0 / 2.956; Snapdragon X Vulkan 0 / 3.019 - die erste ganz grüne Vulkan-Suite auf der Adreno.
 
+**Punkt 6: Telemetrie, Energie je Phase in `llm-bench`, GPU-Temperatur im Governor
+(Backlog B12, 2026-12-04).** Anlass: Abschluss Inferenz, Punkt 6 (Konzept mit drei
+Codex-Runden). Bisher konnte die Engine nicht sagen, was ein Lauf an Last, Leistung und
+Wärme erzeugt; das ging nur mit `nvidia-smi` von außen.
+
+- *Unit `mormot.ai.telemetry`:* `TTelemetry` liest, was die Plattform hergibt, und nennt
+  je Probe, was fehlt (`Missing`, kein stilles 0): CPU-Auslastung (Windows und macOS über
+  `RetrieveSystemTimes`, Linux eigene Auswertung der `cpu`-Zeile von `/proc/stat`), unter
+  Linux Takt (cpufreq; ein Mittel über nur einen Teil der CPUs steht als „cpu clock: n of m
+  cpus“ in `Missing`, CPUs ohne beide Frequenzen als „none of n cpus …“) und Temperatur (hwmon, alle `temp<n>_input` eines CPU-Chips, je Chip der Package-Wert, sonst der heißeste Eingang, dann der heißeste Chip; die CPU-Thermalzonen zählen immer mit; nur reine Dezimalwerte bis 200 °C bzw. 100 GHz zählen; aus `mormot.ai.governor` hierher gezogen),
+  NVIDIA-Karten über NVML (Windows: voller Pfad im Systemordner, dann `NVSMI`; Linux
+  `libnvidia-ml.so.1`; nicht in einem 32-Bit-Prozess): Leistung, Grenze, Temperatur,
+  Auslastung, Takt, Energiezähler. `TTelemetryStats` mittelt zeitgewichtet (CPU-Last nach
+  ihrem Intervall), hält gesampelte Spitzen und prüft den Energiezähler auf Stetigkeit;
+  `TTelemetryRecorder` probt in einem Thread (`BeginPhase`/`EndPhase`, eine laufende Probe
+  wird abgewartet), `CalibrateEnergy` misst die Schrittweite des Zählers (ohne Energie-Export kehrt sie sofort zurück). Energie und
+  Tokens je Joule nur aus dem Zähler, nur wenn er stetig ist und sich bewegt hat, die Phase
+  mindestens 20 Zählerschritte lang ist und die Proben höchstens 1 % der Phase neben den
+  Zeitmarken des Aufrufers liegen (`PhaseEnergy`, `TokensPerJoule`) - sonst der Grund.
+- *Struktur-Orakel:* ein C-Programm gegen `nvml.h` (NVIDIA/go-nvml `bf0799e`) unter der
+  RTX-WSL: `nvmlPciInfo_t` 68 Bytes (busId bei 36, domain 16, bus 20, device 24),
+  `nvmlUtilization_t` 8, Handles 8 Bytes; zwei Leser (Init, Init, Shutdown, ein Aufruf
+  geht weiter). Die Pascal-Probe (`demos/telemetry/telemetry-probe`) gibt dieselben
+  Größen aus und öffnet einen zweiten Leser neben dem ersten.
+- *Gegenmessung RTX (Windows, Treiber 616.64):* Leistung, Grenze, Temperatur, Auslastung
+  und Takt der Probe unter gleichbleibender Last gleich `nvidia-smi` in derselben Sekunde (beim
+  Lastwechsel weichen Werte im Abstand von Sekundenbruchteilen ab; die Leistung teils auf das
+  Hundertstel Watt, teils um eine Aktualisierung des Leistungswerts versetzt); der Energiezähler
+  springt alle rund 110 ms, eine Probe kostet 1,4 ms. CPU-Last mit 16 von 32 Threads
+  belegt (erwartet gut 50 %): je Sekunde 54, 53, 85, 38, 60, 41 %, Mittel 55 % - unter
+  Windows schwanken Sekundenwerte stark, über eine Phase gemittelt stimmen sie. Gegen die
+  Leistungsindikatoren war kein Vergleich möglich: über SSH verweigert Windows sie.
+- *Gegenmessung RTX-WSL (Linux):* 16 von 32 Threads belegt: 50,0 bis 50,1 % je Sekunde,
+  `vmstat` 50 us / 50 id. NVML geht auch unter WSL (Zählerschritt 110 ms, Probe 7 bis
+  18 ms); cpufreq und hwmon gibt es dort nicht - Takt und Temperatur unter echtem Linux
+  bleiben ungeprüft.
+- *Gegenmessung Mac M5 Pro:* 9 von 18 Threads belegt: 50,0 bis 58,0 % je Sekunde, `top`
+  in 2-s-Fenstern 55,4 / 51,6 / 50,2 % (user + sys). Takt, Temperatur und GPU meldet
+  die Unit als fehlend.
+- *Befund unterwegs:* zwei Proben im Abstand weniger Mikrosekunden (`BeginPhase` direkt nach
+  einer Probe des Threads) sehen unter Windows und macOS keinen neuen Zählertick; das galt
+  zuerst als widersprüchlich und setzte die Basis neu. Jetzt bleibt die Basis stehen und
+  die nächste Probe deckt die Zeit mit ab („no counter tick“). Außerdem rechnete
+  `100.0 * …` unter FPC in Single (66,666664 statt 66,666667) - jetzt erst der Anteil in
+  double, dann mal 100 (auch ohne 64-Bit-Überlauf bei Zählern beliebiger Einheit).
+- *`llm-bench` mit `LAI_TELEMETRY=1`:* der Recorder entsteht vor dem Aufwärmen (Zählerschritt
+  auf ruhender Karte), `BeginPhase`/`EndPhase` liegen genau um die gemessenen Blöcke von
+  Prefill und Decode, auf CPU wie Gerät. Die Karte des Modells findet er über die
+  PCI-Adresse: `TInferCuda.PciBusId` (`cuDeviceGetPCIBusId`, optional geladen),
+  `TInferVulkan.PciBusId` (`VK_EXT_pci_bus_info`, nur wenn das Gerät die Erweiterung
+  nennt). Auf der RTX melden CUDA und Vulkan `0000:01:00.0`, NVML `00000000:01:00.0` -
+  gefunden. Qwen3-0.6B Q8_0, 200 Tokens Prefill, 4000 Decode:
+
+  | Backend | Decode | Energie | mittlere Leistung (Zähler / NVML) | Tokens je Joule |
+  |---|---|---|---|---|
+  | CUDA | 519,8 Tokens/s, 7,695 s | 1864,6 J | 242,3 W / 236,9 W | 2,15 |
+  | Vulkan | 430,6 Tokens/s, 9,288 s | 2346,2 J | 252,6 W / 255,2 W | 1,70 |
+
+  Der Prefill (15 ms) ist kürzer als 20 Zählerschritte: keine Energie, der Grund steht da
+  (vorher druckte der Text einen einzelnen Zählerschritt als „9,0 J“).
+- *Governor:* `MaxGpuTempC`, `ResumeGpuTempC`, `GpuPciBusId` ('' = die heißeste Karte); ein
+  Riegel je Quelle, ein Worker wartet, solange einer gesetzt ist, beide teilen das eine
+  Wartebudget `MaxCoolWaitMs`; eine Quelle, die unlesbar wird, gibt ihren Riegel frei
+  (`SensorsLost`). Die Durchsatz-Heuristik läuft nur, solange keine Schwelle aktiv ist; übernimmt eine
+  Schwelle (ein Sensor liest wieder), gilt die eingestellte Duty, und die Heuristik beginnt
+  später mit neuem Fenster und neuer Referenz.
+  `ReadGpuTempC` ist virtuell (Vorgabe: ein eigener `TTelemetry([tvGpuTemp])`, die Auswahl
+  in `GpuTempOf`; der Leser wird nach 30 s neu angelegt, wenn seine letzte Probe die
+  gewählte Karte nicht las (keine Bibliothek, Adresse nicht gefunden, Handle ungültig) oder
+  - ohne gewählte Karte, die heißeste zählt - eine Karte nicht las oder NVML eine andere
+  Kartenzahl meldet als beim Start (`TTelemetry.BoardCountChanged`, eine später
+  hinzugekommene Karte; eine fehlgeschlagene Zählabfrage ist keine Änderung); die Lücke
+  einer nicht gewählten Karte zählt nicht. Es gibt immer genau einen Leser: bei der
+  Erneuerung wird zuerst der bisherige gelesen, dann ein neuer daneben geöffnet (zwei Leser
+  kurz nebeneinander: Struktur-Orakel); behalten wird, wer mehr liest - die gewählte Karte,
+  ohne Auswahl die meisten Karten, bei Gleichstand oder wenn keiner liest der neue (seine
+  Aufzählung ist die aktuelle). Mit gewählter Karte zählt der Wert des behaltenen Lesers;
+  ohne Auswahl sind beide Proben echte Messungen: der höhere Wert beider zählt, gleich
+  welcher Leser bleibt, und die Karten beider gelten als bekannt. Ohne Auswahl merkt sich der
+  Governor jede Karte, die eine Temperatur gab, als eigenen Eintrag (Kennung, UUID und
+  PCI-Adresse). Ein Leser behält die Kennungen seines Starts; deshalb verknüpft jeder Leser
+  seine Karten einmal mit den bekannten Einträgen, wenn er neu ist, und die Verknüpfung gilt
+  für seine ganze Lebensdauer - eine Karte, die danach umzieht, bleibt unter der Kennung
+  verknüpft, die dieser Leser ihr gibt. Beim Verknüpfen eines neuen Lesers entscheidet die UUID,
+  wenn beide eine haben (eine andere UUID im selben Platz ist eine andere Karte), sonst die
+  PCI-Adresse (als Adresse verglichen, nicht als Text); zuerst werden die genauen UUIDs über
+  alle Karten vergeben, dann die Adressen, jede Karte des Lesers höchstens einem Eintrag; ein
+  verknüpfter Eintrag übernimmt die Kennungen des neuen Lesers (auch ohne Temperatur und auch,
+  wenn er nicht jede Karte aufzählt). Eine nicht verknüpfte Karte, die eine Temperatur gibt, ist
+  ein neuer Eintrag; in einer Erneuerung wird er in beiden Lesern verknüpft und übernimmt die
+  Kennungen der Aufzählung. Der Index ist keine
+  Kennung (er rückt nach, wenn eine Karte davor ausgebaut wird), eine Karte ohne UUID und
+  PCI-Adresse wird nicht verfolgt (ihre Lücke gilt als Sensorverlust). Liest der behaltene
+  Leser einen bekannten Eintrag nicht (seine Karte ohne Temperatur oder keine verknüpft), darf
+  die Lesung den Riegel setzen, aber nicht lösen - die heiße Karte kann die ungelesene sein (die
+  Wartezeit begrenzt `MaxCoolWaitMs`), und sie verlangt nach der Wartezeit eine Erneuerung.
+  Zählt der neue Leser jede vorhandene Karte auf (`TTelemetry.Enumerated`), streicht er die
+  Einträge, die er nicht verknüpft, samt der Verknüpfung des bisherigen Lesers zu ihnen; die
+  Karte, die dieser Leser in dem Platz hat - eine andere an Stelle der gestrichenen, vielleicht
+  die, die er heiß las -, wird sofort ein eigener Eintrag, wenn eine noch nicht verknüpfte Karte
+  der Aufzählung zu ihrer Kennung in diesem Leser passt (gelesen oder nicht: der Riegel kann
+  ihrer sein), und nimmt keine nicht aufgezählte Karte wieder auf (eine
+  ausgebaute Karte hält den Riegel nicht fest, auch wenn eine andere ihren Index erbt; eine
+  vorhandene ohne Temperatur bleibt bekannt); eine Aufzählung mit einer Karte ohne UUID und
+  PCI-Adresse streicht nichts. Wirft der Leser in Gebrauch beim Abfragen eine Ausnahme, liest er
+  nichts (seine Karten ungelesen, eine Lücke: erneuert nach der Wartezeit; die Notiz nennt die
+  Ausnahme); eine Kartenzählung, die eine Ausnahme wirft, gilt als gescheiterte Abfrage, ein
+  Herunterfahren, das eine Ausnahme wirft, beendet den Leser trotzdem still. Scheitert das Anlegen
+  des neuen Lesers mit einer Ausnahme, gilt die Messung des
+  bisherigen; wirft erst seine Abfrage, liest er nichts, seine Aufzählung zählt aber (eine
+  ausgebaute Karte ist vergessen). Liest
+  der Leser gar nichts, gilt das wie bei der CPU als Sensorverlust.)
+  `LoadGovernorSettings` ist über einem befüllten Satz sicher (der Satz hat
+  jetzt einen `RawUtf8`). Tests auf der falschen Uhr: nur GPU, heiße GPU neben kühler CPU
+  und umgekehrt, geteiltes Budget, Sensorverlust, zweiter Worker, Heuristik an und aus.
+- *Statistik und Recorder (aus den Code-Reviews):* Spitzen und Zahl der Werte zählen beim
+  Eintreffen (auch ein Wert nur in der Endprobe), das Mittel gewichtet einen Wert bis zur
+  nächsten Probe; eine Karte ist dieselbe nur bei gleicher PCI-Adresse, gleichem Namen und
+  gleicher UUID, eine verlorene bekommt nichts mehr. Der Zählerschritt gilt je Karte (eine
+  Karte, deren Zähler steht, bekommt keinen; nach einem Kartenwechsel im selben Platz auch
+  nicht); die Abweichung der Endpunkte zählt aus den Zeitpunkten der Zählerablesung, nicht
+  der Probe - je Ablesung das fernere Ende ihres Zeitfensters (Zeitgeber vor und nach dem
+  Aufruf: ein im Aufruf verdrängter Thread verdeckt keinen Versatz). `BeginPhase` setzt die CPU-Basis still neu, nach den übrigen Ablesungen der Eröffnungsprobe noch einmal (deren Dauer gehört nicht zur Phase; scheitert diese Ablesung, setzt erst die nächste gelungene die Basis, und nur die
+  Intervalle danach zählen). `EndPhase` hält die Phase einmal
+  fest (eigene Kopie), wirft die Endprobe, bleibt die Phase offen und ein zweiter Aufruf
+  beendet sie; eine fehlgeschlagene Probe des Threads steht als Lücke in `Missing`, der
+  Thread probt weiter, der Energiezähler gilt über die Lücke nicht als stetig (ebenso
+  bei einer fehlgeschlagenen Endprobe; eine fehlgeschlagene Anfangsprobe lässt keine Phase
+  offen). Der Zähler beginnt mit seiner ersten gelungenen Ablesung. Unter Windows mit mehr
+  als einer Prozessorgruppe gibt es keine CPU-Last („not decided“, ein solcher Rechner
+  stand nicht zur Verfügung). Zur
+  Identität gehört auch die Kartennummer des Lesers (zwei Karten eines Modells ohne
+  PCI-Adresse und UUID). Ein zurückgesprungener Zähler wird als Grund auch für Karten ohne
+  Modell gedruckt.
+- *Gegenproben:* Riegel beim Sensorverlust nicht gelöscht, GPU in `ThresholdActive`
+  übergangen; `SameBoard` ohne UUID, Gewichtung der Vorprobe ohne Identitätsprüfung,
+  Abweichung aus den Probe-Zeitpunkten, jeder Karte der Schritt von Karte 0, kein Neustart
+  der Kalibrierung bei fallendem Zähler, keine Kopie der Vorprobe, `EndPhase` mit den
+  laufenden Werten, Lücke nicht genannt, Phase vor der Endprobe geschlossen, `Phase` ohne
+  Kopie, Schritt ohne Kartenprüfung, Rücksprung ohne Grund, Zähler nach einer
+  fehlgeschlagenen Probe weiter stetig, Kartennummer nicht in der Identität, `Gpus` des
+  Lesers ohne Kopie, Endprobe ohne Lücke, letzter Zählerwert nach einem Rücksprung nicht
+  nachgeführt, GPU-Temperatur der gewählten Karte mit dem Fehler einer anderen, Endprobe
+  nur mit `AddMissing`, Zähler ohne gesehene erste Ablesung, `BeginPhase` lässt nach einer
+  fehlgeschlagenen Probe die alte Phase offen, Fähigkeit doppelt in `GpuNote`,
+  Prozessorgruppen nicht beachtet, PCI-Adresse mit eingebetteter Null, `PhaseEnergy` ohne
+  Stetigkeitsprüfung, Basislesung trotz Prozessorgruppen, kein Grund bei leerer
+  NVML-Tabelle, Start mit einer unvollständigen NVML-Tabelle, CPU-Last der Anfangsprobe
+  im Mittel, Intervall nach „no tick“ verkürzt, CPU-Intervall von vor der Phase (Phase auf
+  einer Probe ohne Tick geöffnet), stetiger Zähler nach fehlgeschlagener Anfangsprobe,
+  CPU-Spitze aus einer Anfangsprobe ohne Dauer, 64-Bit-Überlauf der CPU-Rechnung,
+  `/proc/stat`-Zeile mit einer Spalte, die keine Zahl ist (auch „5x“), Summen über Int64,
+  ein Takt Last neben riesiger Leerlaufzeit auf 0 gerundet, GPU-Leser des Governors ohne
+  neuen Versuch (auch bei teilweise aufgezählten Karten, fehlender PCI-Adresse, ungültigem Handle;
+  umgekehrt kein neuer Leser, wenn nichts fehlt oder nur eine nicht gewählte Karte fehlt),
+  später hinzugekommene Karte nicht gesehen, Leser bei jeder Prüfung der Kartenzahl neu,
+  Leser nach fehlgeschlagener Zählabfrage verworfen, erster Leser vor dem Anlegen
+  eingetragen, Riegel bei einer ungelesenen bekannten Karte gelöst, alter Leser bei
+  Gleichstand behalten, alter Leser behalten, wenn keiner liest (veralteter Grund in der
+  Notiz), bekannte Karten nach vollständigem Leser nicht neu gesetzt, neuer Leser vor dem
+  bisherigen gelesen, heiße Karte des alten Lesers in der Erneuerung verdeckt, heißer Wert des verworfenen Lesers übergangen, Karte nur des verworfenen Lesers nicht bekannt, ausgebaute bekannte Karte ohne Erneuerung, ausgebaute Karte neben einer Karte ohne Temperatur nie vergessen, Ausnahme beim Anlegen des neuen Lesers, Karte ohne PCI-Adresse im neuen Leser vergessen, ausgebaute Karte aus der alten Probe wieder aufgenommen, Index einer ausgebauten Karte von einer anderen geerbt, Aufzählung mit einer Karte ohne Kennung streicht bekannte Karten, UUID aus der Aufzählung nicht gelernt, alte PCI-Adresse des verworfenen Lesers übernommen, Adresse vor der UUID über die Aufzählung gesucht, Lernen nur aus vollständigen Aufzählungen, neue Karte ohne die Kennungen der Aufzählung, PCI-Adresse als Text verglichen, PCI-Adresse vor der UUID, Verknüpfung des behaltenen Lesers nach jeder Erneuerung neu (auch nach Umzügen), Einträge des neuen Lesers nicht übernommen, neue Karte nicht in beiden Lesern der Erneuerung verknüpft (eine Wartezeit zu viel), Verknüpfung des behaltenen Lesers zu einem gestrichenen Eintrag behalten, Karte an Stelle eines gestrichenen Eintrags erst beim nächsten Lesen bekannt, Ausnahme des Lesers in Gebrauch nicht abgefangen, kein Hinweis auf einen Takt nur eines Teils der CPUs (auch in Probe und Phasentext unter Linux), Ausnahme der Kartenzählung nicht abgefangen (und als Änderung gewertet), Ausnahme nicht in der Notiz bei gewählter, nicht gefundener Karte, Ausnahme beim Herunterfahren eines Lesers nicht abgefangen, Kalibrierung wartet ohne Energie-Export, feste Meldung „no cpufreq files“ bei CPUs ohne beide Frequenzen, von der Heuristik gesenkte Duty bleibt, wenn ein Sensor wieder liest, Aufzählung eines neuen Lesers verworfen, dessen Abfrage wirft, hwmon-Eingänge nach `temp64_input` übersehen, ungültige Gastspalten in `/proc/stat` angenommen, kühles Package eines Sockels verdeckt einen heißen zweiten, Systemwerte mit Anhang („95000junk“, auch ein Null-Byte) gelesen, übergroßer Sensorwert läuft beim Umrechnen über, Thermalzone eines Sockels ohne hwmon-Wert neben einem kühlen übergangen (auch ohne hwmon-Eintrag), Zählerwert aus einem langen Ablesefenster als pünktlich gewertet, CPU-Basis vor den langsamen Ablesungen der Eröffnungsprobe (auch bei gescheiterter oder allein gelungener später Ablesung), eingebettete Null in
+  `/proc/stat` - alle gefangen. Nicht gefangen: die genauen UUIDs nicht vor den Adressen
+  vergeben (es bräuchte einen Eintrag ohne UUID neben einem mit UUID, dessen Karte die Adresse
+  des ersten übernommen hat).
+- *Reviews:* Konzept Codex in drei Runden; Code Codex in vierundsechzig Runden und Fable
+  zweimal (Faden-Sicherheit des
+  GPU-Lesers im Governor, Schritt und Abweichung je Karte, kein Tick am Phasenbeginn,
+  Kartenidentität, Spitzen beim Eintreffen, Kalibrierung je Karte, die feste Phase,
+  Ausnahmen in Probe und Endprobe, Aufräumen der Probe, Prozessorgruppen unter Windows,
+  PCI-Adressen mit eingebetteter Null, neuer Versuch des GPU-Lesers bei Lücken und
+  hinzugekommenen Karten). Die Runden 20 bis 28 fanden eine Kette von Fällen mit mehreren
+  GPU-Lesern nebeneinander, die bisher nur mit dem Fake (eigene Handles je Init)
+  reproduziert sind; Fable riet zu einem einzigen Leser und fand dabei den Fall, der auf echter
+  Hardware zählt (die heiße Karte ungelesen, die kühle löst den Riegel) - umgesetzt wie
+  oben. Die Runden 35 bis 38 fanden Fälle, in denen ein Leser einige Karten nur an der UUID
+  und andere nur an der PCI-Adresse kennt; Fable riet in einer zweiten Runde, diese Klasse als
+  Grenze festzuhalten (Backlog B12 Punkt 7), da kein Lauf zeigt, dass NVML so liefert. Die
+  Runden 39 bis 41 führten zur Verknüpfung je Leser; ihre übrigen Fälle verlangen, dass eine
+  vorhandene Karte im Betrieb die PCI-Adresse wechselt und dabei Leser mit und ohne UUID
+  wechseln - ebenfalls als Grenze festgehalten, ebenso nach Runde 44 Leser mit und ohne UUID im
+  Wechsel (eine Ersatzkarte im selben Platz ist ohne UUID nicht von der alten zu unterscheiden).
+- *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) llm-Suite FPC 0 / 1.534, Delphi 13
+  0 / 1.537, Delphi 7 0 / 1.535, infer-Suite FPC 0 / 26.126; RTX-WSL (FPC 3.2.2) Telemetrie
+  0 / 266, `LiveSample` mit Pflicht-NVML 0 / 9, Governor 0 / 296; Mac M5 Pro (FPC 3.2.4)
+  llm-Suite 0 / 1.536; Snapdragon X (Windows ARM, FPC 3.3.1) llm-Suite 0 / 1.534, seine WSL
+  (FPC 3.2.4) 0 / 1.551; alle Delphi-Demos bauen. `llm-bench` mit `LAI_TELEMETRY=1` auf CUDA
+  nach dem letzten Stand: Decode 4000 Tokens 1908,0 J, 2,10 Tokens je Joule.
+- *Offen (Backlog B12):* Takt- und Leistungsregel im Governor, `TNativeLlmClient`, verteilte
+  Ausführung, AMD- und Apple-GPU, CPU-Takt und -Temperatur unter Windows und macOS, die
+  Linux-Werte auf echter Hardware, CPU-Last gegen die Windows-Leistungsindikatoren, die
+  CPU-Last einer Phase, deren Ende auf eine laufende Probe wartet, Kalibrierung neben langsamen
+  Sensoren.
+
 **Punkt 9: Randfälle aus den Reviews von D6e1/D6e2 (2026-12-04).** Anlass: Abschluss
 Inferenz, Punkt 9 (Konzept mit Codex-Review); fünf Anordnungen, die kein veröffentlichtes
 Modell hat, deren Zweige in CPU, CUDA und Vulkan aber bestehen. Keine Änderung in `src/`,

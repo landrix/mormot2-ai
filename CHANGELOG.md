@@ -9,6 +9,26 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-12
 
+- **2026-12-04 - Point 6 (B12 core): telemetry, energy per phase in `llm-bench`, GPU
+  temperature in the governor.** New unit `mormot.ai.telemetry`: `TTelemetry` reads CPU
+  busy (Windows and macOS from the system times, Linux from `/proc/stat`), on Linux cpufreq
+  clock and hwmon temperature, and NVIDIA boards over NVML (power, limit, temperature,
+  utilization, clock, energy counter; missing values named in `Missing`, never a silent 0);
+  `TTelemetryStats` (time-weighted means, peaks counted on arrival, energy counter
+  continuity, board identity by PCI address, name and UUID); `TTelemetryRecorder` (a
+  sampling thread, `BeginPhase`/`EndPhase`, `CalibrateEnergy` per board); energy and tokens
+  per joule only from a continuous counter over at least 20 counter steps with at most 1 %
+  endpoint skew, otherwise the reason. `TInferCuda.PciBusId` and `TInferVulkan.PciBusId`
+  (`VK_EXT_pci_bus_info`) find the model's board. `llm-bench` with `LAI_TELEMETRY=1`:
+  decode of Qwen3-0.6B Q8_0, 4000 tokens: CUDA 1864.6 J, 2.15 tokens/J; Vulkan 2346.2 J,
+  1.70 tokens/J. Governor: `MaxGpuTempC`/`ResumeGpuTempC`/`GpuPciBusId`, one latch per
+  source, one shared wait budget, a lost sensor frees its latch, a known board left unread
+  does not. Checked against
+  `nvidia-smi`, `vmstat` and `top` on the RTX machine, its WSL and the Mac; NVML layout
+  against `nvml.h` with a C probe. Codex review: concept three rounds, code sixty-four rounds and Fable twice.
+  Runs: RTX llm suite FPC, Delphi 13 and Delphi 7 all green, infer suite FPC 0 / 26126, RTX WSL,
+  Mac M5 Pro, Snapdragon X and its WSL green; B12 items 7 to 9 name the known limits.
+
 - **2026-12-04 - Point 9: the edge cases of the D6e reviews.** Five layouts no published
   model has, tested on CPU, CUDA and Vulkan (tests, generators and fixtures only, no `src/`
   change): new fixtures `tiny-gemma4/narrow` (full layers narrower than the sliding ones),

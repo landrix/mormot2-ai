@@ -26,6 +26,10 @@
 //     steps / all), to see that two settings decode alike
 //   - LAI_ROUTE_HOST=1: a model with experts chooses them on the host in
 //     every decode step too (RouteOnDevice false), for comparison
+//   - LAI_TELEMETRY=1: CPU and board readings during the timed prefill and
+//     decode (mormot.ai.telemetry, every LAI_TELEMETRY_MS = 100 ms), with
+//     the tokens per joule of the board running the model (cuda, vulkan: the
+//     board at the device's PCI address) where its energy counter allows
 //   e.g.   llm-bench vendor/models/qwen3-0.6b 200 32
 program llm.bench;
 
@@ -65,7 +69,8 @@ uses
   mormot.ai.infer.backend.cuda,
   mormot.ai.infer.model.qwen3.cuda,
   mormot.ai.infer.sampler,
-  mormot.ai.llm.native; // the tokenizer class of a model family
+  mormot.ai.llm.native, // the tokenizer class of a model family
+  mormot.ai.telemetry;
 
 type
   /// forwards to an inner backend and sums the time of Linear and Add
@@ -336,6 +341,52 @@ begin
 end;
 {$endif OSWINDOWS}
 
+/// the recorder of LAI_TELEMETRY=1, nil without
+function NewRecorder: TTelemetryRecorder;
+begin
+  result := nil;
+  if GetEnvironmentVariable('LAI_TELEMETRY') <> '1' then
+    exit;
+  result := TTelemetryRecorder.Create(TTelemetry.Create, true,
+    EnvInt('LAI_TELEMETRY_MS', 100));
+  try
+    if result.Reader.Capability <> '' then
+      ConsoleWrite('telemetry: %', [result.Reader.Capability]);
+    if result.CalibrateEnergy then
+      ConsoleWrite('telemetry: energy counter step % us (the largest measured step of the boards; each phase uses the step of its board)',
+        [result.EnergyStepUs])
+    else if result.Reader.Gpus <> nil then
+      ConsoleWrite('telemetry: no energy counter step measured');
+  except
+    // the caller has no reference yet: stop the thread here
+    FreeAndNil(result);
+    raise;
+  end;
+end;
+
+/// the board of aRec at the device's PCI address, -1 (and why) if none
+function ModelBoard(aRec: TTelemetryRecorder; const aPciBusId: RawUtf8): integer;
+var
+  why: RawUtf8;
+  boards: TTelemetryGpuDynArray;
+begin
+  result := -1;
+  if aRec = nil then
+    exit;
+  if aPciBusId = '' then
+  begin
+    ConsoleWrite('telemetry: the device reports no PCI address - no tokens/J');
+    exit;
+  end;
+  boards := aRec.Reader.Gpus;
+  result := FindGpuByPci(boards, aPciBusId, why);
+  if result < 0 then
+    ConsoleWrite('telemetry: % - no tokens/J', [why])
+  else // the reader's board number; result is the slot in its arrays
+    ConsoleWrite('telemetry: the model runs on board % (% at %)',
+      [boards[result].Index, boards[result].Name, aPciBusId]);
+end;
+
 function Pct(aPart, aTotal: Int64): double;
 begin
   if aTotal <= 0 then
@@ -388,6 +439,9 @@ var
   t0, t1, prefillUs, decodeUs: Int64;
   mode: RawUtf8;
   weights: TInferDType;
+  rec: TTelemetryRecorder;
+  board: integer;
+  prefillPhase, decodePhase: TTelemetryPhase;
 begin
   folder := 'vendor/models/qwen3-0.6b';
   if ParamCount >= 1 then
@@ -430,6 +484,8 @@ begin
   timed := TTimedBackend.Create(inner);
   tok := nil;
   model := nil;
+  rec := nil;
+  board := -1;
   try
     if inner is TInferCpuFastBackend then
       ConsoleWrite('backend: fast, % threads, Q8_0 kernel %, exact %, ' +
@@ -472,6 +528,8 @@ begin
     until length(all) >= promptLen;
     ids := copy(all, 0, promptLen);
     SetLength(logits, model.Config.VocabSize);
+    // before any warm-up: the energy step is measured on an idle board
+    rec := NewRecorder;
     if (mode = 'vulkan') or (mode = 'cuda') then
     begin
       gpu := nil;
@@ -529,6 +587,10 @@ begin
           ConsoleWrite('cuda: % (compute %.%), weights uploaded in % ms, peak % MB',
             [cu.Cuda.DeviceName, cu.Cuda.ComputeMajor, cu.Cuda.ComputeMinor,
              (t1 - t0) div 1000, PeakRssMB]);
+        if gpu <> nil then
+          board := ModelBoard(rec, gpu.Vulkan.PciBusId)
+        else
+          board := ModelBoard(rec, cu.Cuda.PciBusId);
         dctx := dev.NewDeviceContext;
         if gpu <> nil then
           gpu.Vulkan.Profile := GetEnvironmentVariable('LAI_VULKAN_PROFILE') = '1';
@@ -537,9 +599,13 @@ begin
         dctx.Reset;
         if gpu <> nil then
           gpu.Vulkan.ProfileReset;
+        if rec <> nil then
+          rec.BeginPhase;
         QueryPerformanceMicroSeconds(t0);
         dev.Forward(dctx, pointer(ids), length(ids), pointer(logits));
         QueryPerformanceMicroSeconds(t1);
+        if rec <> nil then
+          prefillPhase := rec.EndPhase(t0, t1);
         prefillUs := t1 - t0;
         ConsoleWrite('prefill: % tokens in % ms = % tokens/s',
           [promptLen, prefillUs div 1000, promptLen * 1000000 / prefillUs]);
@@ -551,6 +617,8 @@ begin
         n := 0;
         hashAll := 0;
         hash16 := 0;
+        if rec <> nil then
+          rec.BeginPhase;
         QueryPerformanceMicroSeconds(t0);
         for i := 1 to newTokens do
         begin
@@ -562,6 +630,8 @@ begin
           inc(n);
         end;
         QueryPerformanceMicroSeconds(t1);
+        if rec <> nil then
+          decodePhase := rec.EndPhase(t0, t1);
         if newTokens < 16 then
           hash16 := hashAll;
         decodeUs := t1 - t0;
@@ -571,6 +641,13 @@ begin
           ConsoleWrite('  %', [gpu.Vulkan.ProfileText]);
         ConsoleWrite('context: % tokens, peak % MB, tokens hash % / %',
           [dctx.Length, PeakRssMB, hash16, hashAll]);
+        if rec <> nil then
+        begin
+          ConsoleWrite('telemetry of the prefill:' + #10 +
+            TelemetryPhaseText(prefillPhase, board, promptLen));
+          ConsoleWrite('telemetry of the decode:' + #10 +
+            TelemetryPhaseText(decodePhase, board, n));
+        end;
       finally
         dctx.Free;
         dev.Free;
@@ -590,9 +667,13 @@ begin
     ctx := model.NewContext;
     try
       timed.Reset;
+      if rec <> nil then
+        rec.BeginPhase;
       QueryPerformanceMicroSeconds(t0);
       model.Forward(ctx, pointer(ids), length(ids), pointer(logits));
       QueryPerformanceMicroSeconds(t1);
+      if rec <> nil then
+        prefillPhase := rec.EndPhase(t0, t1);
       prefillUs := t1 - t0;
       ConsoleWrite('prefill: % tokens in % ms = % tokens/s; linear % pct, ' +
         'add % pct, attention % pct, rmsnorm % pct, swiglu % pct, rope % pct, ' +
@@ -607,6 +688,8 @@ begin
         [ctx.KvF16, KvBytes(model, ctx) shr 20]);
       timed.Reset;
       n := 0;
+      if rec <> nil then
+        rec.BeginPhase;
       QueryPerformanceMicroSeconds(t0);
       for i := 1 to newTokens do
       begin
@@ -615,6 +698,8 @@ begin
         inc(n);
       end;
       QueryPerformanceMicroSeconds(t1);
+      if rec <> nil then
+        decodePhase := rec.EndPhase(t0, t1);
       decodeUs := t1 - t0;
       ConsoleWrite('decode: % tokens in % ms = % tokens/s (% ms/token); ' +
         'linear % pct, add % pct, attention % pct, rmsnorm % pct, swiglu % pct, ' +
@@ -626,10 +711,19 @@ begin
          Pct(decodeUs - timed.LinearUs - timed.AddUs - timed.AttnUs -
          timed.NormUs - timed.GluUs - timed.RopeUs, decodeUs)]);
       ConsoleWrite('context: % tokens, peak % MB', [ctx.Length, PeakRssMB]);
+      if rec <> nil then
+      begin
+        // the model runs on the CPU: the boards are listed, no tokens/J
+        ConsoleWrite('telemetry of the prefill:' + #10 +
+          TelemetryPhaseText(prefillPhase, -1, promptLen));
+        ConsoleWrite('telemetry of the decode:' + #10 +
+          TelemetryPhaseText(decodePhase, -1, n));
+      end;
     finally
       ctx.Free;
     end;
   finally
+    rec.Free;
     model.Free;
     tok.Free;
     timed.Free;

@@ -92,6 +92,14 @@ type
     quadOperationsInAllStages: cardinal;
   end;
 
+  /// VkPhysicalDevicePCIBusInfoPropertiesEXT (VK_EXT_pci_bus_info), chained to
+  // TVkPhysicalDeviceProperties2
+  TVkPhysicalDevicePciBusInfoProperties = record
+    sType: integer;
+    pNext: pointer;
+    pciDomain, pciBus, pciDevice, pciFunction: cardinal;
+  end;
+
   /// VkPhysicalDeviceProperties2 (Vulkan 1.1): properties is a
   // VkPhysicalDeviceProperties (824 bytes), read by offset as in Open
   TVkPhysicalDeviceProperties2 = record
@@ -387,6 +395,9 @@ const
   VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2 = 'VK_KHR_get_physical_device_properties2';
   /// the instance extension which passes settings to a layer or driver
   VK_EXT_LAYER_SETTINGS = 'VK_EXT_layer_settings';
+  /// the device extension which tells the PCI address of the device
+  VK_EXT_PCI_BUS_INFO = 'VK_EXT_pci_bus_info';
+  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT = 1000212000;
   VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT = 1000496000;
   VK_LAYER_SETTING_TYPE_BOOL32_EXT = 0;
   /// MoltenVK as a driver layer (kMVKMoltenVKDriverLayerName of mvk_vulkan.h)
@@ -705,6 +716,7 @@ type
     fCmdPool, fFence: TVkHandle;
     fMemory: TVkPhysicalDeviceMemoryProperties;
     fDeviceName: RawUtf8;
+    fPciBusId: RawUtf8;
     fDeviceType, fVendorId: integer;
     fMaxStorageRange, fMaxInvocations, fMaxGroupSizeX, fMaxSharedMemory: cardinal;
     fMinStorageAlign: TVkDeviceSize;
@@ -848,6 +860,10 @@ type
     property DeviceName: RawUtf8 read fDeviceName;
     property DeviceType: integer read fDeviceType;
     property VendorId: integer read fVendorId;
+    /// the PCI address of the device as 'domain:bus:device.function' in hex,
+    // such as '0000:01:00.0' - '' unless the device lists VK_EXT_pci_bus_info
+    // (and Vulkan 1.1 is in use): to find the same board in mormot.ai.telemetry
+    property PciBusId: RawUtf8 read fPciBusId;
     /// VkPhysicalDeviceLimits.maxStorageBufferRange: Run binds no larger buffer
     property MaxStorageRange: cardinal read fMaxStorageRange;
     /// VkPhysicalDeviceLimits.minStorageBufferOffsetAlignment: the offsets of
@@ -1079,6 +1095,7 @@ var
   props: array[0..1023] of byte; // VkPhysicalDeviceProperties: 824 bytes
   props2: TVkPhysicalDeviceProperties2;
   sub: TVkPhysicalDeviceSubgroupProperties;
+  pci: TVkPhysicalDevicePciBusInfoProperties;
   version: cardinal;
   fam: array of TVkQueueFamilyProperties;
   best, bestRank, rank, wanted, family: integer;
@@ -1305,6 +1322,21 @@ begin
   until res = VK_SUCCESS;
   SetLength(exts, count);
   fPortability := VkHasExtension(exts, VK_KHR_PORTABILITY_SUBSET);
+  // the PCI address, where the device has the extension: a properties query,
+  // nothing to enable
+  if Assigned(fApi.GetPhysicalDeviceProperties2) and
+     VkHasExtension(exts, VK_EXT_PCI_BUS_INFO) then
+  begin
+    FillCharFast(pci, SizeOf(pci), 0);
+    pci.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+    FillCharFast(props2, SizeOf(props2), 0);
+    props2.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext := @pci;
+    fApi.GetPhysicalDeviceProperties2(fPhysical, @props2);
+    FormatUtf8('%:%:%.%', [StringToUtf8(IntToHex(pci.pciDomain, 4)),
+      StringToUtf8(IntToHex(pci.pciBus, 2)),
+      StringToUtf8(IntToHex(pci.pciDevice, 2)), pci.pciFunction], fPciBusId);
+  end;
   if fPortability then
   begin
     names[0] := VK_KHR_PORTABILITY_SUBSET;

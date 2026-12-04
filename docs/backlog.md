@@ -156,70 +156,86 @@ ist nicht Teil von D.
 
 ---
 
-## B12 — Telemetrie: Auslastung, Takt, Temperatur, Leistung (aufgenommen 2026-10-17)
+## B12 — Telemetrie: Rest (aufgenommen 2026-10-17, Kern erledigt 2026-12-04)
 
-Einordnung: nach D3 (MoE auf der GPU), dann sind die GPU-Werte der großen Modelle
-aussagekräftig. Anlass: die Frage, was ein Lauf von Qwen3-30B-A3B auf der CPU an Last und
-Wärme erzeugt - die Engine kann es heute nicht sagen, nur ein Skript von außen
-(Windows-Leistungsindikatoren und `nvidia-smi`).
+Der Kern ist erledigt (CHANGELOG 2026-12-04, Bericht in `native-inference.md`, „Punkt 6“):
+`mormot.ai.telemetry` (CPU-Last, Linux-Takt und -Temperatur, NVML), `llm-bench` mit
+`LAI_TELEMETRY=1` (Energie und Tokens je Joule je Phase), der Governor drosselt nach der
+GPU-Temperatur. Offen:
 
-**Ziel:** eine Unit `mormot.ai.infer.telemetry`, die einen Messwert-Satz liefert, so weit die
-Plattform ihn hergibt, und sagt, was fehlt (kein stilles 0):
-
-| Wert | Windows | Linux | macOS |
-|---|---|---|---|
-| CPU-Auslastung | `GetSystemTimes` | `/proc/stat` | `host_processor_info` |
-| effektiver CPU-Takt | `CallNtPowerInformation` (`ProcessorInformation`: aktuelle und maximale MHz je Kern) | `/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq` | offen (vermutlich nicht ohne private Schnittstellen) |
-| CPU-Temperatur | nicht ohne Sensortreiber (ACPI-Zonen meist leer) | hwmon (`coretemp`, `k10temp`; schon in `mormot.ai.governor`) | nein |
-| GPU NVIDIA: Leistung, Temperatur, Auslastung, Takt | NVML (`nvml.dll` kommt mit dem Treiber; zur Laufzeit laden wie `libcuda`, nichts mitliefern) | NVML (`libnvidia-ml.so.1`) | - |
-| GPU AMD | offen | hwmon von `amdgpu` | - |
-| GPU Apple | - | - | keine öffentliche Schnittstelle |
-
-**Verwendung:**
-
-1. `mormot.ai.governor`: drosseln nach echten Signalen - sinkender Takt bei voller Last
-   (thermische Drosselung), GPU-Temperatur oder -Leistung über einer Schwelle - statt nur
-   nach der Durchsatz-Heuristik.
-2. `llm-bench` und `TNativeLlmClient`: je Lauf Mittel und Spitze von Auslastung, Takt,
-   Leistung und Temperatur; daraus Tokens je Joule für den Dauerbetrieb.
-3. Verteilte Ausführung (`docs/distributed-execution.md`): ein Rechner meldet, ob er frei und
-   kühl genug für weitere Jobs ist.
-
-**Regeln:** keine DLL mitliefern, Bibliotheken des Treibers nur zur Laufzeit laden und ihr
-Fehlen melden; Abfragen billig genug für einmal je Sekunde neben einem Lauf; Delphi 7 bis 13
-und FPC wie überall.
-
-**Fertig, wenn:** die Werte auf dem RTX-Rechner (Windows, NVIDIA), unter WSL bzw. Linux und
-auf dem M2 Pro gegen eine Gegenmessung stimmen (Windows-Leistungsindikatoren, `nvidia-smi`,
-`sensors`), der Governor mit einem Takt- oder Temperatursignal drosselt (Test mit
-eingespeisten Werten) und `llm-bench` die Werte ausgibt.
-
-**Ausgangswert (2026-10-17, RTX-Rechner, i9-14900K + RTX 5090, über SSH gemessen;
-Auslastung per `GetSystemTimes`, GPU per `nvidia-smi`, je Sekunde):**
-
-| Lauf | CPU | GPU-Leistung | GPU-Temperatur | GPU-Last, Takt |
-|---|---|---|---|---|
-| Leerlauf | 4 % | 20 W | 41 °C | - |
-| Qwen3-30B-A3B Q4_K_M, CPU, 22 Threads: Prefill 2000 Tokens (67 Tokens/s), 256 Tokens Decode (11 Tokens/s), 52 s | 69 % (22 von 32 Threads voll) | 19 W | 40 °C | 0 % |
-| Qwen3-0.6B Q8_0, Vulkan: Prefill 8000 (6786/s), 2048 Decode (254/s), 10 s | 6 % | Mittel 318 W, Spitze 477 W | 51 bis 56 °C | 85 %, 2,76 GHz |
-| dasselbe, CUDA: Prefill 7500/s, Decode 304/s | 7 % | Mittel 341 W, Spitze 495 W | 50 bis 53 °C | 90 %, 2,75 GHz |
-
-Die GPU-Läufe sind zu kurz für einen Wärme-Gleichgewichtszustand. Selbst das kleine Modell
-treibt die 5090 an ihre Leistungsgrenze (rund 0,8 Decode-Tokens je Joule bei Vulkan).
-
-**Befunde für den Bau:**
-
-- In einer SSH-Sitzung (Dienstanmeldung) verweigert Windows Leistungsindikatoren
-  (`Get-Counter`: c0000bc8) und WMI (`Win32_PerfFormattedData_*`, `MSAcpi_ThermalZone`:
-  Zugriff verweigert). Die Telemetrie muss die Win32-API direkt nehmen; `GetSystemTimes`
-  geht.
-- `CallNtPowerInformation(ProcessorInformation)` meldet als `CurrentMhz` durchgehend 3200,
-  den Basistakt, auch unter Volllast - für den effektiven Takt unbrauchbar. Offen bleibt,
-  was ohne Treiber den echten Takt liefert (Leistungsindikator `% Processor Performance`
-  nur mit Rechten; APERF/MPERF nur im Kernel). Eine Drosselung wäre dann nur über den
-  Durchsatz zu erkennen, wie heute im Governor.
-- CPU-Temperatur und -Leistung: unter Windows ohne Sensortreiber nicht zu bekommen,
-  bestätigt.
+1. **Governor nach Takt oder Leistung:** sinkender CPU-Takt bei voller Last (thermische
+   Drosselung) oder eine GPU-Leistungsschwelle als Signal. Braucht erst einen echten Takt
+   (siehe 3); die GPU-Leistung liest die Unit schon.
+2. **Verwendung:** `TNativeLlmClient` (Werte je Lauf), verteilte Ausführung
+   (`docs/distributed-execution.md`: ein Rechner meldet, ob er frei und kühl genug ist).
+3. **CPU-Takt und -Temperatur unter Windows und macOS:** nicht umgesetzt. Windows:
+   `CallNtPowerInformation(ProcessorInformation)` meldet als `CurrentMhz` durchgehend den
+   Basistakt (3200 auf dem i9-14900K, auch unter Volllast); der Leistungsindikator
+   `% Processor Performance` braucht Rechte, APERF/MPERF den Kernel; Temperatur und
+   Leistung nicht ohne Sensortreiber.
+4. **Linux auf echter Hardware:** cpufreq und hwmon sind nur gegen einen nachgebauten
+   `/sys`-Baum getestet; die RTX-WSL hat beides nicht. Gegenmessung mit `sensors` und
+   `cpupower` auf einem Linux-Rechner mit Sensoren.
+5. **CPU-Last gegen die Windows-Leistungsindikatoren:** über SSH verweigert Windows sie
+   (`Get-Counter` c0000bc8, `typeperf` ebenso, auch WMI). Bisher nur gegen eine bekannte
+   Last geprüft (Mittel stimmt, Sekundenwerte schwanken um ±30 Punkte). Eine Gegenmessung
+   in einer angemeldeten Sitzung steht aus. Rechner mit mehr als einer Prozessorgruppe
+   (über 64 logische CPUs) melden keine CPU-Last („not decided“) - Messung und Umsetzung
+   erst mit einem solchen Rechner.
+6. **Weitere GPUs:** AMD (hwmon von `amdgpu`, Windows offen), Apple (keine öffentliche
+   Schnittstelle).
+7. **GPU-Leser im Governor, bekannte Grenzen** (Fable-Review 2026-12-04): liest der
+   bisherige Leser nur Karte X und ein neuer nur Karte Y, bleibt eine Karte ungelesen
+   (die Kühlpause endet dann nicht, die Karte wird aber erst mit einer Erneuerung wieder
+   gelesen); eine bekannte Karte, die nicht mehr liest, gilt bis zu einer Aufzählung ohne
+   sie als ungelesen und hält eine Kühlpause bis `MaxCoolWaitMs`; hat eine Karte in einem
+   Leser nur eine UUID und im anderen nur eine PCI-Adresse, gelten sie als zwei Karten; allgemein setzt die Zuordnung voraus, dass ein Leser alle seine
+   Karten gleich kennt (UUID und PCI-Adresse, oder nur die PCI-Adresse) - kennt er einige nur
+   an der UUID und andere nur an der Adresse, kann eine Lesung der falschen bekannten Karte
+   zugeordnet werden (der Riegel löst zu früh) oder eine bekannte Karte als ungelesen gelten
+   (der Riegel hält bis `MaxCoolWaitMs` je Wartezeit); ob NVML das tut, ist nicht entschieden
+   (nächster Schritt, falls nötig: je Probe nur eine Kennungsart, gemischte Proben gelten als
+   unvollständig). Eine Karte ohne UUID und PCI-Adresse wird nicht verfolgt, ebenso eine,
+   die seit dem Start nie eine Temperatur gab (hört sie heiß auf zu lesen, löst die kühle den
+   Riegel wie bei einem Sensorverlust) - mit einer Ausnahme zur sicheren Seite: streicht eine
+   vollständige Aufzählung einen Eintrag, mit dem der bisherige Leser einen Platz verknüpft
+   hatte, und passt die Kennung, die dieser Leser dem Platz gibt, zu einer noch nicht
+   verknüpften aufgezählten Karte (ohne UUID: dieselbe Adresse), wird diese Karte sofort ein
+   Eintrag, auch wenn sie nie eine Temperatur gab (mit UUIDs ist eine Ersatzkarte eine andere
+   Karte und wird es nicht). Wechseln sich Leser mit und ohne UUID ab (die UUID-Abfrage scheitert bei
+   einem Leser für alle Karten, beim nächsten nicht), kann ein Leser ohne UUID eine Ersatzkarte
+   im selben Platz nicht von der alten unterscheiden: eine heiße Lesung kann der falschen Karte
+   gelten und der Riegel zu früh lösen, oder eine kühle Karte bleibt unverknüpft und der Riegel
+   hält bis `MaxCoolWaitMs` je Wartezeit (Codex-Review Runde 44); alle Leser laden dieselbe
+   Bibliothek, ob die Abfrage so wechselnd scheitert, ist nicht entschieden. Wechselt eine vorhandene Karte im Betrieb die
+   PCI-Adresse (Aus- und Einbau im Betrieb) und kennen die Leser davor und danach die Karten
+   verschieden (einer mit UUID, einer nur mit Adresse), kann ein Eintrag die Adresse einer
+   anderen Karte behalten (Codex-Review Runde 41: neue Einträge übernehmen die UUID eines
+   älteren Lesers nicht, eine unvollständige Aufzählung lässt die alte Adresse stehen); nicht
+   entschieden, ob NVML eine Adresse im Betrieb wechseln lässt. Wird während einer Aufzählung
+   eine Karte aus- und eine andere eingebaut, kann die Aufzählung vollständig wirken und eine
+   vorhandene Karte fehlen (Codex-Review Runde 45; nächster Schritt, falls nötig: eine zweite
+   Aufzählung bestätigt, bevor eine Karte gestrichen wird). Eine dauerhafte Lücke (keine Bibliothek, eine Karte ohne Handle) kostet alle
+   30 s ein Öffnen und Aufzählen unter der Governor-Sperre - nächster Schritt: wachsende
+   Wartezeit (30 s bis 10 min). Ob echtes NVML einem zweiten Init andere Handles gibt, ist
+   nicht entschieden (kein Orakel); der Entwurf hängt davon nicht ab.
+8. **CPU-Last einer Phase und die laufende Probe** (Codex-Review Runde 60, 2026-12-04):
+   `llm-bench` nimmt das Ende der Phase vor `EndPhase`; läuft gerade eine periodische Probe
+   des Recorders (CPU schon gelesen, eine GPU-Abfrage hängt), wartet `EndPhase` auf sie und
+   liest die CPU erst danach - die Wartezeit (meist ruhig) zählt dann ins Mittel der
+   CPU-Last der Phase. Energie und Tokens je Joule hängen nicht daran (die Zählerablesungen
+   tragen ihre eigenen Zeitfenster). Aufgeschoben, weil das Mittel der CPU-Last nur Auskunft
+   gibt und der Fall eine GPU-Abfrage von vielen Millisekunden braucht (gemessen: unter 1 ms
+   unter Windows, 3 bis 18 ms unter WSL). Nächster Schritt: die schließende CPU-Ablesung
+   außerhalb der Sensorsperre nehmen oder das betroffene Intervall auslassen und die Lücke
+   nennen.
+9. **Kalibrierung neben langsamen Sensoren** (Codex-Review Runde 62, 2026-12-04):
+   `CalibrateEnergy` nimmt bei jedem Durchlauf eine ganze Probe (CPU, sysfs, alle Werte der
+   Karten). Bräuchte eine Probe 250 ms, kämen in der Vorgabe von einer Sekunde keine fünf
+   Zählerwechsel zusammen, und `llm-bench` nennte keine Tokens je Joule (mit Grund).
+   Gemessen kostet eine Probe 1,4 ms (RTX, Windows) und 3 bis 18 ms (RTX-WSL), daher
+   aufgeschoben. Nächster Schritt, falls nötig: in der Kalibrierung nur die Energiezähler der
+   vorhandenen Handles abfragen.
 
 ---
 

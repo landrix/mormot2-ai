@@ -23,6 +23,7 @@ uses
   test.llm.rag.tool,
   test.llm.vectorstore.native,
   test.llm.governor,
+  test.telemetry,
   test.net.asyncstream;
 
 type
@@ -44,6 +45,7 @@ begin
     TTestLlmRagTool,
     TTestVectorStoreNative,
     TTestLoadGovernor,
+    TTestTelemetry,
     TTestAsyncStream
   ]);
 end;

@@ -99,6 +99,10 @@ type
       {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
     GetErrorName: function(aError: TCuResult; out aText: PAnsiChar): TCuResult;
       {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
+    /// optional (nil when the driver lacks it): only for PciBusId
+    DeviceGetPCIBusId: function(aBusId: PAnsiChar; aLen: integer;
+      aDevice: TCuDevice): TCuResult;
+      {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
     StreamCreate: function(out aStream: TCuHandle; aFlags: cardinal): TCuResult;
       {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
     StreamDestroy: function(aStream: TCuHandle): TCuResult;
@@ -183,6 +187,7 @@ type
     fDevice: TCuDevice;
     fContext: TCuHandle;
     fDeviceName: RawUtf8;
+    fPciBusId: RawUtf8;
     fDriverVersion: integer;
     fComputeMajor: integer;
     fComputeMinor: integer;
@@ -251,6 +256,10 @@ type
     property Multiprocessors: integer read fMultiprocessors;
     property MaxSharedPerBlock: integer read fMaxSharedPerBlock;
     property TotalMemory: Int64 read fTotalMemory;
+    /// the PCI address of the device as the driver reports it, such as
+    // '0000:01:00.0' ('' when the driver does not say) - to find the same
+    // board in mormot.ai.telemetry
+    property PciBusId: RawUtf8 read fPciBusId;
   end;
 
 const
@@ -536,6 +545,8 @@ begin
   Load(fApi.GraphExecDestroy, 'cuGraphExecDestroy');
   Load(fApi.LaunchKernel, 'cuLaunchKernel');
   Load(fApi.GetErrorName, 'cuGetErrorName');
+  // optional: a driver without it only loses the PCI address
+  PPointer(@@fApi.DeviceGetPCIBusId)^ := LibraryResolve(fLib, 'cuDeviceGetPCIBusId');
   fpu := CudaFpuEnter;
   try
     Check(fApi.Init(0), 'cuInit');
@@ -548,6 +559,10 @@ begin
     FillCharFast(name, SizeOf(name), 0);
     Check(fApi.DeviceGetName(@name, SizeOf(name) - 1, v), 'cuDeviceGetName');
     fDeviceName := PAnsiChar(@name);
+    FillCharFast(name, SizeOf(name), 0);
+    if Assigned(fApi.DeviceGetPCIBusId) and
+       (fApi.DeviceGetPCIBusId(@name, SizeOf(name) - 1, v) = CUDA_SUCCESS) then
+      fPciBusId := PAnsiChar(@name);
     Check(fApi.DeviceGetAttribute(fComputeMajor,
       CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, v), 'cuDeviceGetAttribute');
     Check(fApi.DeviceGetAttribute(fComputeMinor,
