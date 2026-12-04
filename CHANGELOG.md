@@ -9,6 +9,19 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-12
 
+- **2026-12-04 - Point 9: the edge cases of the D6e reviews.** Five layouts no published
+  model has, tested on CPU, CUDA and Vulkan (tests, generators and fixtures only, no `src/`
+  change): new fixtures `tiny-gemma4/narrow` (full layers narrower than the sliding ones),
+  `tiny-qwen35/linear` (DeltaNet layers only) and `gateup-odd.gguf` (gate/up of an expert
+  850 bytes, no whole words); `Gemma4VariantModel` builds the variants without sandwich
+  norms, experts only and NoRope with a narrow head, checks that each took effect, and
+  `Gemma4VariantsDiffer` that each changes the logits. Device cases 8-12 of
+  `Gemma4MatchesCpu`, case 7 of `Qwen35MatchesCpu` (one word of attention scratch per row).
+  Counterproofs on CPU, Vulkan and CUDA all caught; Codex review in five rounds, the last
+  clean. Runs: RTX FPC and Delphi 13 0 / 26,126 each, Delphi 7 0 / 10,660; Mac M5 Pro
+  Qwen3 0 / 4,023, Qwen35 0 / 740, Gemma4 0 / 171, Vulkan 0 / 3,146; Snapdragon X Qwen3
+  0 / 5,530, Qwen35 0 / 2,017, Gemma4 0 / 235, GGUF 0 / 277, Vulkan 0 / 3,221.
+
 - **2026-12-03 - Point 8c: Gemma 4 E2B and E4B against transformers, prefill pruning of
   the shared tail.** New reference datasets `gemma4-e2b`, `gemma4-e4b` (the folders in
   float32) and `gemma4-tokens/e2b`, `e4b` (E2B drops 267 merges of the 26B tokenizer and

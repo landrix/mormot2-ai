@@ -233,6 +233,10 @@ type
     // beside the experts, layer scalars, the soft cap: every state, the
     // cache, greedy; a dense model from the default layer types and rope
     procedure Gemma4MatchesReference;
+    /// point 9: every TGemma4Variant changes the logits of the model it comes
+    // from - the device tests compare a variant on both sides, which could not
+    // see a flag both of them ignore
+    procedure Gemma4VariantsDiffer;
     /// D6a: tiny Gemma 4 quantized to Q8_0 and Q4_0 at load, and on the fast
     // backend
     procedure Gemma4Quantized;
@@ -333,6 +337,20 @@ procedure CheckDeviceAgainstCpu(aTest: TSynTestCase; aModel: TDecoderModel;
   aDevice: TDecoderDevice; aRef: TInferRefSet; const aLabel: RawUtf8;
   aCos, aMaxAbs: double);
 
+type
+  /// a layout no published model has, made of a loaded tiny Gemma 4 (backlog
+  // point 9): gvNoSandwich - no norm of the attention output (a dfDenseMoe
+  // block keeps the norm of its sum); gvExpertsOnly - every block experts
+  // alone (MoeBlock: no FfnNorm); gvNoRope - the layers of the second rotary
+  // set without rotary positions, their heads of their own width
+  TGemma4Variant = (gvNoSandwich, gvExpertsOnly, gvNoRope);
+
+/// the model of aFolder on aBackend (F32), changed to aVariant after loading -
+// every tensor read as the file has it - and its config checked again (the
+// state derived from it computed anew)
+function Gemma4VariantModel(const aFolder: TFileName; aBackend: TInferBackend;
+  aVariant: TGemma4Variant): TDecoderModel;
+
 /// aDoc.D[aName] := aValue - which FPC 3.2.4 on aarch64-darwin compiles to
 // store 0 (TDocVariantData.SetDoubleByName): through a variant instead
 procedure SetFloat(var aDoc: TDocVariantData; const aName: RawUtf8; aValue: double);
@@ -343,6 +361,72 @@ implementation
 type
   /// access to the protected CheckBlockScales
   TDecoderModelAccess = class(TDecoderModel);
+
+function Gemma4VariantModel(const aFolder: TFileName; aBackend: TInferBackend;
+  aVariant: TGemma4Variant): TDecoderModel;
+var
+  a: TDecoderModelAccess;
+  l, changed: PtrInt;
+begin
+  result := NewDecoderModel(aFolder, aBackend);
+  try
+    a := TDecoderModelAccess(result);
+    // a variant which changes nothing would test the model as loaded
+    changed := 0;
+    case aVariant of
+      gvNoSandwich:
+        if a.fConfig.SandwichNorm then
+        begin
+          a.fConfig.SandwichNorm := false;
+          changed := 1;
+        end;
+      gvExpertsOnly:
+        for l := 0 to high(a.fConfig.Spec) do
+          if a.fConfig.Spec[l].Ffn <> dfMoe then
+          begin
+            a.fConfig.Spec[l].Ffn := dfMoe;
+            inc(changed);
+          end;
+      gvNoRope:
+        for l := 0 to high(a.fConfig.Spec) do
+          if a.fConfig.Spec[l].Rope2 then
+          begin
+            a.fConfig.Spec[l].Rope2 := false;
+            a.fConfig.Spec[l].NoRope := true;
+            inc(changed);
+          end;
+    end;
+    if changed = 0 then
+      EInferError.RaiseUtf8('Gemma4VariantModel(%): % changes nothing',
+        [aFolder, ord(aVariant)]);
+    a.CheckConfig(aFolder);
+    // the config as checked again has the variant
+    changed := 0;
+    case aVariant of
+      gvNoSandwich:
+        if result.Config.SandwichNorm then
+          changed := 1;
+      gvExpertsOnly:
+        for l := 0 to high(result.Config.Spec) do
+          if result.Config.Spec[l].Ffn <> dfMoe then
+            inc(changed);
+      gvNoRope:
+        begin
+          for l := 0 to high(result.Config.Spec) do
+            if result.Config.Spec[l].Rope2 then
+              inc(changed);
+          if result.Rope2HeadDim <> 0 then
+            inc(changed);
+        end;
+    end;
+    if changed <> 0 then
+      EInferError.RaiseUtf8('Gemma4VariantModel(%): % not in the checked config',
+        [aFolder, ord(aVariant)]);
+  except
+    FreeAndNil(result);
+    raise;
+  end;
+end;
 
 /// two Q5_1 blocks, the second with the half bits aD and aM, through the
 // scale check of aModel: true when it refuses them as no finite number
@@ -4274,10 +4358,114 @@ begin
       CheckUtf8(diff < 0, 'dense Gemma 4 case% greedy differs at step % (margin %, %)',
         [k, diff, margin, detail]);
     end;
+    // the head widths swapped: full layers of 16 (a quarter of them rotating)
+    // narrower than the sliding ones of 32 and than the first rotary set
+    FreeAndNil(model);
+    FreeAndNil(ref);
+    dir := MakePath([ExtractFilePath(ExcludeTrailingPathDelimiter(dir)), 'narrow'], true);
+    ref := TInferRefSet.CreateFromFolder(dir);
+    model := NewDecoderModel(dir, fCpu);
+    s := model.Config.Spec;
+    Check((s[0].HeadDim = 32) and not s[0].Rope2 and (s[1].HeadDim = 16) and
+      s[1].Rope2 and (s[3].HeadDim = 16) and (model.Config.RopeDims = 32),
+      'narrow: full layers of 16, sliding ones of 32');
+    CheckEqual(model.Rope2HeadDim, 16, 'narrow: the head of the second rotary set');
+    CheckUtf8(RotaryMatches(model, ref, 'rope', detail), 'narrow rope: %', [detail]);
+    CheckUtf8(Rotary2Matches(model, ref, 'rope2', detail), 'narrow rope2: %', [detail]);
+    for k := 0 to 2 do
+      CheckStates(model, ref, FormatUtf8('case%', [k]), 1e-4, 1e-4, true);
+    for k := 0 to 2 do
+    begin
+      ids := ref.I32(FormatUtf8('case%.ids', [k]), n);
+      SetLength(prompt, n);
+      MoveFast(ids^, prompt[0], n * SizeOf(integer));
+      ctx := model.NewContext;
+      try
+        mine := model.Greedy(ctx, prompt, 24, []);
+      finally
+        ctx.Free;
+      end;
+      diff := GreedyDiff(mine, ref, FormatUtf8('case%', [k]), margin, detail);
+      CheckUtf8(diff < 0, 'narrow Gemma 4 case% greedy differs at step % (margin %, %)',
+        [k, diff, margin, detail]);
+    end;
   finally
     step.Free;
     full.Free;
     model.Free;
+    ref.Free;
+  end;
+end;
+
+procedure TTestInferQwen3.Gemma4VariantsDiffer;
+const
+  NAMES: array[TGemma4Variant] of RawUtf8 = (
+    'no sandwich norm', 'experts only', 'narrow NoRope');
+var
+  dir, folder: TFileName;
+  ref: TInferRefSet;
+  base, model: TDecoderModel;
+  ctx: TDecoderContext;
+  ids: PIntegerArray;
+  n, v, vocab: PtrInt;
+  want, got: TSingleDynArray;
+  va: TGemma4Variant;
+  delta, top: double;
+  finite: boolean;
+begin
+  dir := FindInferRefDir('tiny-gemma4');
+  if CheckFailed(dir <> '', 'tiny-gemma4 found') then
+    exit;
+  ref := TInferRefSet.CreateFromFolder(dir);
+  try
+    // 29 tokens: past the window of 5 and over several positions
+    ids := ref.I32('case2.ids', n);
+    for va := low(va) to high(va) do
+    begin
+      folder := dir;
+      if va = gvNoRope then
+        folder := MakePath([dir, 'narrow'], true);
+      base := nil;
+      model := nil;
+      ctx := nil;
+      try
+        base := NewDecoderModel(folder, fCpu);
+        vocab := base.Config.VocabSize;
+        SetLength(want, vocab);
+        SetLength(got, vocab);
+        ctx := base.NewContext;
+        base.Forward(ctx, ids, n, pointer(want));
+        FreeAndNil(ctx);
+        model := Gemma4VariantModel(folder, fCpu, va);
+        ctx := model.NewContext;
+        model.Forward(ctx, ids, n, pointer(got));
+        delta := 0;
+        top := 0;
+        finite := true;
+        for v := 0 to vocab - 1 do
+        begin
+          // an infinite logit would make any difference large enough
+          if IsNonFiniteSingle(got[v]) or IsNonFiniteSingle(want[v]) then
+          begin
+            finite := false;
+            continue;
+          end;
+          if abs(got[v] - want[v]) > delta then
+            delta := abs(got[v] - want[v]);
+          if abs(want[v]) > top then
+            top := abs(want[v]);
+        end;
+        // far beyond the error of a float32 pass
+        CheckUtf8(finite and (delta > 1e-2 * top),
+          '%: logits changed by % of % (all finite: %)',
+          [NAMES[va], delta, top, finite]);
+      finally
+        ctx.Free;
+        model.Free;
+        base.Free;
+      end;
+    end;
+  finally
     ref.Free;
   end;
 end;

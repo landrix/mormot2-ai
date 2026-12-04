@@ -59,6 +59,9 @@ type
     /// tiny Qwen3.5 saved as Qwen3_5ForCausalLM: an untied head, two value
     // heads per key head, a convolution of 3, half of each head rotating
     procedure TinyTextLayout;
+    /// tiny Qwen3.5 of DeltaNet layers only: no attention layer at all
+    // (backlog point 9)
+    procedure TinyLinearOnly;
     /// the recurrent state: restorable at 0 and Length only, Reuse computes
     // again what it cannot keep, a failed Forward leaves only 0
     procedure RecurrentState;
@@ -148,11 +151,20 @@ begin
       end;
       CheckUtf8(same, '% case %: one token at a time bit-identical to one pass',
         [aLabel, k]);
-      // and within the error of the recurrent form of the reference
-      cmp := InferCompare(pointer(steps), aRef.F32(FormatUtf8('case%.logits_steps',
-        [k]), m), n * vocab, 1e-4, 1e-4);
-      CheckUtf8(InferCompareOk(cmp), '% case % stepwise: %',
-        [aLabel, k, InferCompareText(cmp)]);
+      // and within the error of the recurrent form of the reference - left
+      // out only where the reference could not use its cache (cache_ok false:
+      // a model without attention layers)
+      if aRef.IndexOf(FormatUtf8('case%.logits_steps', [k])) >= 0 then
+      begin
+        cmp := InferCompare(pointer(steps), aRef.F32(FormatUtf8('case%.logits_steps',
+          [k]), m), n * vocab, 1e-4, 1e-4);
+        CheckUtf8(InferCompareOk(cmp), '% case % stepwise: %',
+          [aLabel, k, InferCompareText(cmp)]);
+      end
+      else
+        CheckUtf8(aRef.Manifest^.Exists('cache_ok') and
+          not aRef.Manifest^.B['cache_ok'], '% case %: no stepwise reference',
+          [aLabel, k]);
       // a prefill in two chunks
       step.Reset;
       aModel.Forward(step, ids, n div 2, nil);
@@ -265,6 +277,37 @@ begin
       (c.RopeDims = 16) and not c.TiedEmbeddings, 'shapes, an untied head');
     CheckUtf8(RotaryMatches(model, ref, 'rope', detail), 'half rope: %', [detail]);
     CheckTiny(model, ref, 'text');
+  finally
+    model.Free;
+    ref.Free;
+  end;
+end;
+
+procedure TTestInferQwen35.TinyLinearOnly;
+var
+  dir: TFileName;
+  ref: TInferRefSet;
+  model: TDecoderModel;
+  s: TDecoderLayerSpecDynArray;
+  l: PtrInt;
+  linear: boolean;
+begin
+  dir := FindInferRefDir('tiny-qwen35');
+  if CheckFailed(dir <> '', 'tiny-qwen35 found') then
+    exit;
+  dir := MakePath([dir, 'linear'], true);
+  ref := TInferRefSet.CreateFromFolder(dir);
+  model := nil;
+  try
+    model := NewDecoderModel(dir, fCpu);
+    s := model.Config.Spec;
+    linear := length(s) = 3;
+    for l := 0 to high(s) do
+      if s[l].Mixer <> dmDeltaNet then
+        linear := false;
+    Check(linear, 'three DeltaNet layers, no attention');
+    Check(model.Extras * [dxOutputGate] = [], 'no output gate');
+    CheckTiny(model, ref, 'linear');
   finally
     model.Free;
     ref.Free;

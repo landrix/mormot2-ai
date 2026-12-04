@@ -132,14 +132,6 @@ Scheibe 8a“, „8b“ und „8c“ in `native-inference.md`). Offen:
 `tokenizer.ggml.suppress_tokens`: `<image|>`, `<audio|>`) wendet der Client nicht an -
 transformers verbietet sie bei `generate`. Q4_0 auf den GPUs: erledigt mit B2 (2026-11-17).
 
-**Offen aus den Reviews von D6e1 und D6e2 (Codex Runde 2, 2026-11-13):** gezielte Tests für
-Randfälle, die kein heutiges Modell erzeugt - eine Scheibe von Gate/Up, die keine ganzen
-Wörter ist (Rückfall auf einen Puffer je Experte), ein Modell nur aus DeltaNet-Layern
-(Attention-Puffer von einem Wort je Zeile), `dfDenseMoe` ohne Sandwich-Norms, ein
-NoRope-Layer mit eigener Kopfbreite (`rot` 0) und ein reiner Experten-Block mit
-Sandwich-Norms (keine `FfnNorm`, wie `MoeBlock`), auf CUDA und Vulkan. Nächster Schritt:
-Tiny-Konfigurationen dafür in `make_reference_d6*.py`, wenn eine solche Familie kommt.
-
 **Nur bei Bedarf (aus erledigten Slices):**
 - *D3c:* der Prefill von MoE ohne Host-Wissen (Gruppen über die Höchstzahl oder indirekter
   Dispatch) - nur wenn ein Prefill-Profil zeigt, dass die Wartepunkte zählen; Qwen3-30B-A3B

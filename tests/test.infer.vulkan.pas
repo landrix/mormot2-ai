@@ -231,6 +231,10 @@ type
 
 implementation
 
+type
+  /// access to the scratch of a device context
+  TQwen3VkContextAccess = class(TQwen3VkContext);
+
 procedure TTestInferVulkan.Setup;
 begin
   if TInferVulkan.Available then
@@ -3254,8 +3258,9 @@ begin
     // Qwen3_5ForCausalLM layout (an untied head, a convolution of 3), 4: that
     // layout rotating 6 values of a head, the cache in half floats; 5 and 6:
     // that layout from GGUF (D7f: the value heads in llama.cpp's tiled order),
-    // the matrices in BF16 (widened to F32) and in Q8_0
-    for k := 0 to 6 do
+    // the matrices in BF16 (widened to F32) and in Q8_0; 7: DeltaNet layers
+    // only, no attention layer at all (backlog point 9)
+    for k := 0 to 7 do
     begin
       gpu := TInferVulkanBackend.Create;
       ref := TInferCpuFastBackend.Create;
@@ -3279,10 +3284,13 @@ begin
           6:
             model := TQwen35Model.CreateFromGguf(MakePath([dir, 'gguf',
               'text-q8_0.gguf']), ref);
+          7:
+            model := NewDecoderModel(MakePath([dir, 'linear']), ref);
         else
           model := NewDecoderModel(dir, ref);
         end;
-        Check(dxOutputGate in model.Extras, 'an output gate');
+        CheckUtf8((dxOutputGate in model.Extras) = (k <> 7), 'case %: an output gate',
+          [k]);
         CheckUtf8((k <> 4) or (model.Config.RopeDims = 6), 'case 4 rotates %',
           [model.Config.RopeDims]);
         v := model.Config.VocabSize;
@@ -3295,7 +3303,7 @@ begin
         end;
         // the CPU computes Q8_0 matrices with Q8_0 activations, the device in
         // float: compared by cosine
-        CheckUtf8((k < 5) or model.Config.LinTiled, 'case % tiled', [k]);
+        CheckUtf8(model.Config.LinTiled = (k in [5, 6]), 'case % tiled', [k]);
         quant := k in [2, 6];
         // the Q8_0 file quantizes ssm_alpha and ssm_beta too, and the CPU
         // computes with Q8_0 activations over 300 tokens of a chaotic model:
@@ -3325,6 +3333,16 @@ begin
           CheckUtf8(e <= TOL[dev.KvF16], 'Qwen3.5 % prompt logits (KvF16 %): ' +
             'relative error %', [k, dev.KvF16, e]);
         end;
+        // no attention layer: still a word of attention scratch per row
+        if k = 7 then
+          CheckUtf8((TQwen3VkContextAccess(c2).fRows > 1) and
+            (TQwen3VkContextAccess(c2).fDevQ.Size = 4 * TQwen3VkContextAccess(c2).fRows) and
+            (TQwen3VkContextAccess(c2).fDevAttn.Size = 4 * TQwen3VkContextAccess(c2).fRows) and
+            (TQwen3VkContextAccess(c2).fDevK.Size = 4 * TQwen3VkContextAccess(c2).fRows) and
+            (TQwen3VkContextAccess(c2).fDevV.Size = 4 * TQwen3VkContextAccess(c2).fRows),
+            'linear: the attention scratch of % rows: % % % % bytes',
+            [TQwen3VkContextAccess(c2).fRows, TQwen3VkContextAccess(c2).fDevQ.Size, TQwen3VkContextAccess(c2).fDevAttn.Size,
+             TQwen3VkContextAccess(c2).fDevK.Size, TQwen3VkContextAccess(c2).fDevV.Size]);
         // decoding: two contexts of the same prompt, one range and ranges of
         // 64 keys - the same bits
         c3 := dev.NewContext;
@@ -4349,8 +4367,10 @@ const
   // activations: a prompt (and a branch) over all its rows, one decode step
   // over the 96 logits of a row - measured 2026-11-13 down to 0.985 and 0.956
   QCOS: array[boolean] of double = (0.975, 0.94);
-  NAMES: array[0..7] of RawUtf8 = ('F32', 'F32 KvF16', 'Q8_0 at load', 'dense F32',
-    'BF16 GGUF', 'Q8_0 GGUF', 'dense Q8_0 GGUF', 'a head of 44 GGUF');
+  NAMES: array[0..12] of RawUtf8 = ('F32', 'F32 KvF16', 'Q8_0 at load', 'dense F32',
+    'BF16 GGUF', 'Q8_0 GGUF', 'dense Q8_0 GGUF', 'a head of 44 GGUF',
+    'narrow full layers', 'narrow NoRope', 'no sandwich norm', 'experts only',
+    'gate/up of 850 bytes GGUF');
 var
   dir: TFileName;
   gpu: TInferVulkanBackend;
@@ -4382,7 +4402,12 @@ begin
   // (each expert its own buffer: routed on the host); 3: the dense model (K
   // and V apart); 4..6: the tiny GGUF files of D6d (the experts one tensor per
   // layer as well); 7: full layers with heads of 44 values, 15 pairs of them
-  // rotating
+  // rotating; 8: full layers of 16 narrower than the sliding ones of 32 (and
+  // than the first rotary set); layouts no published model has (backlog point
+  // 9): 9 those full layers without rotary positions, 10 no norm of the
+  // attention output, 11 experts alone in every block, 12 gate and up of an
+  // expert in Q8_0 no whole number of words (hidden 32, 25 rows: 850 bytes;
+  // down in BF16) - one buffer per expert, not one tensor at offsets
   for k := 0 to high(NAMES) do
   begin
     gpu := TInferVulkanBackend.Create;
@@ -4409,12 +4434,23 @@ begin
         7:
           model := NewDecoderModelFromGguf(MakePath([dir, 'gguf', 'rope44.gguf']),
             ref);
+        8:
+          model := NewDecoderModel(MakePath([dir, 'narrow']), ref);
+        9:
+          model := Gemma4VariantModel(MakePath([dir, 'narrow']), ref, gvNoRope);
+        10:
+          model := Gemma4VariantModel(dir, ref, gvNoSandwich);
+        11:
+          model := Gemma4VariantModel(dir, ref, gvExpertsOnly);
+        12:
+          model := NewDecoderModelFromGguf(MakePath([dir, 'gguf', 'gateup-odd.gguf']),
+            ref);
       else
         model := NewDecoderModel(dir, ref);
       end;
       CheckUtf8(model.Extras * DECODER_EXTRAS_GEMMA4 = model.Extras,
         '% Gemma 4 extras', [NAMES[k]]);
-      CheckUtf8((dxDenseMoe in model.Extras) = (k in [0, 1, 2, 4, 5, 7]),
+      CheckUtf8((dxDenseMoe in model.Extras) = (k in [0, 1, 2, 4, 5, 7..10, 12]),
         '% experts beside the dense block', [NAMES[k]]);
       v := model.Config.VocabSize;
       SetLength(ids, PROMPT);
@@ -4426,7 +4462,7 @@ begin
       end;
       // the CPU computes Q8_0 matrices with Q8_0 activations, the device in
       // float: compared by cosine
-      quant := k in [2, 5, 6];
+      quant := k in [2, 5, 6, 12];
       dev := TQwen3Vulkan.Create(model, gpu);
       dev.KvF16 := k = 1;
       // the experts chosen on the host in batches of 51 sets: after the router
@@ -4443,10 +4479,15 @@ begin
         slice := Int64(model.Config.ExpertIntermediate) *
           (model.Config.Hidden div INFER_DTYPE_BLOCK[model.Layers[0].ExpertGate[0].DType]) *
           INFER_DTYPE_SIZE[model.Layers[0].ExpertGate[0].DType];
-      CheckUtf8(dev.DeviceRoutable = ((k in [0, 1, 4, 5, 7]) and
+      CheckUtf8(dev.DeviceRoutable = ((k in [0, 1, 4, 5, 7..11]) and
         (slice mod MaxPtrInt(fVk.MinStorageAlignment, 4) = 0)),
         '% routable on the device: % (slices of %, alignment %)',
         [NAMES[k], dev.DeviceRoutable, slice, fVk.MinStorageAlignment]);
+      if k = 12 then
+        for i := 0 to model.Config.Layers - 1 do
+          CheckUtf8(dev.ExpertBuffers(i) = model.Config.Experts,
+            '% layer %: % buffers of gate rows for % experts',
+            [NAMES[k], i, dev.ExpertBuffers(i), model.Config.Experts]);
       c1 := model.NewContext;
       c2 := dev.NewContext;
       SetLength(l1, PROMPT * v);

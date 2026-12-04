@@ -21,6 +21,8 @@ Targets (all of them when called without arguments):
                         model.), 5 layers of explicit layer_types (linear, full, linear,
                         linear, full), 2 key heads read by 4 value heads (repeat_interleave),
                         a convolution of 3, half of each head rotating, an untied head
+  tiny-qwen35-linear    tests/data/infer-ref/tiny-qwen35/linear: as tiny-qwen35-text with 3
+                        layers, all linear_attention - no attention layer at all
   tiny-qwen35-gguf      tests/data/infer-ref/tiny-qwen35/gguf (D7f): both tiny models as
                         llama.cpp's converter writes qwen35 (the keys of
                         ggml-org/Qwen3.5-0.8B-GGUF), matrices in BF16 or Q8_0, the value heads
@@ -40,8 +42,9 @@ Targets (all of them when called without arguments):
                         qwen35-0.8b-upcast, which must equal qwen35-0.8b bit for bit
 
 Same environment, format and rules as make_reference.py. Every tiny case is checked
-twice: two runs give the same bits, and the greedy continuation with the transformers
-cache equals the one recomputed without cache. Without the fla and causal-conv1d packages
+twice: two runs give the same bits, and - where the transformers cache could be used
+(cache_ok in the manifest of tiny-qwen35-linear) - the greedy continuation with the
+cache equals the one recomputed without cache; otherwise two greedy runs without cache. Without the fla and causal-conv1d packages
 transformers takes its torch paths: torch_chunk_gated_delta_rule for a prompt,
 torch_recurrent_gated_delta_rule for a cached step, causal_conv1d_fn / _update.
 """
@@ -134,7 +137,25 @@ def stepwise(model, ids):
     return torch.stack(rows).numpy()
 
 
-def cases(back, seed):
+def greedy_margins_no_cache(model, ids, count):
+    """greedy without cache, every step a full pass: the new tokens and the gap
+    between the two largest logits of each step"""
+    seq = list(ids)
+    new, margins = [], []
+    with torch.no_grad():
+        for _ in range(count):
+            row = model(input_ids=torch.tensor([seq]), use_cache=False).logits[0, -1]
+            top = torch.topk(row, 2)
+            t = int(top.indices[0])
+            new.append(t)
+            margins.append(float(top.values[0] - top.values[1]))
+            seq.append(t)
+    return new, margins
+
+
+def cases(back, seed, cache=True):
+    """cache False: a model whose transformers cache cannot be used (no
+    attention layer) - no stepwise logits, greedy recomputed without cache"""
     rng = np.random.default_rng(seed)
     seqs = [rng.integers(3, VOCAB, size=n).tolist() for n in d4.LENGTHS]
     blob = mr.Blob()
@@ -149,13 +170,18 @@ def cases(back, seed):
         blob.add(f"case{k}.ids", np.array(ids, dtype=np.int64))
         for name, v in a.items():
             blob.add(f"case{k}.{name}", v)
-        steps = stepwise(back, ids)
-        blob.add(f"case{k}.logits_steps", steps,
-                 "the logits of every position, one token at a time with the cache")
-        e["steps_vs_pass"] = float(np.abs(steps - a["logits"]).max())
-        new, margins = d4.greedy(back, ids, d4.GREEDY_TOKENS)
-        if q3.greedy_no_cache(back, ids, d4.GREEDY_TOKENS, []) != new:
-            raise ValueError(f"case {k}: greedy with and without cache differ")
+        if cache:
+            steps = stepwise(back, ids)
+            blob.add(f"case{k}.logits_steps", steps,
+                     "the logits of every position, one token at a time with the cache")
+            e["steps_vs_pass"] = float(np.abs(steps - a["logits"]).max())
+            new, margins = d4.greedy(back, ids, d4.GREEDY_TOKENS)
+            if q3.greedy_no_cache(back, ids, d4.GREEDY_TOKENS, []) != new:
+                raise ValueError(f"case {k}: greedy with and without cache differ")
+        else:
+            new, margins = greedy_margins_no_cache(back, ids, d4.GREEDY_TOKENS)
+            if greedy_margins_no_cache(back, ids, d4.GREEDY_TOKENS)[0] != new:
+                raise ValueError(f"case {k}: two greedy runs differ")
         blob.add(f"case{k}.greedy", np.array(new, dtype=np.int64))
         blob.add(f"case{k}.greedy_margin", np.array(margins, dtype=np.float32))
         e["greedy"] = new
@@ -287,10 +313,11 @@ def check_layers(back, types):
         raise ValueError(f"layer types {got}")
 
 
-def finish(folder, back, blob, entries, manifest):
+def finish(folder, back, blob, entries, manifest, gate=True):
     longest = entries[-1]["ids"]
     manifest["recurrence_effect"] = recurrence_acts(back, longest)
-    manifest["gate_effect"] = gate_acts(back, longest)
+    if gate:
+        manifest["gate_effect"] = gate_acts(back, longest)
     cos, sin = rope_factors(text_model(back).rotary_emb)
     blob.add("rope.cos", cos)
     blob.add("rope.sin", sin)
@@ -379,6 +406,64 @@ def tiny_qwen35_text():
         "seed": TINY_SEED + 1,
     }
     finish(folder, back, blob, entries, manifest)
+
+
+# no attention layer at all: three DeltaNet layers (backlog point 9)
+LINEAR_TEXT = dict(TEXT_TEXT)
+LINEAR_TEXT.update({
+    "num_hidden_layers": 3,
+    "layer_types": ["linear_attention"] * 3,
+})
+
+
+def tiny_qwen35_linear():
+    print("tiny Qwen3.5, DeltaNet layers only")
+    from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+    folder = os.path.join(mr.OUT, "tiny-qwen35", "linear")
+    cfg = Qwen3_5TextConfig(**LINEAR_TEXT)
+    model = Qwen3_5ForCausalLM(cfg)
+    seeded_weights(model, TINY_SEED + 2)
+    st = save(model.state_dict(), folder)
+    conf = dict(LINEAR_TEXT, architectures=["Qwen3_5ForCausalLM"],
+                model_type="qwen3_5_text", dtype="bfloat16")
+    write_json(conf, folder)
+    back = load_back(Qwen3_5ForCausalLM, folder)
+    check_layers(back, LINEAR_TEXT["layer_types"])
+    # probe the transformers cache of this model: only the refusal of a cache
+    # of linear attention layers alone (the message recorded as cache_error)
+    # means the cases go without it - any other error stops the generator
+    cache_error = None
+    try:
+        with torch.no_grad():
+            back(input_ids=torch.tensor([[3, 4]]), use_cache=True)
+    except ValueError as e:
+        if not ("get_seq_length" in str(e) and
+                "only contain LinearAttention layers" in str(e)):
+            raise
+        cache_error = str(e)
+    cache_ok = cache_error is None
+    blob, entries = cases(back, TINY_SEED + 2, cache=cache_ok)
+    note = ("seeded Qwen3.5 as Qwen3_5ForCausalLM with 3 layers, all "
+            "linear_attention - a model without any attention layer; otherwise "
+            "the settings of tiny-qwen35/text (2 key heads read by 4 value heads, "
+            "a convolution of 3, an untied head); the same kinds of cases, no "
+            "output gate to probe")
+    if cache_ok:
+        note += "; logits_steps through the transformers cache"
+    else:
+        note += ("; cache_ok false: a forward with the transformers cache raised "
+                 "(cache_error), so no logits_steps and greedy recomputed without "
+                 "cache every step")
+    manifest = {
+        "dataset": "tiny-qwen35/linear",
+        "note": note,
+        "config": json.load(open(os.path.join(folder, "config.json"), encoding="utf-8")),
+        "safetensors_sha256": mr.sha256_file(st),
+        "seed": TINY_SEED + 2,
+        "cache_ok": cache_ok,
+        "cache_error": cache_error,
+    }
+    finish(folder, back, blob, entries, manifest, gate=False)
 
 
 QWEN35_ID = "Qwen/Qwen3.5-0.8B"
@@ -844,6 +929,7 @@ def tiny_qwen35_gguf():
 
 
 TARGETS = {"tiny-qwen35": tiny_qwen35, "tiny-qwen35-text": tiny_qwen35_text,
+           "tiny-qwen35-linear": tiny_qwen35_linear,
            "tiny-qwen35-gguf": tiny_qwen35_gguf, "qwen35-0.8b": qwen35_08b,
            "qwen38-27b": qwen38_27b}
 

@@ -28,8 +28,9 @@ Targets (all of them when called without arguments):
                         tensors - the tokenizer of the published file for the machines
                         without its 27 GB; sha256 pinned
 
-No model download, no transformers run: the tiny files are written from the tiny
-folders, whose values they are expected to give (tests/data/infer-ref/tiny-gemma4); the
+No model download: the tiny files are written from the tiny folders, whose values they
+are expected to give (tests/data/infer-ref/tiny-gemma4); only gateup-odd builds a seeded
+model with transformers (for its weights and the router check, no expected values); the
 token ids come from the tokenizers library.
 Followed, written anew (no code taken): conversion/gemma.py (Gemma3Model.modify_tensors,
 Gemma4Model.set_gguf_parameters / generate_extra_tensors / filter_tensors /
@@ -121,16 +122,18 @@ def load_folder(folder):
     return sd
 
 
-def gguf_tensors(g, t, sd, matrix):
+def gguf_tensors(g, t, sd, matrix, keep_names=()):
     """the tensors as the converter writes them: no norm shifted (Gemma 4 multiplies by
     the weight as it is), the router scale and per_expert_scale renamed, ".weight"
     appended to layer_scalar and the expert tensors, rope_freqs generated; 1-D tensors,
     norms and ffn_gate_inp.weight in F32, every other matrix in BF16 (the bits of the
     float32 values: exact) or in Q8_0 from ggml's reference quantizer (matrix 'bf16'
-    or 'q8', as llama-quantize Q8_0 writes token_embd and the experts too)"""
+    or 'q8', as llama-quantize Q8_0 writes token_embd and the experts too); a name
+    ending in one of keep_names stays BF16"""
     ts = []
 
     def put(name, a, keep=False):
+        keep = keep or name.endswith(tuple(keep_names))
         a = np.ascontiguousarray(a, np.float32)
         ne = list(reversed(a.shape))
         f32 = a.ndim <= 1 or name.endswith("_norm.weight") or \
@@ -384,6 +387,37 @@ def tiny_gemma4_gguf():
     # token_embd Q8_0, per_layer_model_proj BF16
     files["ple32-q4_0.gguf"] = (gguf_kvs(p32, "tiny-gemma4-ple32"),
                                 gguf_tensors(g, p32, p32sd, "q4"))
+    # backlog point 9: gate and up of an expert not a whole number of words -
+    # hidden 32 (one Q8_0 block a row), 25 rows each (850 bytes), down in BF16
+    # (25 columns: no Q8_0 block); a seeded model with a clear router choice
+    # (the CPU and the devices read this file, no reference of its own)
+    import make_reference_d6 as d6
+    odd = dict(d6.TINY_TEXT, hidden_size=32, moe_intermediate_size=25)
+    seed = d6.TINY_SEED + 6
+    probe_rng = np.random.default_rng(seed)
+    probe = [probe_rng.integers(3, d6.VOCAB, size=n).tolist() for n in (5, 13, 29)]
+    from transformers import Gemma4Config, Gemma4ForConditionalGeneration
+    while True:
+        # attention and experts requested as eager
+        cfg = Gemma4Config(text_config=dict(odd), tie_word_embeddings=True)
+        cfg.text_config._attn_implementation = "eager"
+        cfg.text_config._experts_implementation = "eager"
+        m = Gemma4ForConditionalGeneration(cfg)
+        d6.seeded_weights(m, seed)
+        if min(d6.router_gap(m, ids, odd["top_k_experts"]) for ids in probe) >= 0.02:
+            break
+        seed += 1
+        if seed > d6.TINY_SEED + 206:
+            raise ValueError("no seed with a clear router choice")
+    osd = {}
+    for k, v in m.state_dict().items():
+        if k.startswith("model.language_model."):
+            name = "model." + k[len("model.language_model."):]
+            osd[name] = v.detach().to(torch.float32).numpy()
+    ot = text_settings({"text_config": odd})
+    files["gateup-odd.gguf"] = (gguf_kvs(ot, "tiny-gemma4-gateup-odd"),
+                                gguf_tensors(g, ot, osd, "q8",
+                                             keep_names=("ffn_down_exps.weight",)))
     # one Q4_0 tensor of more values than the file has bytes (the reader once
     # bounded the values by the bytes of the file): any architecture, read as
     # a GGUF only
@@ -442,7 +476,12 @@ def tiny_gemma4_gguf():
                         "in shared layer 5 shaped as full layer 4), bad-plescale (ple32-q8_0 with an infinite scale in the "
                         "first block of table row 7), ple32-q4_0 (tiny-gemma4/ple32 as "
                         "the Q4_0 files of ggml-org: matrices and table Q4_0, token_embd "
-                        "Q8_0, per_layer_model_proj BF16). q4-values: one Q4_0 tensor "
+                        "Q8_0, per_layer_model_proj BF16). gateup-odd (point 9): a seeded "
+                "tiny-gemma4 of hidden 32 and experts of 25 (router gap at least "
+                "0.02 on the three seed probes of 5, 13 and 29 tokens, float32 "
+                "before quantization), the matrices Q8_0 but ffn_down_exps in BF16 (25 columns): "
+                "gate and up of an expert 850 bytes, no whole number of words; no "
+                "expected values of its own. q4-values: one Q4_0 tensor "
                         "[128, 1024] of more values than the file has bytes",
                 "files": {n: mr.sha256_file(os.path.join(folder, n)) for n in sorted(files)}}
     with open(os.path.join(folder, "manifest.json"), "w", encoding="utf-8",

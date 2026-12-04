@@ -140,6 +140,18 @@ pinned hashes, no weights needed) and loads no model:
 LAI_GPTOSS_DIR=/path/to/gpt-oss-20b python tools/infer-ref/make_reference_d5c.py
 ```
 
+## The tiny Gemma 4 models (phase D, D6a)
+
+`make_reference_d6.py` writes seeded tiny Gemma 4 models with their transformers reference
+(every state, the rotary factors of both sets, logits, greedy); its docstring lists the
+targets. Since point 9 also `tiny-gemma4-narrow` (`tiny-gemma4/narrow`): full layers with
+heads of 16, narrower than the sliding ones of 32 and than the first rotary set - the
+tests also turn its full layers into NoRope layers of that width (`Gemma4VariantModel`).
+
+```bash
+python tools/infer-ref/make_reference_d6.py tiny-gemma4-narrow
+```
+
 ## The published Gemma 4 checkpoints (phase D, D6b)
 
 `make_reference_d6b.py` writes `gemma4-26b-a4b`, `gemma4-31b` and `gemma4-12b` from
@@ -175,6 +187,11 @@ LAI_THREADS=16 python tools/infer-ref/make_reference_d6b.py gemma4-12b gemma4-26
   layer and without the stale K/V of the shared layers (as the Q4_0 files of ggml-org; their
   Q8_0 file of E2B keeps them, which `ple-stale.gguf` covers), and
   `ple-k` (shared sources in another layout than the published GGUF files: refused).
+  Since point 9 also `gateup-odd.gguf`: a seeded tiny Gemma 4 of hidden 32 and experts of
+  25 (router gap at least 0.02 on three seed probes, float32 before quantization), Q8_0 but
+  `ffn_down_exps` in BF16 - gate and up of an expert 850 bytes, no whole number of words; the
+  devices must fall back to one buffer per expert. No expected values of its own: CPU and
+  devices read the same file.
 - `gemma4-tokens-12b`: the tokenizer.json of `google/gemma-4-12B-it` at `43c9d01` - the file
   its GGUF holds, 239 merges fewer than `4d7ae49` - gives other ids only where a dropped
   merge would join two parts. One case per dropped merge, ids from the tokenizers library.
@@ -234,6 +251,10 @@ step.
 - `tiny-qwen35-text` writes the same kind of model as `Qwen3_5ForCausalLM` under
   `tiny-qwen35/text`: explicit layer types, an untied head, two value heads per key head,
   value heads of 8 values for keys of 16, a convolution of 3, half of each head rotating.
+- `tiny-qwen35-linear` (point 9) writes `tiny-qwen35/linear`: as `tiny-qwen35-text` with 3
+  layers, all DeltaNet - no attention layer at all. A forward with the transformers cache
+  raised for it (the message is kept as `cache_error`, `cache_ok` false in the manifest), so
+  it has no stepwise logits and its greedy continuations are recomputed without cache.
 - `tiny-qwen35-gguf` (D7f, after both tiny targets) writes both tiny models under
   `tiny-qwen35/gguf` as llama.cpp's converter writes the architecture `qwen35` (looked up in
   `conversion/qwen.py` of llama.cpp `956591f`): the weights in float32 before any change,

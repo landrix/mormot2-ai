@@ -14,6 +14,9 @@ Targets (all of them when called without arguments):
                         bites on these logits); a layer_scalar per layer; BF16 weights.
                         Every state, the logits, greedy continuations and the rotary
                         factors of both sets for positions 0..63
+  tiny-gemma4-narrow    tests/data/infer-ref/tiny-gemma4/narrow: tiny-gemma4 with
+                        head_dim 32 and global_head_dim 16 - the full layers narrower
+                        than the sliding ones (and than the first rotary set)
   tiny-gemma4-dense     tests/data/infer-ref/tiny-gemma4/dense: 6 layers without
                         layer_types and rope_parameters in config.json (the defaults:
                         five sliding, one full; theta 10000 and the proportional set),
@@ -331,35 +334,41 @@ DENSE_TEXT = {
 }
 
 
-def tiny_gemma4():
-    print("tiny Gemma 4")
-    folder = os.path.join(mr.OUT, "tiny-gemma4")
-    # the first seed whose router choice keeps a gap of 0.02 in every case
-    seed = TINY_SEED
-    rng = np.random.default_rng(TINY_SEED)
+def moe_folder(text, folder, base_seed):
+    """a seeded MoE model of text written to folder, read back, its cases recorded:
+    the first seed from base_seed whose router choice keeps a gap of 0.02"""
+    seed = base_seed
+    rng = np.random.default_rng(base_seed)
     probe = [rng.integers(3, VOCAB, size=n).tolist() for n in d4.LENGTHS]
     while True:
-        model = build(TINY_TEXT, seed)
-        gap = min(router_gap(model, ids, TINY_TEXT["top_k_experts"]) for ids in probe)
+        model = build(text, seed)
+        gap = min(router_gap(model, ids, text["top_k_experts"]) for ids in probe)
         if gap >= 0.02:
             break
         seed += 1
-        if seed > TINY_SEED + 200:
+        if seed > base_seed + 200:
             raise ValueError("no seed with a clear router choice")
-    st = write_folder(model, TINY_TEXT, folder)
+    st = write_folder(model, text, folder)
     back = load_back(folder)
     if back.config.text_config._experts_implementation != "eager":
         raise ValueError("experts not eager")
-    check_shapes(back, TINY_TEXT)
-    blob, entries = cases(back, TINY_SEED)
+    check_shapes(back, text)
+    blob, entries = cases(back, base_seed)
     longest = entries[-1]["ids"]
     effect = window_acts(folder, back, longest)
-    top = softcap_bites(back, longest, TINY_TEXT["final_logit_softcapping"])
+    top = softcap_bites(back, longest, text["final_logit_softcapping"])
     rot = text_model(back).rotary_emb
     for name, kind in (("rope", "sliding_attention"), ("rope2", "full_attention")):
         cos, sin = rope_factors(rot, kind)
         blob.add(f"{name}.cos", cos)
         blob.add(f"{name}.sin", sin)
+    return st, seed, gap, effect, top, blob, entries
+
+
+def tiny_gemma4():
+    print("tiny Gemma 4")
+    folder = os.path.join(mr.OUT, "tiny-gemma4")
+    st, seed, gap, effect, top, blob, entries = moe_folder(TINY_TEXT, folder, TINY_SEED)
     manifest = {
         "dataset": "tiny-gemma4",
         "note": "seeded Gemma 4 (Gemma4ForConditionalGeneration, text only), 4 layers: "
@@ -378,6 +387,36 @@ def tiny_gemma4():
                 "the top-2 margin - checked equal with the transformers cache and "
                 "without. rope.cos / rope.sin [64, 8]: the sliding set; rope2.cos / "
                 "rope2.sin [64, 16]: the full set (pairs 4..15 do not rotate)",
+        "config": json.load(open(os.path.join(folder, "config.json"), encoding="utf-8")),
+        "safetensors_sha256": mr.sha256_file(st),
+        "environment": mr.environment(),
+        "seed": seed,
+        "router_gap": gap,
+        "window_effect": effect,
+        "largest_raw_logit": top,
+        "cases": entries,
+    }
+    blob.write(folder, manifest)
+
+
+# the head widths of tiny-gemma4 swapped: the full layers (proportional set, a
+# quarter rotating) narrower than the sliding ones (default set, the whole head)
+NARROW_TEXT = dict(TINY_TEXT, head_dim=32, global_head_dim=16)
+
+
+def tiny_gemma4_narrow():
+    print("tiny Gemma 4, full layers narrower than the sliding ones")
+    folder = os.path.join(mr.OUT, "tiny-gemma4", "narrow")
+    st, seed, gap, effect, top, blob, entries = moe_folder(NARROW_TEXT, folder,
+                                                           TINY_SEED + 5)
+    manifest = {
+        "dataset": "tiny-gemma4/narrow",
+        "note": "tiny-gemma4 with the head widths swapped: head_dim 32 in the sliding "
+                "layers 0 and 2 (the default set rotates all 32), global_head_dim 16 in "
+                "the full layers 1 and 3 (the proportional set: a quarter of 16 "
+                "rotates) - a layer of the second set narrower than the first set; "
+                "otherwise the settings and cases of tiny-gemma4. rope.cos / rope.sin "
+                "[64, 16]: the sliding set; rope2.cos / rope2.sin [64, 8]: the full set",
         "config": json.load(open(os.path.join(folder, "config.json"), encoding="utf-8")),
         "safetensors_sha256": mr.sha256_file(st),
         "environment": mr.environment(),
@@ -559,6 +598,7 @@ def tiny_gemma4_ple_all():
 
 
 TARGETS = {"tiny-gemma4": tiny_gemma4, "tiny-gemma4-dense": tiny_gemma4_dense,
+           "tiny-gemma4-narrow": tiny_gemma4_narrow,
            "tiny-gemma4-ple": tiny_gemma4_ple_all}
 
 if __name__ == "__main__":

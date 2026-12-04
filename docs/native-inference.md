@@ -1858,6 +1858,43 @@ Gegenproben von 8b schlug `Gemma4MatchesCpu` dort für jeden Mutanten fehl.
   geschützten Block.
 - *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) FPC und Delphi 13 je 0 / 22.580, Delphi 7 0 / 10.168 (NVIDIA rundet `packHalf2x16` in allen 2009 Fällen zur nächsten geraden Zahl); Mac M5 Pro Vulkan 0 / 2.956; Snapdragon X Vulkan 0 / 3.019 - die erste ganz grüne Vulkan-Suite auf der Adreno.
 
+**Punkt 9: Randfälle aus den Reviews von D6e1/D6e2 (2026-12-04).** Anlass: Abschluss
+Inferenz, Punkt 9 (Konzept mit Codex-Review); fünf Anordnungen, die kein veröffentlichtes
+Modell hat, deren Zweige in CPU, CUDA und Vulkan aber bestehen. Keine Änderung in `src/`,
+nur Tests, Generatoren und Fixtures.
+
+- *Fixtures:* `tiny-gemma4/narrow` (`make_reference_d6.py`, `moe_folder` aus `tiny_gemma4`
+  herausgezogen - `tiny-gemma4` bitgleich): volle Layer mit Köpfen von 16, schmaler als die
+  gleitenden von 32 und als der erste Rotationssatz, mit transformers-Referenz.
+  `tiny-qwen35/linear` (`make_reference_d7.py`): drei DeltaNet-Layer, keine Attention; ein
+  Forward mit dem transformers-Cache scheitert für dieses Modell (Meldung im Manifest als
+  `cache_error`, `cache_ok` false), daher keine schrittweisen Logits und Greedy ohne Cache.
+  `gateup-odd.gguf` (`make_reference_d6d.py`): Gemma 4 mit Hidden 32 und Experten von 25,
+  Q8_0, `ffn_down_exps` in BF16 - Gate und Up eines Experten 850 Bytes, keine ganzen Wörter.
+  Alle übrigen GGUF-Fixtures bitgleich neu erzeugt.
+- *Varianten:* `Gemma4VariantModel` lädt ein Modell normal, ändert `fConfig` (ohne
+  Sandwich-Norms; nur Experten; NoRope statt des zweiten Rotationssatzes) und prüft die
+  Konfiguration neu; es bricht ab, wenn die Variante nichts ändert oder nach der Prüfung
+  nicht in der Konfiguration steht. `Gemma4VariantsDiffer` (CPU) zeigt, dass jede Variante
+  die Logits ändert - die Gerätetests vergleichen eine Variante auf beiden Seiten und
+  sähen einen Schalter nicht, den beide übergehen.
+- *Tests:* `Gemma4MatchesReference` mit `narrow` (Zustände, Rotation, Greedy);
+  `TinyLinearOnly` (CPU); `Gemma4MatchesCpu` auf CUDA und Vulkan mit den Fällen 8-12
+  (narrow, narrow NoRope, ohne Sandwich-Norms, nur Experten, Gate/Up von 850 Bytes - Vulkan
+  ein Puffer je Experte, CUDA keine Stride-Bindung); `Qwen35MatchesCpu` mit Fall 7 (nur
+  DeltaNet, ein Wort Attention-Puffer je Zeile auf beiden Geräten, die Kachelprüfung
+  genau).
+- *Gegenproben:* Vulkan 7 (Snapdragon), CUDA 7 (RTX), CPU 1 und 2 im Test-Helfer, alle
+  gefangen: `AttnNorm` immer, `FfnNorm` der `dfDenseMoe`-Summe an Sandwich-Norms
+  gebunden, `FfnNorm` auf `dfMoe`, NoRope behält `rot`, schmaler Rope2-Layer behält `rot`,
+  Wortprüfung von Gate/Up entfernt, Attention-Puffer ohne Wort je Zeile, die CPU wendet
+  `AttnNorm` ohne Sandwich-Norms an, die Variante nicht gesetzt.
+- *Reviews:* Konzept Codex. Code Codex in fünf Runden: Puffergrößen für Fall 7, die
+  Varianten prüfen sich selbst (vor und nach `CheckConfig`), die Cache-Probe nimmt nur die
+  aufgezeichnete Meldung, Notizen ohne Aussage über fremde Werkzeuge ohne Lauf,
+  `Gemma4VariantsDiffer` mit endlichen Logits; letzte Runde sauber.
+- *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) FPC und Delphi 13 je 0 / 26.126, Delphi 7 0 / 10.660; Mac M5 Pro Qwen3 0 / 4.023 (mit Qwen3-0.6B), Qwen35 0 / 740, Gemma4 0 / 171, Vulkan 0 / 3.146; Snapdragon X Qwen3 0 / 5.530, Qwen35 0 / 2.017, Gemma4 0 / 235, GGUF 0 / 277, Vulkan 0 / 3.221.
+
 **Gemma 4 E2B/E4B, Scheibe 8c: echte Modelle und Beschneidung des Prefills (2026-12-03).**
 Anlass: Abschluss Inferenz, Punkt 8 (Konzept mit Codex-Review). Baut auf 8a und 8b auf.
 
@@ -3163,7 +3200,7 @@ denselben Schritten wie CUDA in D6e1.
   (`Attention16Case`) und die `FfnNorm` eines `dfDenseMoe`-Blocks ohne Bedingung wie auf der
   CPU. Runde 2: Codex fand, dass ein NoRope-Layer mit eigener Kopfbreite `rot` des ganzen
   Modells bekam (jetzt 0); gezielte Tests für diese Randfälle, die kein heutiges Modell
-  erzeugt, stehen im Backlog. Runde 3: ohne Befund.
+  erzeugt, kamen mit Punkt 9 (2026-12-04). Runde 3: ohne Befund.
 
 **D6d erledigt (2026-11-12): Gemma 4 aus GGUF.** `TGemma4Model.CreateFromGguf` liest die
 Architektur `gemma4`, wie der Konverter von llama.cpp sie schreibt (nachgeschlagen in
