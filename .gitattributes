@@ -1,31 +1,31 @@
-# Dieses Repo wird unter Linux/FPC gebaut (WSL, Docker, CI).
+# This repo is built under Linux/FPC (WSL, Docker, CI).
 #
-# Shell-Skripte MUESSEN mit LF ausgecheckt werden: Wird das Repo unter Windows
-# mit core.autocrlf=true geklont, bekommen sie sonst CRLF und bash bricht sofort
-# ab ("set: pipefail: invalid option name" - das \r landet im Optionsnamen).
-# Genau das ist beim ersten Klon als Submodul passiert.
+# Shell scripts MUST be checked out with LF: if the repo is cloned under Windows
+# with core.autocrlf=true, they would otherwise get CRLF and bash aborts immediately
+# ("set: pipefail: invalid option name" - the \r ends up in the option name).
+# This is exactly what happened on the first clone as a submodule.
 *.sh text eol=lf
 
-# PowerShell-Wrapper laufen unter Windows und behalten CRLF.
+# PowerShell wrappers run under Windows and keep CRLF.
 *.ps1 text eol=crlf
 
-# Vendorierte Spezifikationen: WORTGLEICH lassen. Git wuerde die Zeilenenden
-# unter Windows sonst auf CRLF umschreiben - damit waere die Kopie nicht mehr
-# byte-identisch mit dem Upstream-Dokument, ein Diff gegen die Quelle schluege
-# in jeder Zeile an, und die Zusage "verbatim copy" in NOTICE/README waere
-# schlicht falsch. -text = nicht anfassen (Diff bleibt normal lesbar).
+# Vendored specifications: leave VERBATIM. Git would otherwise rewrite the line
+# endings to CRLF under Windows - the copy would then no longer be
+# byte-identical with the upstream document, a diff against the source would flag
+# every line, and the promise "verbatim copy" in NOTICE/README would simply
+# be false. -text = do not touch (diff stays readable as usual).
 docs/specs/** -text
 
-# Embedding-Testkorpus + Referenz: byte-genau halten. Das Manifest speichert die
-# SHA-256 von corpus.jsonl/queries.jsonl - ein CRLF-Checkout unter Windows wuerde
-# sie ungueltig machen. Die Vektordateien sind rohe float32-Bytes: jede
-# Zeilenende-Umwandlung zerstoert sie.
+# Embedding test corpus + reference: keep byte-exact. The manifest stores the
+# SHA-256 of corpus.jsonl/queries.jsonl - a CRLF checkout under Windows would make
+# them invalid. The vector files are raw float32 bytes: any line-ending
+# conversion destroys them.
 tests/data/**/*.jsonl text eol=lf
 tests/data/**/*.json text eol=lf
 *.f32 binary
 
-# Referenzdaten der nativen Inferenz (tests/data/infer-ref): rohe Blobs und
-# safetensors-Gewichte, jede Umwandlung zerstoert sie.
+# Reference data of the native inference (tests/data/infer-ref): raw blobs and
+# safetensors weights, any conversion destroys them.
 *.bin binary
 *.safetensors binary
 *.gguf binary

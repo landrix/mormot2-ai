@@ -4,10 +4,41 @@ Finished work on the native inference engine and its surroundings, newest first.
 keeps its number from the backlog ([docs/backlog.md](docs/backlog.md), which lists only open
 items): `Bn` for a backlog item, `Dn` for a slice of phase D (more model families). The full
 reports - design, measurements, tests, counterproofs and reviews - are in
-[docs/native-inference.md](docs/native-inference.md) (German). Speeds are measured on an
+[docs/native-inference.md](docs/native-inference.md). Speeds are measured on an
 RTX 5090 unless stated otherwise.
 
 ## 2026-12
+
+- **2026-12-05 - Documentation in English.** DESIGN.md and the reports under `docs/`
+  (`native-inference.md`, `native-embeddings.md`, `distributed-execution.md`, `ideas.md`)
+  are translated from German, as are the comments and messages of the scripts and
+  `.gitattributes`/`.gitignore`; CONCEPT.md §1 now says the whole repository is English
+  except `docs/backlog.md`, the maintainers' working list. Every number, code span, link
+  target, table and heading level checked against the German text by a script. The README
+  names the native families (gpt-oss, Gemma 4, Qwen3.5, Qwen3.8), JSON-bound answers and
+  telemetry where it listed only Qwen.
+
+- **2026-12-05 - MCP: the specification copy brought up to date, `arguments` must be an object.**
+  The local copy of revision 2026-07-28 moves from upstream `3f6e5e17` to `e1effa02` (almost
+  all editorial). Upstream resolved a contradiction: `CallToolRequestParams` always typed
+  `arguments` as an optional object, but the `InvalidParamsError` text listed "invalid tool
+  arguments" under `-32602`; it now names only an unknown tool or a request that does not
+  satisfy the `CallToolRequest` schema, invalid arguments being a tool error (`isError`).
+  The server now enforces the object: a `tools/call` whose `arguments` is not an object is
+  `-32602`, refused in `Preflight` before any dispatch (so an `OnStreamCall` hook never
+  answers it either) and again in `ExecuteToolCall`; before, a scalar reached the tool as
+  `{}` and a tool without required parameters ran. The member is matched case-sensitively,
+  the same for the tool and the `x-mcp-header` check (`McpToolCallArguments`). Wire JSON is
+  parsed without custom variants (`McpInitJsonComplete`, the stdio legacy bridge, the agent's
+  MCP toolbox), so with
+  mORMot's BSON unit linked an object like `{"$oid":...}` stays an object. `TMcpHttpTransport`
+  answers GET (was 200 with a status object) and DELETE (was 400) with 405 like the
+  Streamable HTTP transport; both send `Allow: POST, OPTIONS` with a 405 (RFC 9110), and the
+  CORS preflight of `TMcpHttpTransport` no longer offers GET. Counterproofs: without the
+  check six assertions fail and the tool runs; with a case-insensitive lookup three fail;
+  without the check in `Preflight` the hook answers (three fail). mcp suite FPC 3.2.4
+  aarch64 0 / 1459, llm 0 / 1551. Review: Claude finder and Codex, three rounds; two edge
+  cases of the mirrored-header check stay open (backlog B29).
 
 - **2026-12-05 - Point 11 (rest of B21): float-lane exp for GELU-tanh and the masked
   softmax.** `GeluTanhGluF32` keeps t in double, takes a = -2|t| as float with its rest r,

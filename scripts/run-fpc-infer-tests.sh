@@ -1,35 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Baut + laeuft die mORMot-Testsuite der nativen Inferenz-Engine (src/infer,
-# docs/native-inference.md) unter Linux/FPC, i. d. R. ueber WSL. Modelliert nach
-# run-fpc-llm-tests.sh; Runner ist mORMot-TSynTests (infer.tests.lpr). Braucht
-# keine Modellgewichte: alle Referenzdaten liegen eingecheckt unter
+# Builds + runs the mORMot test suite of the native inference engine (src/infer,
+# docs/native-inference.md) under Linux/FPC, usually via WSL. Modeled after
+# run-fpc-llm-tests.sh; the runner is mORMot TSynTests (infer.tests.lpr). Needs
+# no model weights: all reference data is checked in under
 # tests/data/infer-ref/ (tools/infer-ref/make_reference.py).
 #
-#   run-fpc-infer-tests.sh            # bauen + ausfuehren
-#   VERBOSE=1 run-fpc-infer-tests.sh  # vollen Compiler-/Testlog zeigen
-#   LAI_INFER_GATE=1 run-fpc-infer-tests.sh  # + Korpus-Gate BGE-M3 Q8 (nDCG@10,
-#                                    # skalar rund 1 h; braucht das lembed-GGUF)
+#   run-fpc-infer-tests.sh            # build + run
+#   VERBOSE=1 run-fpc-infer-tests.sh  # show the full compiler/test log
+#   LAI_INFER_GATE=1 run-fpc-infer-tests.sh  # + corpus gate BGE-M3 Q8 (nDCG@10,
+#                                    # scalar about 1 h; needs the lembed GGUF)
 #
-# Mit vorhandenen Modellen (vendor/models/bge-m3/, vendor/models/bge-m3-q8_0.gguf)
-# laufen zusaetzlich die Tests gegen das echte BGE-M3, sonst SKIP;
-# LAI_REQUIRE_MODEL=1 macht ein fehlendes Modell zum Fehler.
+# With models present (vendor/models/bge-m3/, vendor/models/bge-m3-q8_0.gguf)
+# the tests against the real BGE-M3 run as well, otherwise SKIP;
+# LAI_REQUIRE_MODEL=1 turns a missing model into a failure.
 #
-# Logs: bin/fpc/infer.tests.buildlog (Compiler)
-#       bin/fpc/infer.tests.log      (Testlauf)
-# ExitCode <> 0 bei Compile- oder Testfehlern.
+# Logs: bin/fpc/infer.tests.buildlog (compiler)
+#       bin/fpc/infer.tests.log      (test run)
+# Exit code <> 0 on compile or test failures.
 
-# Wurzel dieser Extension (scripts/..) - unabhaengig vom Einbindungsort.
+# Root of this extension (scripts/..) - independent of where it is embedded.
 LAI="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Compiler fest auf die Baseline (setzt $FPC/$FPC_VERSION, Override: FPC=<compiler>).
+# Compiler pinned to the baseline (sets $FPC/$FPC_VERSION, override: FPC=<compiler>).
 source "$LAI/scripts/fpc-env.sh"
-# Konsumenten-Repo: im Submodul-Fall liegt die Extension unter
-# <konsument>/shared/delphi/landrixai, also drei Ebenen ueber LAI. Nur noch
-# fuer den mORMot2-Default unten relevant.
+# Consumer repo: in the submodule case the extension lives under
+# <consumer>/shared/delphi/landrixai, i.e. three levels above LAI. Only still
+# relevant for the mORMot2 default below.
 ROOT="$(cd "$LAI/../../.." && pwd)"
-# mORMot2-Quellbaum: per MORMOT2_ROOT frei setzbar (Standalone-Klon dieser
-# Extension); ohne Override gilt der Submodul-Pfad im Konsumenten-Repo.
+# mORMot2 source tree: freely settable via MORMOT2_ROOT (standalone clone of this
+# extension); without an override the submodule path in the consumer repo applies.
 MORMOT2="${MORMOT2_ROOT:-$ROOT/shared/delphi/libs/_git_Synopse2}"
 SRC="$MORMOT2/src"
 STATIC="$MORMOT2/static"
@@ -49,14 +49,14 @@ TESTLOG="$OUT/$PROG.log"
 
 mkdir -p "$UNIT_OUT"
 
-# Die eigenen Units IMMER neu uebersetzen. FPC erkennt eine geaenderte .pas
-# neben einer bestehenden .ppu in $UNIT_OUT hier nicht zuverlaessig: eine
-# Aenderung an src/mormot.ai.mcp.pas lief nachweislich gegen den alten Binary
-# durch (der Test blieb gruen, obwohl der Fix ausgebaut war), erst eine
-# Aenderung unter tests/ loeste den Rebuild aus. Ein Gate, das Quellaenderungen
-# ignoriert, ist schlimmer als gar keins - es belegt Fixes, die nicht drin sind.
-# Nur die eigenen Units wegwerfen: der mORMot2-Cache bleibt stehen, sonst
-# kostet jeder Lauf Minuten statt Sekunden.
+# ALWAYS recompile our own units. FPC does not reliably detect a changed .pas
+# next to an existing .ppu in $UNIT_OUT here: a change to src/mormot.ai.mcp.pas
+# demonstrably ran through against the old binary (the test stayed green although
+# the fix was removed), only a change under tests/ triggered the rebuild. A gate
+# that ignores source changes is worse than none at all - it proves fixes that
+# are not in there.
+# Discard only our own units: the mORMot2 cache stays, otherwise every run
+# costs minutes instead of seconds.
 rm -f "$UNIT_OUT"/mormot.ai.*.ppu "$UNIT_OUT"/mormot.ai.*.o
 rm -f "$UNIT_OUT"/test.*.ppu "$UNIT_OUT"/test.*.o
 
@@ -81,7 +81,7 @@ else
 fi
 
 if [ $rc -ne 0 ]; then
-  echo "FAIL(compile): $PROG (rc=$rc) - Details: $BUILDLOG" >&2
+  echo "FAIL(compile): $PROG (rc=$rc) - details: $BUILDLOG" >&2
   tail -25 "$BUILDLOG" >&2
   exit $rc
 fi
@@ -102,6 +102,6 @@ if [ "$run_rc" -eq 0 ] && grep -qiE 'Failed +0|0 +failed|Assertion' "$TESTLOG"; 
   exit 0
 fi
 
-echo "FAIL: $PROG (run_rc=$run_rc). (Voller Log: $TESTLOG)" >&2
+echo "FAIL: $PROG (run_rc=$run_rc). (full log: $TESTLOG)" >&2
 tail -40 "$TESTLOG" >&2 || true
 exit 1

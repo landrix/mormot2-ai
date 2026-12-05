@@ -1,251 +1,251 @@
-# Verteilte Ausführung auf ungenutzten Rechnern — Plan
+# Distributed execution on idle machines — plan
 
-> **Status (2026-10-15):** Plan, noch kein Code. Arbeitstitel **Rechenknecht**, der Name
-> ist offen.
-> Grundlage ist der Entwurf des Nutzers „Plan: Verteilte Ausführung auf ungenutzten
-> Rechnern" vom 2026-10-15. Er ist hier an den Stand der Engine angepasst. Neu sind die
-> Abschnitte „Was es schon gibt", „Schichten" und „Offene Entscheidungen".
-> Inspiriert von Apples „Minions" (Quelle unten). Einordnung: [CONCEPT.md §9](../CONCEPT.md),
-> Punkt 11.
+> **Status (2026-10-15):** Plan, no code yet. Working title **Rechenknecht**, the name
+> is open.
+> The basis is the user's draft "Plan: Distributed execution on idle machines" of 2026-10-15.
+> It is adapted here to the state of the engine. The sections "What already exists", "Layers"
+> and "Open decisions" are new.
+> Inspired by Apple's "Minions" (source below). Classification: [CONCEPT.md §9](../CONCEPT.md),
+> Point 11.
 
-## Ziel
+## Goal
 
-Große Inferenz-Jobs sollen auf Rechner im Netz verteilt werden, die gerade niemand
-nutzt. Zuerst geht es um Embedding-Batches, später um LLM-Completions. Grundlage ist
-die eigene Pascal-Engine aus [native-inference.md](native-inference.md).
+Large inference jobs are to be distributed to machines on the network that nobody is
+currently using. First come embedding batches, later LLM completions. The basis is
+the own Pascal engine from [native-inference.md](native-inference.md).
 
-## Grundprinzip
+## Basic principle
 
-- **Aufgaben, nicht das Modell, werden verteilt.** Ein großer Job wird in unabhängige
-  Teilaufgaben zerlegt, etwa 1 Mio. Dokumente in 1000 Pakete zu je 1000 Dokumenten.
-  - Jeder Rechner verarbeitet ganze Pakete mit einem vollständigen, lokal geladenen
-    Modell.
-  - Ein einzelnes Modell wird nicht über mehrere Rechner verteilt.
-- **Pull statt Push.** Die Rechner fragen selbst nach Arbeit. Der Server muss keinen
-  Rechner erreichen können, das funktioniert auch hinter NAT und Firewalls.
-- **Gemischte Hardware.** Jeder Rechner, auf dem die Engine läuft, kann mitarbeiten:
-  Windows, Linux und macOS, mit oder ohne GPU.
+- **Tasks, not the model, are distributed.** A large job is split into independent
+  subtasks, for example 1 million documents into 1000 packages of 1000 documents each.
+  - Each machine processes whole packages with a complete, locally loaded
+    model.
+  - A single model is not distributed across several machines.
+- **Pull instead of push.** The machines ask for work themselves. The server does not need to reach any
+  machine, so this also works behind NAT and firewalls.
+- **Mixed hardware.** Every machine on which the engine runs can take part:
+  Windows, Linux and macOS, with or without a GPU.
 
-## Was es schon gibt
+## What already exists
 
-Seit dem Entwurf hat sich die Lage geändert. Phase 1 kann sofort beginnen.
+The situation has changed since the draft. Phase 1 can start immediately.
 
-| Baustein | Stand | Nutzen hier |
+| Building block | State | Use here |
 |---|---|---|
-| **Native Embeddings** (`mormot.ai.embed.native`, BGE-M3 aus dem Q8_0-GGUF) | Phase 1 der Engine fertig; im Backend der empfohlene Provider | Die Rechenarbeit des Executors, ohne Fremd-`.so`. Eine Codebasis, je Plattform ein eigenes Binary. |
-| **Kernel und Threads** (`TInferCpuFastBackend`, AVX2/NEON) | fertig, gemessen | Eine Fähigkeit, die der Executor melden kann (`avx2`, `neon`, `pascal`). |
-| **Load Governor** (`mormot.ai.governor`) | gebaut, noch ohne Aufrufer | Bremse des Executors: Tastgrad, Temperaturschwelle, Durchsatz-Heuristik. Er pausiert **zwischen** Arbeitseinheiten. `Abort` beendet nur seine Wartezeiten, eine laufende Berechnung bricht er nicht ab. |
-| **Determinismus** | gemessen (Soak-Test, ein Rechner) | Auf einem Rechner (i9, Linux x86_64) liefert dasselbe Binary über 90 Minuten bitgleiche Vektoren: 79.308 Vergleiche, 0 Abweichungen. Zwischen Rechnern ist das nicht gemessen. |
-| **Exact-Modus** des Backends | fertig | Bitgleich zur skalaren Referenz **desselben Builds** (getestet). Ob zwei Plattformen im Exact-Modus bitgleich rechnen (gleiche double-Arithmetik, aber verschiedene RTL-Funktionen wie `Exp`), ist nicht gemessen. Das prüft Phase 1. |
-| **Decoder Qwen3** | bis 2c fertig | LLM-Jobs (Phase 4 unten) brauchen noch 2d (`ILlmClient`) und Phase 3 der Engine (Quantisierung, Sampling). |
+| **Native embeddings** (`mormot.ai.embed.native`, BGE-M3 from the Q8_0 GGUF) | Phase 1 of the engine done; the recommended provider in the backend | The executor's computation, without a foreign `.so`. One code base, one binary per platform. |
+| **Kernels and threads** (`TInferCpuFastBackend`, AVX2/NEON) | done, measured | A capability the executor can report (`avx2`, `neon`, `pascal`). |
+| **Load governor** (`mormot.ai.governor`) | built, no caller yet | The executor's brake: duty cycle, temperature threshold, throughput heuristic. It pauses **between** units of work. `Abort` only ends its waiting times, it does not interrupt a running computation. |
+| **Determinism** | measured (soak test, one machine) | On one machine (i9, Linux x86_64) the same binary delivers bit-identical vectors over 90 minutes: 79,308 comparisons, 0 deviations. Between machines this has not been measured. |
+| **Exact mode** of the backend | done | Bit-identical to the scalar reference **of the same build** (tested). Whether two platforms compute bit-identically in exact mode (same double arithmetic, but different RTL functions such as `Exp`) has not been measured. Phase 1 checks this. |
+| **Qwen3 decoder** | done up to 2c | LLM jobs (phase 4 below) still need 2d (`ILlmClient`) and phase 3 of the engine (quantization, sampling). |
 
-**Was fehlt:**
-- die Leerlauf-Erkennung;
-- Queue, Lease und REST-API;
-- der Executor als eigenes Binary.
+**What is missing:**
+- the idle detection;
+- queue, lease and REST API;
+- the executor as its own binary.
 
-## Komponenten
+## Components
 
 ### Server
 
-- Job-Queue in SQLite (mORMot2).
-- REST-API über den HTTP-Server von mORMot2 (`THttpAsyncServer` und `TUriRouter`).
-- Vergibt Teilaufgaben mit einer **Leasezeit** statt fester Zuteilung.
-- Sammelt die Ergebnisse und setzt sie zum Gesamtergebnis zusammen.
-- Verteilt Modelldateien mit Hash-Prüfung.
+- Job queue in SQLite (mORMot2).
+- REST API on top of mORMot2's HTTP server (`THttpAsyncServer` and `TUriRouter`).
+- Hands out subtasks with a **lease time** instead of a fixed assignment.
+- Collects the results and assembles them into the overall result.
+- Distributes model files with a hash check.
 
-### Executor (auf jedem Rechner)
+### Executor (on every machine)
 
-- Das Pascal-Binary mit der Inferenz-Engine.
-- Erkennt Leerlauf und holt nur dann Arbeit.
-- Meldet seine Fähigkeiten: Backend (Pascal, AVX2, NEON, später CUDA oder Metal),
-  Speicher, Threads und die Modelle im Cache.
-- Sendet Heartbeats, solange er an einer Aufgabe arbeitet.
-- Drosselt oder pausiert, sobald jemand den Rechner wieder nutzt:
-  - Das Drosseln übernimmt der Load Governor (Tastgrad, Temperatur). Er pausiert aber
-    nur zwischen Arbeitseinheiten.
-  - Ein **sofortiger** Halt mitten in einem Paket ist neu zu bauen: eine
-    Abbruchprüfung zwischen den Batches des Embedders. Die Lease geht dann zurück.
-  - Auslöser ist die neue Leerlauf-Erkennung.
+- The Pascal binary with the inference engine.
+- Detects idle time and fetches work only then.
+- Reports its capabilities: backend (Pascal, AVX2, NEON, later CUDA or Metal),
+  memory, threads and the models in the cache.
+- Sends heartbeats while it works on a task.
+- Throttles or pauses as soon as someone uses the machine again:
+  - The load governor does the throttling (duty cycle, temperature). But it pauses
+    only between units of work.
+  - An **immediate** halt in the middle of a package has yet to be built: an
+    abort check between the embedder's batches. The lease then goes back.
+  - The trigger is the new idle detection.
 
-### Watchdog (im Server)
+### Watchdog (in the server)
 
-Ein eigener Dienst ist nicht nötig:
-- Läuft eine Leasezeit ab, ohne dass ein Heartbeat oder ein Ergebnis kommt, geht die
-  Teilaufgabe zurück in die Queue.
-- Nach N Fehlversuchen wird sie als fehlerhaft markiert.
+A separate service is not necessary:
+- If a lease time expires without a heartbeat or a result arriving, the
+  subtask goes back into the queue.
+- After N failed attempts it is marked as faulty.
 
-## Datenmodell
+## Data model
 
-| Tabelle | Inhalt |
+| Table | Content |
 |---|---|
-| `jobs` | ID, Typ (embed / generate), Modell und Hash, Quantisierung, Status, Fortschritt, Ersteller, Erstellt am |
-| `tasks` | ID, Job-ID, Eingabe-Referenz, Status (offen / vergeben / fertig / fehlerhaft), Executor-ID, Lease bis, Versuche |
-| `results` | Task-ID, Ergebnis-Referenz oder BLOB, Rechenzeit, Executor-ID, Backend |
-| `executors` | ID, Name, Plattform, Backend, Speicher, Modelle im Cache, letzter Kontakt, Freigabegruppe, gesperrt |
-| `models` | Name, Version, Quantisierung, Hash, Dateigröße, Download-Pfad |
+| `jobs` | ID, type (embed / generate), model and hash, quantization, status, progress, creator, created at |
+| `tasks` | ID, job ID, input reference, status (open / assigned / done / faulty), executor ID, lease until, attempts |
+| `results` | task ID, result reference or BLOB, computing time, executor ID, backend |
+| `executors` | ID, name, platform, backend, memory, models in the cache, last contact, authorization group, blocked |
+| `models` | name, version, quantization, hash, file size, download path |
 
-## REST-API (Entwurf)
+## REST API (draft)
 
-| Methode | Pfad | Zweck |
+| Method | Path | Purpose |
 |---|---|---|
-| POST | `/executor/register` | Executor meldet sich mit seinen Fähigkeiten an |
-| POST | `/task/claim` | Nächste passende Teilaufgabe holen, mit Lease |
-| POST | `/task/{id}/heartbeat` | Lease verlängern, Fortschritt melden |
-| POST | `/task/{id}/result` | Ergebnis abliefern |
-| POST | `/task/{id}/fail` | Fehler melden, Aufgabe freigeben |
-| GET | `/model/{name}` | Modelldatei herunterladen |
-| POST | `/job` | Neuen Job anlegen |
-| GET | `/job/{id}` | Status und Fortschritt |
+| POST | `/executor/register` | Executor registers with its capabilities |
+| POST | `/task/claim` | Fetch the next matching subtask, with a lease |
+| POST | `/task/{id}/heartbeat` | Extend the lease, report progress |
+| POST | `/task/{id}/result` | Deliver the result |
+| POST | `/task/{id}/fail` | Report an error, release the task |
+| GET | `/model/{name}` | Download the model file |
+| POST | `/job` | Create a new job |
+| GET | `/job/{id}` | Status and progress |
 
-- **Passende Aufgaben:** `/task/claim` vergibt nur Aufgaben, deren Modell, Quantisierung
-  und Speicherbedarf zum Executor passen.
-- **Ergebnis idempotent:** Ein doppelt geliefertes Ergebnis darf nichts doppelt
-  schreiben. Das passiert zum Beispiel, wenn ein Executor nach Ablauf der Lease doch
-  noch liefert. Gültig ist nur das Ergebnis des aktuellen Lease-Inhabers, oder das
-  erste, das ankommt.
-- **Kurze Handler:** Alle Aufrufe sind kurz. Claim, Heartbeat und Ergebnis sind
-  DB-Operationen, nie lange Wartezeiten. Der Server-Pool von mORMot ist klein und
-  darf nicht blockieren.
-- **Paketgröße:** mORMot puffert Request-Bodies per Default vollständig im RAM.
-  - Pakete bleiben deshalb klein: 1000 Dokumente ergeben etwa 4 MB Vektoren
-    (1000 × 1024 × 4 Byte), am besten binär statt als JSON-Zahlenliste.
-  - Größere Ergebnisse lassen sich über `OnBodyDownload` als Stream annehmen (mORMot
-    `THttpAsyncServer`). Dann bleibt der Speicher begrenzt.
+- **Matching tasks:** `/task/claim` only hands out tasks whose model, quantization
+  and memory requirement match the executor.
+- **Idempotent result:** A result delivered twice must not write anything twice. This happens, for
+  example, when an executor still delivers after its lease has expired. Only the result of the
+  current lease holder is valid, or
+  the first one that arrives.
+- **Short handlers:** All calls are short. Claim, heartbeat and result are
+  DB operations, never long waits. The server pool of mORMot is small and
+  must not block.
+- **Package size:** by default mORMot buffers request bodies completely in RAM.
+  - Packages therefore stay small: 1000 documents yield about 4 MB of vectors
+    (1000 × 1024 × 4 bytes), best binary rather than as a JSON list of numbers.
+  - Larger results can be accepted as a stream through `OnBodyDownload` (mORMot
+    `THttpAsyncServer`). Memory then stays bounded.
 
-## Leerlauf-Erkennung
+## Idle detection
 
-| Plattform | Benutzereingaben | Zusätzlich |
+| Platform | User input | Additionally |
 |---|---|---|
-| Windows | `GetLastInputInfo` | CPU- und GPU-Last, Akku- oder Netzbetrieb; EcoQoS abschalten (siehe unten) |
-| macOS | IOKit `HIDIdleTime` | Last, Akku, Energiesparmodus |
-| Linux | logind `IdleHint` bzw. X11/Wayland | Load Average; ein Server ohne Benutzer ist immer frei |
+| Windows | `GetLastInputInfo` | CPU and GPU load, battery or mains power; switch off EcoQoS (see below) |
+| macOS | IOKit `HIDIdleTime` | Load, battery, power-saving mode |
+| Linux | logind `IdleHint` or X11/Wayland | Load average; a server without users is always free |
 
-- **Pro Rechner einstellbar:** Mindest-Leerlaufzeit, erlaubte Uhrzeiten, nur im
-  Netzbetrieb, maximale Last, ob die GPU genutzt werden darf.
-- **Windows-Falle (gemessen 2026-10-14):** Auf dem i9 lief ein per SSH gestarteter
-  Prozess durch EcoQoS nur mit etwa halber Leistung.
-  - Für Dienste ist dasselbe zu erwarten, aber nicht gemessen.
-  - Der Executor sollte die Drosselung per
-    `SetProcessInformation(ProcessPowerThrottling)` abschalten. `demos/infer/embed-bench.lpr`
-    versucht das schon (außer mit `LAI_THROTTLE`), und der Erfolg ist zu prüfen.
+- **Configurable per machine:** minimum idle time, permitted times of day, mains power
+  only, maximum load, whether the GPU may be used.
+- **Windows trap (measured 2026-10-14):** On the i9, a process started over SSH ran
+  at only about half performance because of EcoQoS.
+  - The same is to be expected for services, but has not been measured.
+  - The executor should switch off the throttling with
+    `SetProcessInformation(ProcessPowerThrottling)`. `demos/infer/embed-bench.lpr`
+    already tries this (except with `LAI_THROTTLE`), and its success has to be checked.
 
-## Konsistenz
+## Consistency
 
-- **Gleiches Modell überall.** Modellversion und Quantisierung sind pro Job festgelegt
-  und werden per Hash geprüft.
-- **Gleiche Rechnerklasse:** Auf einem Rechner liefert dasselbe Binary bitgleiche
-  Vektoren (Soak-Test). Ob zwei Rechner mit gleichem Binary und gleichem Backend
-  bitgleich rechnen, ist wahrscheinlich, aber erst in Phase 1 zu belegen.
-- **Verschiedene Backends weichen minimal ab.**
-  - AVX2, NEON und Pascal liefern minimal abweichende Werte. Gemessen bleibt die
-    Retrieval-Qualität gleich: nDCG@10 liegt bei 0,8994 auf AVX2 und 0,9004 auf NEON.
-  - Executor und Backend werden pro Ergebnis protokolliert.
-  - Wo bitgleiche Ergebnisse nötig sind, ist der Exact-Modus der Kandidat. Er ist
-    bitgleich zur Referenz desselben Builds. Bitgleichheit über Plattformen hinweg ist
-    noch zu messen.
-- **Optional:** Stichproben doppelt rechnen lassen und vergleichen, bei derselben Klasse
-  bitgleich, bei verschiedenen innerhalb der Toleranz. So entsteht nebenbei auch der
-  Nachweis über Rechner hinweg.
+- **Same model everywhere.** Model version and quantization are fixed per job
+  and checked by hash.
+- **Same machine class:** On one machine the same binary delivers bit-identical
+  vectors (soak test). Whether two machines with the same binary and the same backend
+  compute bit-identically is probable, but has yet to be shown in phase 1.
+- **Different backends deviate minimally.**
+  - AVX2, NEON and Pascal deliver minimally different values. As measured, the
+    retrieval quality stays the same: nDCG@10 is 0.8994 on AVX2 and 0.9004 on NEON.
+  - Executor and backend are logged per result.
+  - Where bit-identical results are needed, exact mode is the candidate. It is
+    bit-identical to the reference of the same build. Bit-identity across platforms
+    has yet to be measured.
+- **Optional:** Have samples computed twice and compared, bit-identical for the same class,
+  within tolerance for different ones. This also yields the
+  proof across machines as a by-product.
 
-## Sicherheit
+## Security
 
-- **Verbindung:** TLS für alle Verbindungen.
-- **Executor-Identität:** Jeder Executor hat ein eigenes Token. Einzelne Rechner lassen
-  sich jederzeit sperren.
-- **Freigabegruppen:** Jobs mit sensiblen Daten gehen nur an Rechner der eigenen Gruppe.
-- **Daten auf dem Executor:** Eingaben und Ergebnisse liegen nur im Speicher oder
-  verschlüsselt im lokalen Cache und werden nach Abschluss gelöscht.
-- **Modelle:** Modelldateien kommen nur vom eigenen Server, mit Hash-Prüfung.
-- **Rechte:** Der Executor läuft mit eingeschränkten Rechten.
+- **Connection:** TLS for all connections.
+- **Executor identity:** Every executor has its own token. Individual machines
+  can be blocked at any time.
+- **Authorization groups:** Jobs with sensitive data go only to machines of their own group.
+- **Data on the executor:** Inputs and results are kept only in memory or
+  encrypted in the local cache and are deleted after completion.
+- **Models:** Model files come only from the own server, with a hash check.
+- **Rights:** The executor runs with restricted rights.
 
-## Schichten
+## Layers
 
-Die Regel aus CONCEPT.md §2 gilt auch hier: Generisches gehört in die Extension, die
-Bindung an Landrix in den Konsumenten.
-- **landrixai (generisch):**
-  - Queue, Lease und Watchdog als Bibliothek;
-  - die Executor-Schleife (Claim, Heartbeat, Ergebnis, Governor, Leerlauf);
-  - die Leerlauf-Erkennung je Plattform;
-  - das Executor-Binary.
-  - Arbeitsname der Units: `mormot.ai.dist.*`.
-- **Konsument (Landrix-Backend):** Er liefert:
-  - Anmeldung und Rechte (wer darf Jobs anlegen, wer Executoren verwalten);
-  - Mandanten;
-  - Speicherort von Eingaben und Ergebnissen (Blob-Speicher);
-  - das Einspielen fertiger Vektoren in den Vektor-Store.
+The rule from CONCEPT.md §2 applies here too: generic code belongs in the extension, the
+binding to Landrix in the consumer.
+- **landrixai (generic):**
+  - queue, lease and watchdog as a library;
+  - the executor loop (claim, heartbeat, result, governor, idle);
+  - the idle detection per platform;
+  - the executor binary.
+  - Working name of the units: `mormot.ai.dist.*`.
+- **Consumer (Landrix backend):** It provides:
+  - login and rights (who may create jobs, who may manage executors);
+  - tenants;
+  - storage location of inputs and results (blob storage);
+  - importing finished vectors into the vector store.
 
-## Phasen
+## Phases
 
-### Phase 1 — Embeddings im LAN
+### Phase 1 — Embeddings on the LAN
 
-- Server mit Queue, Lease und REST-API.
-- Executor auf der CPU, Leerlauf-Erkennung für Windows und Linux, Drosseln über den
-  Load Governor.
-- Nur der Job-Typ „embed", ein Modell (BGE-M3, Q8_0-GGUF).
+- Server with queue, lease and REST API.
+- Executor on the CPU, idle detection for Windows and Linux, throttling through the
+  load governor.
+- Only the job type "embed", one model (BGE-M3, Q8_0 GGUF).
 
-**Fertig, wenn:** Alle drei Bedingungen sind erfüllt:
-- Ein großer Embedding-Job wird auf mehrere Rechner verteilt.
-- Ein mittendrin abgeschalteter Rechner verliert keine Daten.
-- Das Ergebnis gleicht einem Lauf auf einem einzelnen Rechner, innerhalb der Toleranz.
-  Ob über gleiche Rechnerklassen oder den Exact-Modus sogar Bitgleichheit erreichbar
-  ist, wird in dieser Phase gemessen.
+**Done when:** All three conditions are met:
+- A large embedding job is distributed to several machines.
+- A machine switched off in the middle loses no data.
+- The result matches a run on a single machine, within tolerance.
+  Whether bit-identity is even achievable across machines of the same class or through exact mode
+  is measured in this phase.
 
-### Phase 2 — Robustheit und Komfort
+### Phase 2 — Robustness and convenience
 
-- Modellverteilung und Cache.
-- Freigabegruppen, Tokens, Sperrliste.
-- Status-Übersicht: Jobs, Fortschritt, aktive Rechner.
-- macOS-Executor (IOKit `HIDIdleTime`).
+- Model distribution and cache.
+- Authorization groups, tokens, block list.
+- Status overview: jobs, progress, active machines.
+- macOS executor (IOKit `HIDIdleTime`).
 
-### Phase 3 — GPU-Rechner
+### Phase 3 — GPU machines
 
-- Der Executor nutzt das CUDA- bzw. Metal- oder Vulkan-Backend der Engine. Das setzt
-  Phase 4 der Engine voraus.
-- Der Scheduler bevorzugt schnelle Rechner für große Pakete.
+- The executor uses the engine's CUDA, Metal or Vulkan backend. This requires
+  phase 4 of the engine.
+- The scheduler prefers fast machines for large packages.
 
-### Phase 4 — LLM-Jobs
+### Phase 4 — LLM jobs
 
-- Job-Typ „generate" für Batch-Completions, z. B. die Klassifikation vieler Texte.
-- Zuteilung nach verfügbarem Speicher.
-- Setzt den Decoder hinter `ILlmClient` (Engine-Phase 2d) und die Quantisierung voraus
-  (Engine-Phase 3). In FP32 braucht Qwen3-0.6B etwa 2,4 GB.
+- Job type "generate" for batch completions, e.g. the classification of many texts.
+- Assignment by available memory.
+- Requires the decoder behind `ILlmClient` (engine phase 2d) and quantization
+  (engine phase 3). In FP32, Qwen3-0.6B needs about 2.4 GB.
 
-### Optional später
+### Optional later
 
-- Verbund über Standorte hinweg (Internet statt LAN).
-- Priorisierung und Kontingente pro Benutzer.
+- Federation across sites (internet instead of LAN).
+- Prioritization and quotas per user.
 
 ## Start
 
-1. Datenmodell und REST-API mit mORMot2 aufsetzen, zunächst mit einem
-   Dummy-Executor, der nur wartet und zurückmeldet.
-2. Lease-Ablauf und Wiedervergabe testen: den Executor absichtlich abstürzen lassen.
-3. Leerlauf-Erkennung für Windows einbauen.
-4. Die echte Embedding-Berechnung einhängen (`TNativeEmbedder`). Das geht sofort, weil
-   Phase 1 der Engine fertig ist.
+1. Set up the data model and REST API with mORMot2, at first with a
+   dummy executor that only waits and reports back.
+2. Test lease expiry and reassignment: deliberately crash the executor.
+3. Build in the idle detection for Windows.
+4. Hook in the real embedding computation (`TNativeEmbedder`). This works immediately, because
+   phase 1 of the engine is done.
 
-Der Verteilteil lässt sich damit parallel zur Engine entwickeln und testen. Die
-Engine-Roadmap (Decoder hinter `ILlmClient`, Quantisierung, GPU) bleibt davon
-unberührt.
+The distribution part can thus be developed and tested in parallel to the engine. The
+engine roadmap (decoder behind `ILlmClient`, quantization, GPU) is
+unaffected.
 
-## Offene Entscheidungen
+## Open decisions
 
-1. **Name:** Rechenknecht oder ein anderer.
-2. **Wo der Server läuft:**
-   - als eigener Daemon aus der Extension;
-   - oder als Teil des Landrix-Backends, mit dessen Anmeldung und Blob-Speicher.
-3. **Wie Eingaben und Ergebnisse übertragen werden:**
-   - inline (klein, einfach);
-   - oder als Referenz in den Blob-Speicher (große Pakete, 4-MiB-Chunks).
-4. **Gate von Phase 1:** Toleranz über gemischte Rechner, oder bitgleich. Bitgleich
-   setzt voraus, dass die Messung den Exact-Modus über Plattformen hinweg bestätigt.
-   Er ist langsamer.
-5. **Executor-Anmeldung:** Wie das Token auf einen neuen Rechner kommt, etwa durch eine
-   einmalige Kopplung per Code.
+1. **Name:** Rechenknecht or another.
+2. **Where the server runs:**
+   - as its own daemon from the extension;
+   - or as part of the Landrix backend, with its login and blob storage.
+3. **How inputs and results are transferred:**
+   - inline (small, simple);
+   - or as a reference into blob storage (large packages, 4 MiB chunks).
+4. **Gate of phase 1:** Tolerance across mixed machines, or bit-identical. Bit-identical
+   requires that the measurement confirms exact mode across platforms.
+   It is slower.
+5. **Executor registration:** How the token gets onto a new machine, for example through a
+   one-time pairing by code.
 
-## Quelle
+## Source
 
 Minions: A Dynamic and Distributed Virtual GPU Cloud Built on Idle Apple Silicon
-Devices — Apple Machine Learning Research, Oktober 2026 —
+Devices — Apple Machine Learning Research, October 2026 —
 https://machinelearning.apple.com/research/distributed-gpu-cloud

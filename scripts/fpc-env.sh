@@ -1,21 +1,21 @@
 # shellcheck shell=bash
-# Waehlt den FPC-Compiler fuer die Build-/Test-Skripte dieser Extension. Wird per
-# `source` eingebunden und setzt $FPC (Aufruf) + $FPC_VERSION (Banner/Logs und der
-# versionsgetrennte Unit-Cache lib/$FPC_VERSION der Build-Skripte).
+# Selects the FPC compiler for the build/test scripts of this extension. Included via
+# `source` and sets $FPC (invocation) + $FPC_VERSION (banner/logs and the
+# version-separated unit cache lib/$FPC_VERSION of the build scripts).
 #
-# Warum nicht einfach `fpc` aus dem PATH: Auf Entwicklungsrechnern liegen oft mehrere
-# FPC nebeneinander (Release, Release Candidate, Trunk). Welcher davon `fpc` heisst,
-# entscheidet die Shell-Startup-Kette - ein Trunk-Default stellt den Build sonst still um.
+# Why not simply `fpc` from the PATH: development machines often have several
+# FPCs side by side (release, release candidate, trunk). Which one is called `fpc`
+# is decided by the shell startup chain - a trunk default would otherwise silently switch the build.
 #
-# Baseline: FPC 3.2.4 (seit 2026-09-30; der Release Candidate, bis 3.2.4 final erscheint).
-# Aufloesung:
-#   1. $FPC gesetzt -> genau dieser Compiler, ohne Baseline-Pruefung (bewusste Gegenprobe,
-#                     z. B. `FPC=fpc322 scripts/run-fpc-tests.sh`); FPC_EXPECT=<version>
-#                     verlangt dabei trotzdem eine bestimmte Version
-#   2. fpc324       -> Wrapper im PATH, falls vorhanden (Eigenbau mit isolierter Config);
-#                      ohne Login-Shell (`wsl -e bash ...`) direkt $HOME/.local/bin/fpc324
-#   3. fpc          -> PATH-Default (z. B. Distributions-FPC im Container)
-# In Fall 2/3 muss die Version der Baseline entsprechen, sonst bricht der Build ab.
+# Baseline: FPC 3.2.4 (since 2026-09-30; the release candidate, until 3.2.4 final is released).
+# Resolution:
+#   1. $FPC set     -> exactly this compiler, without baseline check (deliberate counter-check,
+#                     e.g. `FPC=fpc322 scripts/run-fpc-tests.sh`); FPC_EXPECT=<version>
+#                     still demands a specific version in that case
+#   2. fpc324       -> wrapper in the PATH, if present (custom build with isolated config);
+#                      without a login shell (`wsl -e bash ...`) directly $HOME/.local/bin/fpc324
+#   3. fpc          -> PATH default (e.g. distribution FPC in the container)
+# In cases 2/3 the version must match the baseline, otherwise the build aborts.
 
 FPC_BASELINE="3.2.4"
 

@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Baut eine (oder alle) LandrixAI-MCP-Demo(s) unter Linux/FPC (i.d.R. ueber WSL).
-# Teilt den mORMot-Unit-Cache (bin/fpc/lib) mit run-fpc-tests.sh -> Folgebuilds
-# sind schnell.
+# Builds one (or all) LandrixAI MCP demo(s) under Linux/FPC (usually via WSL).
+# Shares the mORMot unit cache (bin/fpc/lib) with run-fpc-tests.sh -> follow-up
+# builds are fast.
 #
-#   build-demo.sh                         # ALLE Demos (MCP-Transporte + LLM + RAG)
-#   build-demo.sh mcp.examples.lpr        # eine Demo (Pfad relativ zu demos/)
+#   build-demo.sh                         # ALL demos (MCP transports + LLM + RAG)
+#   build-demo.sh mcp.examples.lpr        # one demo (path relative to demos/)
 #   build-demo.sh stdio/demo.mcp.stdio.lpr
-#   VERBOSE=1 build-demo.sh ...           # vollen Compilerlog zeigen
+#   VERBOSE=1 build-demo.sh ...           # show the full compiler log
 
-# Wurzel dieser Extension (scripts/..) - unabhaengig vom Einbindungsort.
+# Root of this extension (scripts/..) - independent of where it is embedded.
 LAI="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Compiler fest auf die Baseline (setzt $FPC/$FPC_VERSION, Override: FPC=<compiler>).
+# Compiler pinned to the baseline (sets $FPC/$FPC_VERSION, override: FPC=<compiler>).
 source "$LAI/scripts/fpc-env.sh"
-# Konsumenten-Repo: im Submodul-Fall liegt die Extension unter
-# <konsument>/shared/delphi/landrixai, also drei Ebenen ueber LAI. Nur noch
-# fuer den mORMot2-Default unten relevant.
+# Consumer repo: in the submodule case the extension lives under
+# <consumer>/shared/delphi/landrixai, i.e. three levels above LAI. Only still
+# relevant for the mORMot2 default below.
 ROOT="$(cd "$LAI/../../.." && pwd)"
-# mORMot2-Quellbaum: per MORMOT2_ROOT frei setzbar (Standalone-Klon dieser
-# Extension); ohne Override gilt der Submodul-Pfad im Konsumenten-Repo.
+# mORMot2 source tree: freely settable via MORMOT2_ROOT (standalone clone of this
+# extension); without an override the submodule path in the consumer repo applies.
 MORMOT2="${MORMOT2_ROOT:-$ROOT/shared/delphi/libs/_git_Synopse2}"
 SRC="$MORMOT2/src"
 STATIC="$MORMOT2/static"
@@ -27,7 +27,7 @@ LIB_SRC="$LAI/src"
 DEMO_SRC="$LAI/demos"
 OUT="$LAI/bin/fpc"
 DEMO_OUT="$OUT/demos"
-UNIT_OUT="$OUT/lib/$FPC_VERSION"      # geteilt mit run-fpc-tests.sh (mORMot-Cache)
+UNIT_OUT="$OUT/lib/$FPC_VERSION"      # shared with run-fpc-tests.sh (mORMot cache)
 TARGET="${TARGET:-linux}"
 ARCH="${ARCH:-$("$FPC" -iTP)}"
 
@@ -39,8 +39,8 @@ mkdir -p "$UNIT_OUT" "$DEMO_OUT"
 if [ "$#" -ge 1 ] && [ "$1" != "all" ]; then
   DEMOS=("$1")
 else
-  # WICHTIG: hier ALLE Demos auflisten, sonst meldet der "all"-Build faelschlich
-  # "ALL DEMOS OK", obwohl LLM-/RAG-Demos nie gebaut (und evtl. kaputt) sind.
+  # IMPORTANT: list ALL demos here, otherwise the "all" build wrongly reports
+  # "ALL DEMOS OK" although LLM/RAG demos were never built (and may be broken).
   DEMOS=(mcp.examples.lpr stdio/demo.mcp.stdio.lpr http/demo.mcp.http.lpr \
          jsonrpc/demo.mcp.jsonrpc.lpr streamable/demo.mcp.streamable.lpr \
          llm/llm-chat.lpr llm/llm-agent.lpr llm/llm-structured.lpr \

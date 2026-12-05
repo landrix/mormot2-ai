@@ -1,25 +1,25 @@
-# Ideen — ohne Termin
+# Ideas — no deadline
 
-Gedanken, die noch kein Backlog-Eintrag sind: kein Plan, keine Zusage. Wird eine Idee
-konkret, wandert sie nach [backlog.md](backlog.md) und wird hier gestrichen.
+Thoughts that are not yet a backlog entry: no plan, no commitment. When an idea becomes
+concrete, it moves to [backlog.md](backlog.md) and is struck from here.
 
-## Sprachausgabe auf der CPU: Kokoro-82M (notiert 2026-10-19)
+## Speech output on the CPU: Kokoro-82M (noted 2026-10-19)
 
-Anlass: neural-api spricht Text mit Kokoro-82M ganz in FPC und ohne GPU
-(`neuralkokorosession`, Beispiel `examples/KokoroTTS`; nur als Hinweis, dass es geht - LGPL,
-keine Vorlage für Code).
+Reason: neural-api speaks text with Kokoro-82M entirely in FPC and without a GPU
+(`neuralkokorosession`, example `examples/KokoroTTS`; only as a hint that it can be done - LGPL,
+not a template for code).
 
-- **Modell:** hexgrad/Kokoro-82M (Apache-2.0), StyleTTS2 mit iSTFTNet-Vocoder, 82 Mio.
-  Parameter; Stimmen als Stil-Vektoren. Kein Decoder im Sinne von Phase D: eine neue
-  Modellklasse (Text-Encoder, Dauer-/Prosodie-Vorhersage, Vocoder mit inverser STFT).
-- **Ausspracheumwandlung (G2P):** Kokoro erwartet Phoneme. hexgrad/misaki liefert Wörterbücher
-  und Regeln (Apache-2.0); der übliche Rückfall für unbekannte Wörter ist espeak-ng - **GPL**,
-  käme so nicht in Frage. Für Deutsch wäre eigene Arbeit nötig (misaki deckt vor allem
-  Englisch ab).
-- **Abgrenzung:** flydev baut Qwen3-TTS auf mormot2-ai (`flydev-fr/mormot2-qwen-tts`, GPU,
-  mehrsprachig); was er brauchte, steht in [`CHANGELOG.md`](../CHANGELOG.md) B14
-  und B18 (erledigt). Kokoro wäre der kleine Gegenpol: CPU, schnell, wenige Stimmen.
-- **Was wiederverwendbar wäre:** safetensors-Loader, Linear-/Conv-Kernel der CPU, Threads.
-  Neu: 1-D-Convolution in Breite, LSTM, AdaIN, inverse STFT, die G2P-Stufe.
-- **Offen:** Bedarf (wer braucht Sprachausgabe in einer Handwerks-App?), Lizenzweg für G2P
-  ohne GPL, Sprache Deutsch.
+- **Model:** hexgrad/Kokoro-82M (Apache-2.0), StyleTTS2 with an iSTFTNet vocoder, 82 million
+  parameters; voices as style vectors. Not a decoder in the sense of phase D: a new
+  model class (text encoder, duration/prosody prediction, vocoder with inverse STFT).
+- **Pronunciation conversion (G2P):** Kokoro expects phonemes. hexgrad/misaki provides dictionaries
+  and rules (Apache-2.0); the usual fallback for unknown words is espeak-ng - **GPL**,
+  so it would not be an option. For German, our own work would be needed (misaki mainly covers
+  English).
+- **Scope:** flydev builds Qwen3-TTS on mormot2-ai (`flydev-fr/mormot2-qwen-tts`, GPU,
+  multilingual); what he needed is in [`CHANGELOG.md`](../CHANGELOG.md) B14
+  and B18 (done). Kokoro would be the small counterpart: CPU, fast, few voices.
+- **What could be reused:** safetensors loader, the CPU's linear/conv kernels, threads.
+  New: 1-D convolution in width, LSTM, AdaIN, inverse STFT, the G2P stage.
+- **Open:** demand (who needs speech output in a trades app?), a licensing route for G2P
+  without GPL, the German language.

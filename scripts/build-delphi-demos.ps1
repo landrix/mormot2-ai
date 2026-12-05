@@ -1,35 +1,35 @@
 <#
-  Baut die Demos dieser Extension mit Delphi: Delphi 13 (dcc64, Win64) oder mit
-  -Delphi7 Delphi 7 (dcc32, Win32). Pendant zu scripts/build-demo.sh (FPC);
-  dieselbe Demo-Liste.
+  Builds the demos of this extension with Delphi: Delphi 13 (dcc64, Win64) or,
+  with -Delphi7, Delphi 7 (dcc32, Win32). Counterpart of scripts/build-demo.sh
+  (FPC); same demo list.
 
-  FPC ist Referenz-Compiler. Dieses Skript prueft, dass die Demos auch mit dem
-  oberen und dem unteren Ende der Delphi-Breite uebersetzen - die Tests decken
-  run-delphi-tests.ps1 und run-delphi7-tests.ps1 ab.
+  FPC is the reference compiler. This script checks that the demos also compile
+  with the upper and the lower end of the Delphi range - the tests are covered
+  by run-delphi-tests.ps1 and run-delphi7-tests.ps1.
 
-  Beispiele:
-    .\scripts\build-delphi-demos.ps1                       # alle Demos, Delphi 13
+  Examples:
+    .\scripts\build-delphi-demos.ps1                       # all demos, Delphi 13
     .\scripts\build-delphi-demos.ps1 -Demo infer\llm-bench.lpr
-    .\scripts\build-delphi-demos.ps1 -ShowAll              # voller Compilerlog
-    .\scripts\build-delphi-demos.ps1 -Dcc 'C:\...\dcc64.exe'   # expliziter Compiler, ohne Versionspruefung
+    .\scripts\build-delphi-demos.ps1 -ShowAll              # full compiler log
+    .\scripts\build-delphi-demos.ps1 -Dcc 'C:\...\dcc64.exe'   # explicit compiler, no version check
     .\scripts\build-delphi-demos.ps1 -Delphi7 -FastMM4 'C:\lib\FastMM4'
 
-  Delphi 7: -Delphi7Root / $env:DELPHI7 (Installationsordner mit Bin\DCC32.EXE
-  und Lib) und -FastMM4 / $env:FASTMM4 (Ordner mit FastMM4.pas), wie in
+  Delphi 7: -Delphi7Root / $env:DELPHI7 (installation folder with Bin\DCC32.EXE
+  and Lib) and -FastMM4 / $env:FASTMM4 (folder with FastMM4.pas), as in
   run-delphi7-tests.ps1.
-  mORMot2: $env:MORMOT2_ROOT, sonst das Submodul-Layout des Konsumenten
-  (<konsument>\shared\delphi\libs\_git_Synopse2, drei Ebenen ueber diesem Repo).
-  Ausgabe: bin\delphi\demos\ bzw. bin\delphi7\demos\ (gitignored). Die
-  .lpr-Programme werden dort als .dpr abgelegt - dcc akzeptiert nur eine .dpr
-  als Projektdatei.
+  mORMot2: $env:MORMOT2_ROOT, otherwise the submodule layout of the consumer
+  (<consumer>\shared\delphi\libs\_git_Synopse2, three levels above this repo).
+  Output: bin\delphi\demos\ or bin\delphi7\demos\ (gitignored). The
+  .lpr programs are placed there as .dpr - dcc accepts only a .dpr
+  as project file.
 #>
 [CmdletBinding()]
 param(
-  # eine Demo, Pfad relativ zu demos\ (z. B. infer\llm-bench.lpr); leer = alle
+  # one demo, path relative to demos\ (e.g. infer\llm-bench.lpr); empty = all
   [string]$Demo = '',
-  # Pfad zu dcc64.exe; gesetzt = ohne Versionspruefung (bewusste Gegenprobe)
+  # path to dcc64.exe; if set = without version check (deliberate counter-check)
   [string]$Dcc = $env:DCC64,
-  # Delphi 7 (Win32) statt Delphi 13
+  # Delphi 7 (Win32) instead of Delphi 13
   [switch]$Delphi7,
   [string]$Delphi7Root = $env:DELPHI7,
   [string]$FastMM4 = $env:FASTMM4,
@@ -42,7 +42,7 @@ $baseline = '37.0'   # Delphi 13
 $lai = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $mormot2 = if ($env:MORMOT2_ROOT) { $env:MORMOT2_ROOT } else { Join-Path $lai '..\..\..\shared\delphi\libs\_git_Synopse2' }
 if (-not (Test-Path (Join-Path $mormot2 'src\mormot.defines.inc'))) {
-  throw "mORMot2-Quellbaum nicht gefunden unter '$mormot2' - MORMOT2_ROOT setzen."
+  throw "mORMot2 source tree not found at '$mormot2' - set MORMOT2_ROOT."
 }
 $mormot2 = (Resolve-Path $mormot2).Path
 $src = Join-Path $mormot2 'src'
@@ -54,23 +54,23 @@ $laiUnits = @((Join-Path $lai 'src'), (Join-Path $lai 'src\infer'), (Join-Path $
 $inc = @($src, (Join-Path $src 'core'), (Join-Path $src 'net'), (Join-Path $lai 'vendor'))
 
 if ($Delphi7) {
-  # --- Delphi 7: wie run-delphi7-tests.ps1 ---
+  # --- Delphi 7: as in run-delphi7-tests.ps1 ---
   if ([string]::IsNullOrWhiteSpace($Delphi7Root)) {
-    # Ablageort auf dem Entwicklungsrechner; anderswo -Delphi7Root oder DELPHI7 setzen
+    # location on the development machine; elsewhere set -Delphi7Root or DELPHI7
     $Delphi7Root = Join-Path $lai '..\..\..\..\Borland\Delphi7'
   }
   $Dcc = Join-Path $Delphi7Root 'Bin\DCC32.EXE'
   if (-not (Test-Path $Dcc)) {
-    throw "DCC32.EXE nicht gefunden unter '$Dcc' - -Delphi7Root oder DELPHI7 setzen."
+    throw "DCC32.EXE not found at '$Dcc' - set -Delphi7Root or DELPHI7."
   }
   $Delphi7Root = (Resolve-Path $Delphi7Root).Path
   $banner = (& $Dcc 2>&1 | Select-Object -First 1 | Out-String).Trim()
   if ($banner -notmatch 'Version 15\.0') {
-    throw "'$Dcc' ist nicht Delphi 7 (Compiler 15.0): $banner"
+    throw "'$Dcc' is not Delphi 7 (compiler 15.0): $banner"
   }
   if ([string]::IsNullOrWhiteSpace($FastMM4) -or
       -not (Test-Path (Join-Path $FastMM4 'FastMM4.pas'))) {
-    throw "FastMM4.pas nicht gefunden ('$FastMM4') - -FastMM4 oder FASTMM4 setzen."
+    throw "FastMM4.pas not found ('$FastMM4') - set -FastMM4 or FASTMM4."
   }
   $FastMM4 = (Resolve-Path $FastMM4).Path
   $label = 'i386-win32, Delphi 7'
@@ -79,19 +79,19 @@ if ($Delphi7) {
   $inc += @($FastMM4)
   $out = Join-Path $lai 'bin\delphi7\demos'
 } else {
-  # --- Delphi 13: explizit (ohne Pruefung) oder das installierte ---
+  # --- Delphi 13: explicit (without check) or the installed one ---
   if ([string]::IsNullOrWhiteSpace($Dcc)) {
     $bds = if ($env:BDS) { $env:BDS } else { Join-Path ${env:ProgramFiles(x86)} "Embarcadero\Studio\$baseline" }
     $Dcc = Join-Path $bds 'bin\dcc64.exe'
     if (-not (Test-Path $Dcc)) {
-      throw "dcc64.exe nicht gefunden unter '$Dcc' - Delphi 13 installieren oder -Dcc angeben."
+      throw "dcc64.exe not found at '$Dcc' - install Delphi 13 or pass -Dcc."
     }
     $banner = (& $Dcc --version 2>&1 | Out-String).Trim()
     if ($banner -notmatch "version $([regex]::Escape($baseline))") {
-      throw "'$Dcc' ist nicht Delphi 13 (Compiler $baseline): $banner. Bewusst uebersteuern mit -Dcc."
+      throw "'$Dcc' is not Delphi 13 (compiler $baseline): $banner. Override deliberately with -Dcc."
     }
   } else {
-    if (-not (Test-Path $Dcc)) { throw "dcc64.exe nicht gefunden: '$Dcc'" }
+    if (-not (Test-Path $Dcc)) { throw "dcc64.exe not found: '$Dcc'" }
     $bds = Split-Path -Parent (Split-Path -Parent $Dcc)
   }
   $compilerVersion = if ((& $Dcc --version 2>&1 | Out-String) -match 'version (\d+\.\d+)') { $Matches[1] } else { '?' }
@@ -102,8 +102,8 @@ if ($Delphi7) {
 $dcu = Join-Path $out 'dcu'
 New-Item -ItemType Directory -Force -Path $dcu | Out-Null
 
-# WICHTIG: hier ALLE Demos auflisten (wie build-demo.sh), sonst meldet der
-# Gesamtlauf faelschlich Erfolg fuer Demos, die nie gebaut wurden
+# IMPORTANT: list ALL demos here (like build-demo.sh), otherwise the overall
+# run wrongly reports success for demos that were never built
 $demos = if ($Demo) { @($Demo) } else {
   @('mcp.examples.lpr', 'stdio\demo.mcp.stdio.lpr', 'http\demo.mcp.http.lpr',
     'jsonrpc\demo.mcp.jsonrpc.lpr', 'streamable\demo.mcp.streamable.lpr',
@@ -118,24 +118,24 @@ $demos = if ($Demo) { @($Demo) } else {
 $failed = 0
 foreach ($d in $demos) {
   $lpr = Join-Path (Join-Path $lai 'demos') $d
-  if (-not (Test-Path $lpr)) { throw "Demo nicht gefunden: '$lpr'" }
+  if (-not (Test-Path $lpr)) { throw "Demo not found: '$lpr'" }
   $name = [IO.Path]::GetFileNameWithoutExtension($lpr)
   $dpr = Join-Path $out "$name.dpr"
   $buildLog = Join-Path $out "$name.buildlog"
   Copy-Item $lpr $dpr -Force
-  # Delphi 7 nimmt den Programmnamen ohne den letzten Punkt-Teil
-  # (demo.mcp.http -> demo.mcp.exe, mcp.examples -> mcp.exe): beide Namen vorher
-  # entfernen, nie ein altes Programm melden
+  # Delphi 7 takes the program name without the last dot part
+  # (demo.mcp.http -> demo.mcp.exe, mcp.examples -> mcp.exe): remove both names
+  # beforehand, never report an old program
   $short = [IO.Path]::GetFileNameWithoutExtension($name)
   Remove-Item (Join-Path $out "$name.exe"), (Join-Path $out "$short.exe") -ErrorAction SilentlyContinue
 
   Write-Host ">>> demo $name ($label)"
-  # dazu das Verzeichnis der Demo: FPC findet Units neben dem Programm von selbst,
-  # dcc nicht (die .dpr liegt im Ausgabeordner)
+  # plus the demo's directory: FPC finds units next to the program on its own,
+  # dcc does not (the .dpr lives in the output folder)
   $demoUnits = @($units) + @(Split-Path -Parent $lpr)
-  # -B: immer alles neu uebersetzen (kein veralteter Kompilat-Cache), -GD: Map-Datei
+  # -B: always recompile everything (no stale compiled-unit cache), -GD: map file
   if ($Delphi7) {
-    # -N: Unit-Ausgabe (Delphi 7 kennt -NU noch nicht); Pfade auch als -R
+    # -N: unit output (Delphi 7 does not know -NU yet); paths also as -R
     & $Dcc -B -Q -GD "-U$($demoUnits -join ';')" "-I$($inc -join ';')" "-R$($demoUnits -join ';')" `
       "-O$(Join-Path $mormot2 'static\delphi')" "-N$dcu" "-E$out" $dpr *> $buildLog
   } else {
@@ -148,27 +148,27 @@ foreach ($d in $demos) {
   if ($ShowAll) {
     Get-Content $buildLog
   } else {
-    # Meldungen sind lokalisiert (englisch/deutsch). Fehler immer zeigen, Warnungen
-    # nur aus den eigenen Quellen - die aus mORMot2 selbst sind nicht unsere.
+    # Messages are localized (English/German). Always show errors, warnings
+    # only from our own sources - those from mORMot2 itself are not ours.
     Select-String -Path $buildLog -Pattern '(Error|Fatal|Fehler|Schwerwiegend):' | ForEach-Object Line
     Select-String -Path $buildLog -Pattern '(Warning|Warnung):' |
       Where-Object { $_.Line -notmatch '\\mormot\.(core|net|db|orm|rest|crypt|lib|soa|app|misc|script|tools)\.' } |
       ForEach-Object Line
   }
   if ($rc -ne 0) {
-    Write-Host "FAIL(compile): $name (rc=$rc) - Details: $buildLog" -ForegroundColor Red
+    Write-Host "FAIL(compile): $name (rc=$rc) - details: $buildLog" -ForegroundColor Red
     Get-Content $buildLog -Tail 15
     $failed++
     continue
   }
-  # unter dem vollen Namen ablegen: sonst ueberschreiben sich unter Delphi 7 die
-  # Transport-Demos (demo.mcp.*) gegenseitig
+  # store under the full name: otherwise the transport demos (demo.mcp.*)
+  # overwrite each other under Delphi 7
   $exe = Join-Path $out "$name.exe"
   if (-not (Test-Path $exe) -and (Test-Path (Join-Path $out "$short.exe"))) {
     Move-Item (Join-Path $out "$short.exe") $exe -Force
   }
   if (-not (Test-Path $exe)) {
-    Write-Host "FAIL: $name - kein Programm erzeugt ($exe)" -ForegroundColor Red
+    Write-Host "FAIL: $name - no program produced ($exe)" -ForegroundColor Red
     $failed++
     continue
   }

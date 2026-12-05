@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Einmal-Verifikation der x86_64-linux vec0/lembed0-Extensions (Docker-Deploy-Ziel)
-# gegen mORMots STATISCHES SQLite (nicht die Distro-CLI). Baut rag-spike nativ fuer
-# x86_64-linux mit FPC und laeuft es mit den x86_64-linux-Extensions. Gedacht fuer
-# einen amd64-Container (QEMU) auf einem aarch64-Host. Output in /tmp (kein Eingriff
-# in den aarch64-Unit-Cache unter bin/fpc).
+# One-time verification of the x86_64-linux vec0/lembed0 extensions (Docker deploy
+# target) against mORMot's STATIC SQLite (not the distro CLI). Builds rag-spike natively for
+# x86_64-linux with FPC and runs it with the x86_64-linux extensions. Intended for
+# an amd64 container (QEMU) on an aarch64 host. Output in /tmp (no interference
+# with the aarch64 unit cache under bin/fpc).
 set -euo pipefail
 
 ROOT="${ROOT:-/work}"
@@ -11,7 +11,7 @@ MORMOT2="$ROOT/shared/delphi/libs/_git_Synopse2"
 SRC="$MORMOT2/src"
 STATIC="$MORMOT2/static"
 LAI="${LAI_ROOT:-$ROOT/shared/delphi/landrixai}"
-# Compiler fest auf die Baseline (setzt $FPC/$FPC_VERSION, Override: FPC=<compiler>).
+# Compiler pinned to the baseline (sets $FPC/$FPC_VERSION, override: FPC=<compiler>).
 source "$LAI/scripts/fpc-env.sh"
 LIB_SRC="$LAI/src"
 DEMO_SRC="$LAI/demos"

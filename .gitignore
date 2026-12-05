@@ -1,34 +1,34 @@
-# Externe Konzept-Klone (read-only, nur lokal) - reine Nachschlagequelle.
+# External concept clones (read-only, local only) - pure reference source.
 /_upstream/
 
-# Evaluations-Klone (z.B. flydev mormot-mcp-server) - zum Pruefen, nicht eingecheckt.
+# Evaluation clones (e.g. flydev mormot-mcp-server) - for inspection, not checked in.
 /_eval/
 
-# Interne Clean-Room-Prozess-/Provenance-Doku - bewusst NICHT eingecheckt.
+# Internal clean-room process/provenance docs - deliberately NOT checked in.
 /_cleanroom/
 
-# Lokale Secrets/Provider-Konfig fuer die Demos (API-Keys) - NIE einchecken.
+# Local secrets/provider config for the demos (API keys) - NEVER check in.
 .env
 demos/.env
 
-# GGUF-Embedding-Modelle (gross, maschinenlokal) - nie einchecken, per Pfad referenzieren.
+# GGUF embedding models (large, machine-local) - never check in, reference by path.
 /vendor/models/
 *.gguf
-# Ausnahme: die winzige, selbst erzeugte Test-Fixture (32 KB) gehoert ins Repo -
-# ohne sie scheitert die Inferenz-Suite auf jedem frischen Klon.
+# Exception: the tiny, self-generated test fixture (32 KB) belongs in the repo -
+# without it the inference suite fails on every fresh clone.
 !/tests/data/infer-ref/**/*.gguf
 
-# SQLite-Extension-Binaries (vec0/lembed0, .so/.dll je Arch) - lokal beschaffen.
+# SQLite extension binaries (vec0/lembed0, .so/.dll per arch) - obtain locally.
 /vendor/sqlite-ext/
 
-# FPC/Lazarus-Build-Artefakte (Compiler-Output + Unit-Cache + Demo-/Test-Binaries)
+# FPC/Lazarus build artifacts (compiler output + unit cache + demo/test binaries)
 /bin/
 *.o
 *.ppu
 *.compiled
 *.bak
 
-# Python-Bytecode der Referenzwerkzeuge (tools/infer-ref)
+# Python bytecode of the reference tools (tools/infer-ref)
 __pycache__/
 
 # local work list (Codex + Claude), never committed

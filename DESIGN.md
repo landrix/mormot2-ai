@@ -1,1087 +1,1082 @@
 # DESIGN — `mormot.ai.*`
 
-## Ziel
+## Goal
 
-Eine mORMot-native AI-Erweiterung. Erster Use-Case: **landrix als MCP-Server** —
-es stellt Tools/Ressourcen bereit, die ein externer Agent (z. B. Claude Desktop)
-über das Model Context Protocol aufruft. Langfristig Synopse-Contribution.
+A mORMot-native AI extension. First use case: **landrix as an MCP server** —
+it provides tools/resources that an external agent (e.g. Claude Desktop)
+calls via the Model Context Protocol. Long term: a Synopse contribution.
 
-## Aktueller Stand (Phasen A·B·C·D abgeschlossen)
+## Current state (phases A·B·C·D complete)
 
-Der MCP-Server ist **adoptiert** (mORMot-lizenziert) statt selbst gebaut — Basis:
-flydev-fr/mormot2-extensions, auf `mormot.ai.*` umbenannt (Commit-Pin: siehe
-`UPSTREAM_BASE`). Darauf aufgesetzt: das Spec-Upgrade auf **MCP 2026-07-28**
-(Phase C, stateless — siehe unten) und der clean-room LLM-Client (Phase D:
-OpenAI-Wire + Anthropic-Treiber, Agent-/Tool-Loop, Embeddings/RAG, agentic RAG,
-Vision). Build **+ alle Tests + alle Demos grün** (aarch64-linux/FPC 3.2.2):
-**892 Assertions** MCP-Suite + **361 Assertions** LLM-Suite. Offen ist die
-Schichtung/der Merge/die Backend-Bindung (Phase E, siehe [CONCEPT.md](CONCEPT.md)).
+The MCP server is **adopted** (mORMot-licensed) instead of built from scratch — base:
+flydev-fr/mormot2-extensions, renamed to `mormot.ai.*` (commit pin: see
+`UPSTREAM_BASE`). Built on top of it: the spec upgrade to **MCP 2026-07-28**
+(phase C, stateless — see below) and the clean-room LLM client (phase D:
+OpenAI wire + Anthropic driver, agent/tool loop, embeddings/RAG, agentic RAG,
+vision). Build **+ all tests + all demos green** (aarch64-linux/FPC 3.2.2):
+**892 assertions** MCP suite + **361 assertions** LLM suite. Open is the
+layering/the merge/the backend binding (phase E, see [CONCEPT.md](CONCEPT.md)).
 
-## Architektur (adoptiert)
+## Architecture (adopted)
 
 ```
-mormot.ai.mcp         Core: Typen, Auth-Context, IMcpTool/IMcpResource,
-                      RTTI-Schema-Generierung, JSON-RPC-2.0-Prozessor,
-                      TMcpToolBase<T: record>, TMcpServer (Registry + Dispatch:
+mormot.ai.mcp         Core: types, auth context, IMcpTool/IMcpResource,
+                      RTTI schema generation, JSON-RPC 2.0 processor,
+                      TMcpToolBase<T: record>, TMcpServer (registry + dispatch:
                       server/discover, tools/list, tools/call, resources/*)
-mormot.ai.mcp.server  Transporte: HTTP (THttpAsyncServer), Streamable HTTP
-mormot.ai.mcp.stdio   stdio-Transport (line-based JSON-RPC, Worker-Thread)
-mormot.ai.mcp.tools   Beispiel-Tool-Parameter-Records
+mormot.ai.mcp.server  Transports: HTTP (THttpAsyncServer), Streamable HTTP
+mormot.ai.mcp.stdio   stdio transport (line-based JSON-RPC, worker thread)
+mormot.ai.mcp.tools   Example tool parameter records
 ```
 
-Kern-API: `TMcpServer.RegisterTool(IMcpTool)` / `RegisterResource`,
-`Start`/`Stop`/`IsActive`, `ExecuteRequest(json)` und `PreflightRequest` (validiert
-ohne zu dispatchen und liefert den HTTP-Status, den ein HTTP-Transport senden
-muss). Tools implementieren `IMcpTool` oder erben `TMcpToolBase<T: record>` — das
-**Input-Schema wird via RTTI aus dem typisierten Record generiert** (kein
-handgeschriebenes JSON-Schema).
+Core API: `TMcpServer.RegisterTool(IMcpTool)` / `RegisterResource`,
+`Start`/`Stop`/`IsActive`, `ExecuteRequest(json)` and `PreflightRequest` (validates
+without dispatching and returns the HTTP status that an HTTP transport has to
+send). Tools implement `IMcpTool` or inherit `TMcpToolBase<T: record>` — the
+**input schema is generated via RTTI from the typed record** (no
+hand-written JSON schema).
 
-## Protokoll: MCP 2026-07-28 (stateless), nur diese Revision
+## Protocol: MCP 2026-07-28 (stateless), only this revision
 
-Die Revision hat den `initialize`-Handshake und die Protokoll-Sessions **entfernt**.
-Konsequenzen, die die ganze Implementierung prägen:
+The revision has **removed** the `initialize` handshake and the protocol sessions.
+Consequences that shape the whole implementation:
 
-- **Jede** Anfrage trägt ihre eigene Protokollversion und Client-Capabilities in
-  `params._meta` — es gibt keinen Verbindungszustand, aus dem sie folgen könnten.
-  Fehlen sie, ist die Anfrage ungültig (`-32602`); eine fremde Version ergibt
-  `-32022` samt Liste der unterstützten Versionen.
-- `server/discover` ersetzt `initialize` als Einstiegs-RPC (MUSS implementiert sein).
-- Jedes Result trägt `resultType` und `_meta.serverInfo` (`FinalizeResult`).
-- **Pagination** auf allen Listen (`tools/list`, `resources/list`, `prompts/list`):
-  `cursor` rein, `nextCursor` raus, Seitengröße über `ListPageSize` (0 = aus).
-  Der Cursor ist **keyset-basiert** (er nennt den zuletzt gelieferten *Namen*,
-  nicht einen Index) und base64uri-verpackt — ein Index-Cursor würde Einträge
-  überspringen, sobald sich die Registry zwischen zwei Seiten ändert. Deshalb
-  werden die Listen **sortiert**: eine Dictionary-Enumeration ist keine
-  definierte Reihenfolge, und ein Cursor darüber liefert Dubletten und Lücken.
-  Ein **leerer** Cursor-String ist laut Spec **gültig** (Präsenz entscheidet,
-  nicht der Wert); ein gefälschter ergibt `-32602`.
-- **Prompts**: `prompts/list` (paginiert + cacheable) und `prompts/get`, das als
-  dritte Methode einen `InputRequiredResult` liefern darf. `IMcpPrompt` rendert
-  entweder ein volles Ergebnis-Objekt oder ein blankes `messages`-Array (der
-  Server verpackt es). Optionale Felder (`title`, `arguments`) werden
-  **weggelassen** statt leer gesendet.
-- **Resource-Templates**: `resources/templates/list` (paginiert + cacheable)
-  veröffentlicht RFC-6570-Templates (`file:///{path}`). Ein Template wird nie
-  gelesen — es sagt dem Client, welche URIs er bauen darf; die konkrete URI geht
-  dann an `resources/read`. **Grenze:** `resources/read` löst ausschließlich per
-  **exaktem** Registry-Treffer auf; ein expandiertes `file:///src/main.pas`
-  ergibt `-32602`, wenn genau diese URI nicht ebenfalls registriert ist. Ein
-  Matcher/Resolver-Hook fehlt noch — Templates also nur veröffentlichen, wenn
-  die beschriebenen URIs wirklich als Resources existieren.
-- **Completion**: `completion/complete` für Prompt- und Template-Argumente.
-  Wer Vorschläge liefern will, implementiert zusätzlich `IMcpCompletable` —
-  wer nicht, bekommt eine leere `values`-Liste statt eines Fehlers (nichts
-  vorzuschlagen ist kein Fehlschlag). Die **100er-Obergrenze erzwingt der
-  Server**, nicht der Handler: eine Implementierung, die mehr liefert, wird
-  gekappt und `hasMore` gesetzt, statt eine überlange Antwort auf die Leitung
-  zu legen.
-- **Caching-Hints sind Pflicht** auf `server/discover`, `tools/list`, `prompts/list`,
-  `resources/list`, `resources/templates/list` und `resources/read`: `ttlMs` (≥ 0)
-  und `cacheScope`. Konfigurierbar am
-  `TMcpServer` — **getrennt für Listen und Read** (`ListCacheTtlMs`/`ListCacheScope`
-  vs. `ReadCacheTtlMs`/`ReadCacheScope`), damit eine cachebare Tool-Liste nicht
-  zwingt, auch Ressourcen-**Inhalte** für geteilte Proxies freizugeben. Der Scope
-  ist ein **Enum** (`TMcpCacheScope`), kein String: ein Tippfehler kann so keine
-  erfolgreiche, aber spec-ungültige Antwort erzeugen, und ein zur Laufzeit
-  umkonfigurierter Server kann kein refcountetes Feld unter parallelen Requests
-  zerlegen.
-  **Defaults sind bewusst konservativ**: `ttlMs = 0` (sofort veraltet) und
-  `cacheScope = private`. Grund: Die Registry kann sich jederzeit über
-  `RegisterTool` ändern und es gibt bis `subscriptions/listen` kein
-  Invalidierungssignal; und `public` erlaubt geteilten Proxies laut Spec
-  ausdrücklich, eine Antwort **über Autorisierungs-Kontexte hinweg** an andere
-  Aufrufer auszuliefern. `cacheScope` ist ein Cache-Hinweis, **nie** eine
-  Zugriffskontrolle.
-- **`subscriptions/listen`** ersetzt den GET-Stream und `resources/subscribe`: ein
-  langlebiger POST-Response-Stream, der nur die Notification-Typen liefert, die der
-  Client im Filter angefordert hat (Whitelist — der Server darf nichts anderes
-  senden). Erste Nachricht ist die Acknowledgement, jede Nachricht trägt
-  `_meta.subscriptionId` (= id des listen-Requests). Beim **server-seitigen** Abbruch
-  gehen zwei Nachrichten raus: erst `notifications/cancelled` mit `requestId` + Grund
-  (die Cancellation-Seite macht das zum **MUSS**, und sie ist der einzige erlaubte
-  Anlass für diese Notification), dann das leere Result auf den listen-Request, das
-  ihn abschließt (**SOLL** laut Subscriptions-Seite). Schließt der **Client** den
-  Stream, ist das selbst die Abbruchmeldung und bekommt keine Antwort.
-  `RegisterTool`/`RegisterResource` lösen die
-  list_changed-Notifications selbst aus, deshalb meldet `server/discover`
-  `listChanged`/`subscribe` — die Ankündigung deckt sich mit dem Verhalten.
-  **Nur der Streamable-HTTP-Transport** kann das; stdio und der einfache
-  HTTP-Transport antworten mit `-32601` statt einer leeren Erfolgsantwort.
-  Ein Host, der `ExecuteRequest` auf einer eigenen, nicht streamenden Route
-  einhängt, schaltet die Ankündigung mit
-  `Processor.AdvertiseListNotifications := false` ab (Issue #2): Die
-  Capability-Objekte bleiben, nur `listChanged`/`subscribe` fallen weg.
-  Zwei Grenzen sind bewusst gesetzt: `MaxSubscriptions` (Default 8), weil jeder
-  offene Stream einen Worker-Thread hält, und `MCP_SUBSCRIPTION_MAX_PENDING`
-  (256) pro Stream — ein Client, der nicht mitkommt, wird abgeworfen statt den
-  Speicher wachsen zu lassen. `Stop` bricht alle Streams ab, **bevor** es den
-  HTTP-Server herunterfährt: dessen Shutdown wartet nur begrenzt auf Worker und
-  räumt danach zwangsweise ab.
-- **MRTR (Multi Round-Trip Requests)** ersetzt die server-initiierten Requests der
-  alten Revisionen: braucht ein Handler mehr Input, wirft er `EMcpInputRequired`
-  und der Server antwortet mit `resultType: "input_required"` samt `inputRequests`
-  (Map server-vergebener Keys → `elicitation/create`/`sampling/createMessage`/
-  `roots/list`) und/oder `requestState`. Der Client sammelt den Input und **wiederholt
-  den Original-Request** mit `inputResponses` + `requestState` — beides liegt direkt
-  in `params`, **nicht** in `_meta`. Handler nehmen die Retry-Felder über
-  `IMcpInteractiveTool`/`IMcpInteractiveResource` entgegen (optional; wer sie nicht
-  implementiert, wird unverändert über `Execute`/`Read` gerufen).
-  Der Server erzwingt zentral, was die Spec dem Server verbietet: nur auf
-  `tools/call`/`resources/read`, mindestens eines von `inputRequests`/`requestState`,
-  nur die drei erlaubten Request-Methoden, und **keine** Anforderung einer Capability,
-  die der Client nicht deklariert hat. Deren Fehlen ergibt `-32021` **mit
-  `data.requiredCapabilities`** (die Spec fordert die Liste ausdrücklich — eine
-  Freitext-Meldung kann ein Client nicht auswerten) und **HTTP 400**. Dieser Status
-  ist der einzige, den der Preflight **nicht** entscheiden kann: ob eine Capability
-  gebraucht wird, zeigt sich erst im Handler. Deshalb führt der Streamable-Transport
-  einen Request **ohne** `OnStreamCall`-Hook erst aus und legt den Status danach fest
-  (`McpHttpStatus`); nur mit Hook muss der SSE-Kopf vorher raus, weil der Hook
-  Zwischenevents senden darf.
-  Ein Interim-Result trägt **keine** Caching-Hints (die Spec fordert sie nur auf
-  `complete`), und ein Retry wird nie als `public`/wiederverwendbar markiert — die
-  Antwort ist per Definition von genau diesem Aufrufer geprägt. Maßgeblich ist die
-  **Anwesenheit** der Retry-Felder, nicht ihr Inhalt: `VarIsVoid()` hält ein leeres
-  Objekt für leer, eine Wert-Prüfung ließe `inputResponses:{}` als teilbar durch.
-  Beide Felder sind typgeprüft (`-32602`) — ein `requestState` als Zahl würde sonst
-  stillschweigend zu einem String, den dieser Server nie ausgegeben hat.
-  `requestState` ist **attacker-controlled**: der Server reicht ihn roh durch (nur
-  der Handler weiß, was er kodiert hat) und bietet dafür `TMcpRequestStateCodec` —
-  HMAC-SHA256 über eine Payload, die Principal, Request-Bindung und Deadline
-  mitsigniert, also genau die drei Replay-Abwehren, die die Spec verlangt.
-- **Validierung entscheidet den HTTP-Status, und zwar bevor gestreamt wird**:
-  `PreflightRequest` prüft Envelope, `_meta` und Methodenexistenz. Abgelehnte
-  Anfragen gehen als gepuffertes JSON mit **400** (bzw. **404** für `-32601`) raus,
-  niemals als SSE-Stream. Ein `OnStreamCall`-Hook sieht deshalb nur bereits
-  validierte Anfragen. Was der Preflight nicht wissen kann (`-32021`, s. o.),
-  entscheidet `McpHttpStatus` an der fertigen Antwort — der SSE-Kopf geht ohne Hook
-  erst danach raus. **Mit** Hook bleibt es bei `200`, weil der Hook vorher
-  Zwischenevents senden darf; das ist der bewusste Preis des Streamings.
-- **Authorization (OAuth 2.1 Resource Server)** — der Server ist **ausschließlich**
-  Resource Server: OAuth-Flow, PKCE, Redirects und Client Registration sind Sache des
-  Authorization Servers und des Clients, **nicht** unsere. (Die frühere Notiz „RFC 9207 /
-  Client ID Metadata Documents / Issuer-Bindung" in CONCEPT.md war ein Irrtum — das sind
-  Client-/AS-Pflichten.) Unsere vier Pflichten:
-  1. **RFC 9728 Protected Resource Metadata** (MUSS) unter dem well-known-Pfad. Achtung:
-     RFC 9728 **fügt** das Segment zwischen Host und Pfad **ein** — `https://host/mcp`
-     publiziert unter `https://host/.well-known/oauth-protected-resource/mcp`, nicht
-     umgekehrt. Beide Formen (Pfad + Root) sind geroutet, weil Clients beide probieren.
-     Das Dokument MUSS mindestens einen `authorization_servers`-Eintrag nennen; `Start`
-     lehnt eine Konfiguration ohne ab, solange es noch ein Entwicklerfehler ist.
-  2. **Token validieren, bevor irgendetwas verarbeitet wird** — in beiden HTTP-Transporten
-     vor dem Body. Die Prüfung selbst macht `IMcpTokenVerifier`: die **einzige** Naht, an
-     der ein Deployment andockt. Das Submodul kennt keine Keys, kein JWKS, keinen
-     User-Store und bleibt so landrix-frei.
-  3. **Audience** (MUSS): nur Tokens akzeptieren, die für **diese** Resource ausgestellt
-     sind. Ein Token für einen anderen Dienst ergibt **401**, nicht 403 — es ist hier
-     nicht zu schwach, es gehört gar nicht her. Ein Verifier ohne gesetzte `AuthResource`
-     ist ein Startfehler: ohne kanonische URI ist die Prüfung undefiniert, und „alles
-     akzeptieren" wäre die einzige inakzeptable Auslegung.
-  4. **Challenges**: 401/403/400 mit `WWW-Authenticate` (`resource_metadata`, bei
-     Scope-Mangel zusätzlich `error="insufficient_scope"` + **alle** benötigten Scopes in
-     **einer** Challenge — inkrementelles Nachfordern kostet je einen Autorisierungs-
-     Roundtrip). Ein Handler löst das über `EMcpInsufficientScope` aus; der Transport
-     macht daraus 403 samt Challenge, statt die Exception in den Worker zu lassen.
-  Der verifizierte `TMcpAuthContext` wird **an `ExecuteRequest` durchgereicht** und
-  erreicht den Handler — sonst wäre die ganze Naht dekorativ. Auth-Konfiguration ist
-  **Startup-Konfiguration**: `TokenVerifier`/`AuthResource`/`ScopesSupported` sind nach
-  `Start` gesperrt, weil ein Tausch unter laufenden Requests ein Data-Race ist, das kein
-  Lock sinnvoll macht. Ein `subscriptions/listen`-Stream überlebt ein Token leicht —
-  er endet selbst, sobald `ExpiresUnix` erreicht ist.
-  **Ohne Verifier bleibt der Server offen** (Auth ist laut Spec `OPTIONAL`), und
-  `ExecuteRequest` selbst ist bewusst ungeschützt: Autorisierung ist transportgebunden,
-  stdio SOLL sie laut Spec **nicht** verwenden, und ein In-Process-Aufrufer hält das
-  Serverobjekt ohnehin. Wer einen **neuen** Transport baut, muss `Authorize` dort rufen.
-- Streamable HTTP: **nur POST** (GET/DELETE → 405), kein Batching, keine
-  Resumability (`Last-Event-ID`), keine `Mcp-Session-Id`; die Standard-Header
-  `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` sind Pflicht und werden gegen den
-  Body geprüft (`-32020` + 400). Die Prüfung selbst liegt als freie Funktion
-  `McpValidateRequestHeaders` in der **Core-Unit**, nicht im Transport: wer den
-  Server als Route auf einem fremden HTTP-Host mountet (so tut es Landrix), muss
-  denselben Vertrag erzwingen — sonst wäre die Route ein zweiter Eingang, über den
-  sich der strengere Transport umgehen ließe.
+- **Every** request carries its own protocol version and client capabilities in
+  `params._meta` — there is no connection state from which they could follow.
+  If they are missing, the request is invalid (`-32602`); a foreign version results in
+  `-32022` together with a list of the supported versions.
+- `server/discover` replaces `initialize` as the entry RPC (MUST be implemented).
+- Every result carries `resultType` and `_meta.serverInfo` (`FinalizeResult`).
+- **Pagination** on all lists (`tools/list`, `resources/list`, `prompts/list`):
+  `cursor` in, `nextCursor` out, page size via `ListPageSize` (0 = off).
+  The cursor is **keyset-based** (it names the last *name* delivered,
+  not an index) and wrapped in base64uri — an index cursor would skip entries
+  as soon as the registry changes between two pages. That is why the lists
+  are **sorted**: a dictionary enumeration is not a defined order,
+  and a cursor over it delivers duplicates and gaps.
+  An **empty** cursor string is **valid** according to the spec (presence decides,
+  not the value); a forged one results in `-32602`.
+- **Prompts**: `prompts/list` (paginated + cacheable) and `prompts/get`, which as a
+  third method may return an `InputRequiredResult`. `IMcpPrompt` renders
+  either a full result object or a bare `messages` array (the
+  server wraps it). Optional fields (`title`, `arguments`) are
+  **omitted** instead of being sent empty.
+- **Resource templates**: `resources/templates/list` (paginated + cacheable)
+  publishes RFC 6570 templates (`file:///{path}`). A template is never
+  read — it tells the client which URIs it may build; the concrete URI then
+  goes to `resources/read`. **Limit:** `resources/read` resolves exclusively by an
+  **exact** registry hit; an expanded `file:///src/main.pas`
+  results in `-32602` unless exactly this URI is also registered. A
+  matcher/resolver hook is still missing — so only publish templates if
+  the URIs they describe really exist as resources.
+- **Completion**: `completion/complete` for prompt and template arguments.
+  Whoever wants to deliver suggestions additionally implements `IMcpCompletable` —
+  whoever does not gets an empty `values` list instead of an error (having nothing
+  to suggest is not a failure). The **limit of 100 is enforced by the
+  server**, not by the handler: an implementation that returns more is
+  truncated and `hasMore` is set, instead of putting an overlong response
+  on the wire.
+- **Caching hints are mandatory** on `server/discover`, `tools/list`, `prompts/list`,
+  `resources/list`, `resources/templates/list` and `resources/read`: `ttlMs` (≥ 0)
+  and `cacheScope`. Configurable on the
+  `TMcpServer` — **separately for lists and read** (`ListCacheTtlMs`/`ListCacheScope`
+  vs. `ReadCacheTtlMs`/`ReadCacheScope`), so that a cacheable tool list does not
+  force releasing resource **contents** to shared proxies as well. The scope
+  is an **enum** (`TMcpCacheScope`), not a string: that way a typo cannot produce a
+  successful but spec-invalid response, and a server reconfigured at runtime
+  cannot tear apart a reference-counted field under parallel requests.
+  **Defaults are deliberately conservative**: `ttlMs = 0` (stale immediately) and
+  `cacheScope = private`. Reason: the registry can change at any time via
+  `RegisterTool` and until `subscriptions/listen` there is no
+  invalidation signal; and `public` explicitly allows shared proxies, according to the spec,
+  to serve a response to other callers **across authorization contexts**. `cacheScope` is a
+  cache hint, **never** an access control.
+- **`subscriptions/listen`** replaces the GET stream and `resources/subscribe`: a
+  long-lived POST response stream that delivers only the notification types that the
+  client requested in the filter (whitelist — the server may not send anything else).
+  The first message is the acknowledgement, every message carries
+  `_meta.subscriptionId` (= id of the listen request). On a **server-side**
+  abort two messages go out: first `notifications/cancelled` with `requestId` + reason
+  (the cancellation page makes this a **MUST**, and it is the only permitted
+  occasion for this notification), then the empty result for the listen request, which
+  closes it (**SHOULD** according to the subscriptions page). If the **client** closes the
+  stream, that is itself the cancellation message and gets no response.
+  `RegisterTool`/`RegisterResource` trigger the
+  list_changed notifications themselves, which is why `server/discover` reports
+  `listChanged`/`subscribe` — the announcement matches the behavior.
+  **Only the Streamable HTTP transport** can do this; stdio and the plain
+  HTTP transport answer with `-32601` instead of an empty success response.
+  A host that mounts `ExecuteRequest` on its own, non-streaming route
+  switches the announcement off with
+  `Processor.AdvertiseListNotifications := false` (issue #2): the
+  capability objects stay, only `listChanged`/`subscribe` are dropped.
+  Two limits are set deliberately: `MaxSubscriptions` (default 8), because every
+  open stream holds a worker thread, and `MCP_SUBSCRIPTION_MAX_PENDING`
+  (256) per stream — a client that cannot keep up is dropped instead of letting
+  memory grow. `Stop` aborts all streams **before** it shuts down the
+  HTTP server: its shutdown waits only for a limited time for workers
+  and then cleans up by force.
+- **MRTR (Multi Round-Trip Requests)** replaces the server-initiated requests of the
+  old revisions: if a handler needs more input, it throws `EMcpInputRequired`
+  and the server answers with `resultType: "input_required"` together with `inputRequests`
+  (map of server-assigned keys → `elicitation/create`/`sampling/createMessage`/
+  `roots/list`) and/or `requestState`. The client collects the input and **repeats
+  the original request** with `inputResponses` + `requestState` — both sit directly
+  in `params`, **not** in `_meta`. Handlers receive the retry fields via
+  `IMcpInteractiveTool`/`IMcpInteractiveResource` (optional; whoever does not
+  implement them is called unchanged via `Execute`/`Read`).
+  The server centrally enforces what the spec forbids the server: only on
+  `tools/call`/`resources/read`, at least one of `inputRequests`/`requestState`,
+  only the three permitted request methods, and **no** request for a capability
+  that the client has not declared. Their absence results in `-32021` **with
+  `data.requiredCapabilities`** (the spec explicitly demands the list — a
+  free-text message cannot be evaluated by a client) and **HTTP 400**. This status
+  is the only one that the preflight **cannot** decide: whether a capability
+  is needed only shows in the handler. That is why the Streamable transport
+  executes a request **without** an `OnStreamCall` hook first and fixes the status afterwards
+  (`McpHttpStatus`); only with a hook does the SSE head have to go out beforehand, because the hook
+  may send intermediate events.
+  An interim result carries **no** caching hints (the spec demands them only on
+  `complete`), and a retry is never marked `public`/reusable — the
+  response is by definition shaped by exactly this caller. What counts is the
+  **presence** of the retry fields, not their content: `VarIsVoid()` considers an empty
+  object empty, a value check would let `inputResponses:{}` pass as shareable.
+  Both fields are type-checked (`-32602`) — a `requestState` as a number would otherwise
+  silently become a string that this server never issued.
+  `requestState` is **attacker-controlled**: the server passes it through raw (only
+  the handler knows what it encoded) and offers `TMcpRequestStateCodec` for it —
+  HMAC-SHA256 over a payload that also signs principal, request binding and deadline,
+  i.e. exactly the three replay defenses that the spec demands.
+- **Validation decides the HTTP status, and does so before streaming**:
+  `PreflightRequest` checks envelope, `_meta` and method existence. Rejected
+  requests go out as buffered JSON with **400** (or **404** for `-32601`),
+  never as an SSE stream. An `OnStreamCall` hook therefore sees only already
+  validated requests. What the preflight cannot know (`-32021`, see above),
+  `McpHttpStatus` decides on the finished response — without a hook the SSE head only goes out
+  afterwards. **With** a hook it stays at `200`, because the hook may send
+  intermediate events beforehand; that is the deliberate price of streaming.
+- **Authorization (OAuth 2.1 resource server)** — the server is **exclusively** a
+  resource server: OAuth flow, PKCE, redirects and client registration are the business of the
+  authorization server and the client, **not** ours. (The earlier note "RFC 9207 /
+  Client ID Metadata Documents / issuer binding" in CONCEPT.md was a mistake — those are
+  client/AS duties.) Our four duties:
+  1. **RFC 9728 Protected Resource Metadata** (MUST) under the well-known path. Note:
+     RFC 9728 **inserts** the segment between host and path — `https://host/mcp`
+     publishes under `https://host/.well-known/oauth-protected-resource/mcp`, not
+     the other way round. Both forms (path + root) are routed, because clients try both.
+     The document MUST name at least one `authorization_servers` entry; `Start`
+     rejects a configuration without one, while that is still a developer error.
+  2. **Validate the token before anything is processed** — in both HTTP transports
+     before the body. The check itself is done by `IMcpTokenVerifier`: the **only** seam
+     where a deployment docks on. The submodule knows no keys, no JWKS, no
+     user store and so stays landrix-free.
+  3. **Audience** (MUST): accept only tokens that are issued for **this** resource.
+     A token for another service results in **401**, not 403 — it is not too weak
+     here, it does not belong here at all. A verifier without a set `AuthResource`
+     is a start error: without a canonical URI the check is undefined, and "accept everything"
+     would be the only unacceptable interpretation.
+  4. **Challenges**: 401/403/400 with `WWW-Authenticate` (`resource_metadata`, for
+     a missing scope additionally `error="insufficient_scope"` + **all** required scopes in
+     **one** challenge — requesting them incrementally costs one authorization
+     round trip each). A handler triggers this via `EMcpInsufficientScope`; the transport
+     turns it into 403 together with the challenge, instead of letting the exception into the worker.
+  The verified `TMcpAuthContext` is **passed through to `ExecuteRequest`** and
+  reaches the handler — otherwise the whole seam would be decorative. Auth configuration is
+  **startup configuration**: `TokenVerifier`/`AuthResource`/`ScopesSupported` are locked after
+  `Start`, because swapping them under running requests is a data race that no
+  lock makes sensible. A `subscriptions/listen` stream easily outlives a token —
+  it ends itself as soon as `ExpiresUnix` is reached.
+  **Without a verifier the server stays open** (auth is `OPTIONAL` according to the spec), and
+  `ExecuteRequest` itself is deliberately unprotected: authorization is transport-bound,
+  stdio SHOULD **not** use it according to the spec, and an in-process caller holds the
+  server object anyway. Whoever builds a **new** transport must call `Authorize` there.
+- Streamable HTTP: **POST only** (GET/DELETE → 405), no batching, no
+  resumability (`Last-Event-ID`), no `Mcp-Session-Id`; the standard headers
+  `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` are mandatory and are checked against the
+  body (`-32020` + 400). The check itself lives as a free function
+  `McpValidateRequestHeaders` in the **core unit**, not in the transport: whoever mounts the
+  server as a route on a foreign HTTP host (as Landrix does) has to enforce
+  the same contract — otherwise the route would be a second entrance through which
+  the stricter transport could be bypassed.
 
-Ältere, handshake-basierte Revisionen werden **nicht** bedient (Greenfield: was die
-Spec entfernt, ist hier gelöscht, nicht deaktiviert).
+Older, handshake-based revisions are **not** served (greenfield: what the
+spec removes is deleted here, not deactivated).
 
-## Transporte
+## Transports
 
-stdio · HTTP · **Streamable HTTP** · in-process (`ExecuteRequest` direkt).
-Der Legacy-HTTP+SSE-Transport wurde mit 2026-07-28 **gelöscht** (die Spec führt ihn
-als *Deprecated*). Der für landrix relevante Produktions-Transport (hinter Caddy)
-ist **Streamable HTTP**.
+stdio · HTTP · **Streamable HTTP** · in-process (`ExecuteRequest` directly).
+The legacy HTTP+SSE transport was **deleted** with 2026-07-28 (the spec lists it
+as *Deprecated*). The production transport relevant for landrix (behind Caddy)
+is **Streamable HTTP**.
 
-## Clean-Room-Politik (verbindlich)
+## Clean-room policy (binding)
 
-Gilt für die **künftigen, selbst gebauten** Teile (v. a. `mormot.ai.llm`) — nicht
-für den adoptierten, mORMot-lizenzierten MCP-Server.
+Applies to the **future, self-built** parts (above all `mormot.ai.llm`) — not
+to the adopted, mORMot-licensed MCP server.
 
-- Selbst gebaute Teile werden **clean-room** gegen die **offiziellen Quellen**
-  implementiert:
-  - MCP-Spec — https://modelcontextprotocol.io
+- Self-built parts are implemented **clean-room** against the **official sources**:
+  - MCP spec — https://modelcontextprotocol.io
   - JSON-RPC 2.0 — https://www.jsonrpc.org/specification
-  - die jeweiligen Provider-API-Dokumentationen
-- Es wird **kein fremder Quellcode übernommen**. Die interne Prozess-/Provenance-
-  Dokumentation (Trennwand) wird separat und **nicht eingecheckt** geführt.
-- Grund: rechtlich sauber und aufnahmefähig als mORMot-Contribution.
+  - the respective provider API documentation
+- **No foreign source code is taken over.** The internal process/provenance
+  documentation (partition wall) is kept separately and **not checked in**.
+- Reason: legally clean and fit to be accepted as a mORMot contribution.
 
-## Bauen & Testen
+## Build & test
 
 ```bash
-# in WSL (nativ aarch64), aus dem Repo-Root:
-bash shared/delphi/landrixai/scripts/run-fpc-tests.sh   # Lib + Tests
-bash shared/delphi/landrixai/scripts/build-demo.sh      # alle Demos
+# in WSL (native aarch64), from the repo root:
+bash shared/delphi/landrixai/scripts/run-fpc-tests.sh   # lib + tests
+bash shared/delphi/landrixai/scripts/build-demo.sh      # all demos
 ```
-Verdrahtung wie das Backend: mORMot-Unit-/Static-Pfade aus
-`shared/delphi/libs/_git_Synopse2`; Build-Output unter `bin/` (gitignored).
+Wiring like the backend: mORMot unit/static paths from
+`shared/delphi/libs/_git_Synopse2`; build output under `bin/` (gitignored).
 
-## Test-Politik
+## Test policy
 
-Die Tests nutzen mORMots **`TSynTests`** (nicht FPCUnit) — passend zum
-Contribution-Ziel. Zwei Runner:
-- `tests/mcp.tests.lpr` — MCP-Suite (Core + Transporte + Streamable),
-  **560 Assertions** grün; `scripts/run-fpc-tests.sh`.
-- `tests/llm.tests.lpr` — LLM-Suite (SSE, Client, Agent, Agent-MCP, **Anthropic**,
-  Structured, RAG, RAG-Tool, Vision), **273 Assertions** grün;
+The tests use mORMot's **`TSynTests`** (not FPCUnit) — fitting the
+contribution goal. Two runners:
+- `tests/mcp.tests.lpr` — MCP suite (core + transports + Streamable),
+  **560 assertions** green; `scripts/run-fpc-tests.sh`.
+- `tests/llm.tests.lpr` — LLM suite (SSE, client, agent, agent MCP, **Anthropic**,
+  structured, RAG, RAG tool, vision), **273 assertions** green;
   `scripts/run-fpc-llm-tests.sh`.
 
-Neue Tests im passenden Runner ergänzen.
+Add new tests in the matching runner.
 
 ## Roadmap
 
-- **Phase A** ✓ — flydev-MCP-Server adoptiert, `mormot.ai.*`, Build/Tests/Demos grün.
-- **Phase B** ✓ — die Registry trägt einen echten Konsumenten: landrix dockt seine
-  Tools über `TMcpServer.RegisterTool` an und stellt den Token-Verifier
-  (`IMcpTokenVerifier`) über den `mormot.ai.mcp`-Auth-Context bereit. Die Bindung
-  liegt außerhalb dieses Repos (`backend/src/landrix.server.ai.*`, Doku:
-  [Feature-MCP-Auth.md](../../../docs/Feature-MCP-Auth.md)) — genau die Trennung,
-  die CONCEPT §7 verlangt.
-  **Abweichung vom Plan:** „Auth über die vorhandene mORMot-Auth des Backends" hat
-  nicht getragen. Die Spec verlangt vom MCP-Server einen **OAuth-2.1-Resource-Server**
-  (RFC 9728 Metadata, Audience-Bindung, Validierung vor jeder Verarbeitung) — ein
-  hausgemachtes Bearer-Schema hätte kein Client gefunden. Der Konsument stellt darum
-  einen echten Resource Server. Ohne Verifier bleibt der Core **offen** (Auth ist laut
-  Spec `OPTIONAL`, siehe „Auth" oben) — geschlossen ist er, sobald einer gesetzt ist.
-- **Phase C** ✓ — MCP-Spec auf **2026-07-28** (stateless): `initialize`, Sessions,
-  Batching, SSE-Resumability und der HTTP+SSE-Transport sind **gelöscht**;
-  `server/discover` + per-Request-`_meta` treten an ihre Stelle. Siehe „Protokoll"
-  oben. (Zwischenstand 2025-11-25 mit Versions-Negotiation ist damit überholt.)
-- **Phase D** ✓ — Clean-Room LLM-Client (`mormot.ai.llm.*`): Provider-Treiber +
-  Agent-/Tool-Calling-Loop + Embeddings/RAG + zweiter Provider (Anthropic) +
-  Vision. Komplett gebaut, review-gehärtet, **273 Assertions** grün
-  (`llm.tests.lpr`); Streaming/Tool-Loop/RAG/Vision live verifiziert. Details unten.
-- **Phase E** (offen) — Schichtung/Merge/Backend-Bindung, siehe
-  **[CONCEPT.md](CONCEPT.md)** (Single Source of Truth für die offenen Punkte) und
-  „Offene Punkte" weiter unten.
+- **Phase A** ✓ — flydev MCP server adopted, `mormot.ai.*`, build/tests/demos green.
+- **Phase B** ✓ — the registry carries a real consumer: landrix docks its
+  tools on via `TMcpServer.RegisterTool` and provides the token verifier
+  (`IMcpTokenVerifier`) via the `mormot.ai.mcp` auth context. The binding
+  lives outside this repo (`backend/src/landrix.server.ai.*`, docs:
+  [Feature-MCP-Auth.md](../../../docs/Feature-MCP-Auth.md)) — exactly the separation
+  that CONCEPT §7 demands.
+  **Deviation from the plan:** "auth via the backend's existing mORMot auth" did
+  not hold up. The spec demands an **OAuth 2.1 resource server** from the MCP server
+  (RFC 9728 metadata, audience binding, validation before any processing) — a
+  home-made bearer scheme would not have been found by any client. The consumer therefore provides
+  a real resource server. Without a verifier the core stays **open** (auth is `OPTIONAL` according to the
+  spec, see "Auth" above) — it is closed as soon as one is set.
+- **Phase C** ✓ — MCP spec to **2026-07-28** (stateless): `initialize`, sessions,
+  batching, SSE resumability and the HTTP+SSE transport are **deleted**;
+  `server/discover` + per-request `_meta` take their place. See "Protocol"
+  above. (The interim state 2025-11-25 with version negotiation is thereby obsolete.)
+- **Phase D** ✓ — clean-room LLM client (`mormot.ai.llm.*`): provider drivers +
+  agent/tool-calling loop + embeddings/RAG + second provider (Anthropic) +
+  vision. Fully built, review-hardened, **273 assertions** green
+  (`llm.tests.lpr`); streaming/tool loop/RAG/vision verified live. Details below.
+- **Phase E** (open) — layering/merge/backend binding, see
+  **[CONCEPT.md](CONCEPT.md)** (single source of truth for the open points) and
+  "Open points" further below.
 
-### Phase D im Detail — Architektur-Entscheidungen:
-  - **Kanonisches Wire = OpenAI Chat Completions** (Lingua franca): ein
-    OpenAI-Wire-Client + Provider-Config (Base-URL/Auth/Model) deckt OpenAI,
-    LiteLLM und Ollama-Compat ab; native Adapter nur, wo das Wire echt abweicht.
-  - **JSON hybrid**: typisierte Records (`mormot.ai.llm.types`) als API-Fläche,
-    Wire-Mapping/Parsing über `TDocVariantData` (provider-Toleranz).
-  - **Streaming-first**: das einzige echte Risiko zuerst geklärt. Verifiziert per
-    Quelltext: `THttpSocket.GetBody(DestStream)` schreibt **jeden Transfer-Chunk
-    live** in den übergebenen `OutStream` (mormot.net.http.pas) — ein eigener
-    `TStream` (`TLlmSseStream` in `mormot.ai.llm.sse`) parst die `data:`-Events
-    inkrementell. Caveat: für den Stream-Request **kein** Content-Encoding (gzip)
-    anbieten, sonst wirft GetBody.
-  - **Callback = Methoden-Pointer (`of object`)**, NICHT `reference to`/Closures —
-    FPC 3.2.2 kennt die Modeswitches `functionreferences`/`anonymousfunctions`
-    nicht (erst 3.3.1).
-  - **Stand**: vollständig gebaut + review-gehärtet, **273 Assertions** grün
-    (`llm.tests`, `scripts/run-fpc-llm-tests.sh`). Bausteine:
-    - `mormot.ai.llm.types` — provider-neutrale Records.
-    - `mormot.ai.llm.sse` — `TLlmSseStream` (Streaming-Parser; whole/1-byte/tool-call).
+### Phase D in detail — architecture decisions:
+  - **Canonical wire = OpenAI Chat Completions** (lingua franca): one
+    OpenAI wire client + provider config (base URL/auth/model) covers OpenAI,
+    LiteLLM and Ollama compat; native adapters only where the wire really differs.
+  - **Hybrid JSON**: typed records (`mormot.ai.llm.types`) as the API surface,
+    wire mapping/parsing via `TDocVariantData` (provider tolerance).
+  - **Streaming first**: the only real risk was clarified first. Verified from
+    the source text: `THttpSocket.GetBody(DestStream)` writes **every transfer chunk
+    live** into the passed `OutStream` (mormot.net.http.pas) — a custom
+    `TStream` (`TLlmSseStream` in `mormot.ai.llm.sse`) parses the `data:` events
+    incrementally. Caveat: **do not** offer any content encoding (gzip) for the stream request,
+    otherwise GetBody throws.
+  - **Callback = method pointer (`of object`)**, NOT `reference to`/closures —
+    FPC 3.2.2 does not know the modeswitches `functionreferences`/`anonymousfunctions`
+    (only from 3.3.1).
+  - **State**: fully built + review-hardened, **273 assertions** green
+    (`llm.tests`, `scripts/run-fpc-llm-tests.sh`). Building blocks:
+    - `mormot.ai.llm.types` — provider-neutral records.
+    - `mormot.ai.llm.sse` — `TLlmSseStream` (streaming parser; whole/1-byte/tool-call).
     - `mormot.ai.llm` — `ILlmClient`/`TLlmClient` (`ChatComplete` + `ChatStream`)
-      über `THttpClientSocket`; freie Funktionen `OpenAIChatRequestJson` /
-      `ParseOpenAIChatResponse` (hermetisch getestet).
-    - `mormot.ai.llm.openai` — Provider-Configs `OpenAIConfig`/`OllamaConfig`/
+      over `THttpClientSocket`; free functions `OpenAIChatRequestJson` /
+      `ParseOpenAIChatResponse` (tested hermetically).
+    - `mormot.ai.llm.openai` — provider configs `OpenAIConfig`/`OllamaConfig`/
       `LiteLLMConfig`.
-    - `mormot.ai.agent` — `ILlmToolbox` (toolquellen-agnostische Naht) +
-      `TLlmCallbackToolbox` + `TLlmAgent` (Tool-Calling-Loop: Tools anbieten →
-      `tool_calls` ausführen → `role:tool` zurückspeisen → bis Antwort, mit
-      `MaxIterations`-Guard).
-    - `mormot.ai.agent.mcp` — `TLlmMcpToolbox`: `ILlmToolbox` über einen
-      `TMcpServer` (JSON-RPC `tools/list`/`tools/call` in-process). Damit treibt
-      ein Agent direkt die Tools, die ein MCP-Server exponiert — derselbe
-      RTTI-Schema-Generator an beiden Enden (der Suite-Schluss).
-    - `mormot.ai.llm.structured` — getypte Ausgabe: `ChatStructured(client, req,
-      TypeInfo(TRec), out rec)` generiert das JSON-Schema aus dem Record
-      (`TMcpSchemaGenerator`, dieselbe Maschine wie MCP-Tool-Input), setzt
-      `response_format: json_schema` und lädt die Antwort via `RecordLoadJson` in
-      den Record. `ResponseFormat`-Feld in `TLlmChatRequest` + Demo
-      `demos/llm/llm-structured.lpr`. **Live**: deutsche Belegextraktion gegen
-      Ollama (`german-text-3.1`) → typisierter Record.
-    - **DoS-Cap**: optionales `MaxResponseBytes` in `TLlmProviderConfig` umwickelt
-      den Stream-`OutStream` mit `TLimitedStreamWriter` (mORMot-nativ, cappt die
-      *kumulative* Antwort — Ergänzung zum per-Chunk-`MaxHttpChunkSize`).
-    - Demos `demos/llm/llm-chat.lpr` (Streaming) + `llm-agent.lpr` (Tool-Loop).
-    - **Live verifiziert gegen Ollama (172.16.122.3)**: (a) Token-Streaming
-      end-to-end (`gemma3:12b`): `TLlmClient → THttpClientSocket → GetBody (live
-      chunks) → TLlmSseStream → OnDelta`; (b) Tool-Calling-Loop
-      (`german-text-3.1`): Modell ruft `get_weather`, Agent führt aus, Modell
-      antwortet aus dem Tool-Ergebnis.
-    - **Review-gehärtet** (landrix-code-review, 8 Findings behoben + Tests):
-      `AddOrUpdateFrom` statt duplizierendem `AddFrom`; SSE-`Flush` für ein letztes
-      Event ohne Trailing-`\n`; `RawBody` für lesbare Nicht-SSE-Fehlerbodies;
-      leak-/double-free-sicheres `ChatStream` (TLimitedStreamWriter kann bei
-      Position=Size=0 nicht werfen) + Connect-Guard; MCP `isError`-Durchreichung;
-      `IsValidJson`-Guard für Tool-Args; `content` weggelassen statt `""` bei
-      Assistant-Tool-only. **95 Assertions** grün (inkl. Structured-Output).
+    - `mormot.ai.agent` — `ILlmToolbox` (tool-source-agnostic seam) +
+      `TLlmCallbackToolbox` + `TLlmAgent` (tool-calling loop: offer tools →
+      execute `tool_calls` → feed `role:tool` back → until an answer, with a
+      `MaxIterations` guard).
+    - `mormot.ai.agent.mcp` — `TLlmMcpToolbox`: `ILlmToolbox` over a
+      `TMcpServer` (JSON-RPC `tools/list`/`tools/call` in-process). With it,
+      an agent directly drives the tools that an MCP server exposes — the same
+      RTTI schema generator at both ends (the suite's closing piece).
+    - `mormot.ai.llm.structured` — typed output: `ChatStructured(client, req,
+      TypeInfo(TRec), out rec)` generates the JSON schema from the record
+      (`TMcpSchemaGenerator`, the same machinery as MCP tool input), sets
+      `response_format: json_schema` and loads the answer via `RecordLoadJson` into
+      the record. `ResponseFormat` field in `TLlmChatRequest` + demo
+      `demos/llm/llm-structured.lpr`. **Live**: extracting an invoice from German text against
+      Ollama (`german-text-3.1`) → typed record.
+    - **DoS cap**: optional `MaxResponseBytes` in `TLlmProviderConfig` wraps
+      the stream `OutStream` with `TLimitedStreamWriter` (mORMot-native, caps the
+      *cumulative* response — a complement to the per-chunk `MaxHttpChunkSize`).
+    - Demos `demos/llm/llm-chat.lpr` (streaming) + `llm-agent.lpr` (tool loop).
+    - **Verified live against Ollama (172.16.122.3)**: (a) token streaming
+      end to end (`gemma3:12b`): `TLlmClient → THttpClientSocket → GetBody (live
+      chunks) → TLlmSseStream → OnDelta`; (b) tool-calling loop
+      (`german-text-3.1`): the model calls `get_weather`, the agent executes it, the model
+      answers from the tool result.
+    - **Review-hardened** (landrix-code-review, 8 findings fixed + tests):
+      `AddOrUpdateFrom` instead of the duplicating `AddFrom`; SSE `Flush` for a last
+      event without a trailing `\n`; `RawBody` for readable non-SSE error bodies;
+      leak-/double-free-safe `ChatStream` (TLimitedStreamWriter cannot throw at
+      Position=Size=0) + connect guard; MCP `isError` pass-through;
+      `IsValidJson` guard for tool args; `content` omitted instead of `""` for
+      assistant tool-only messages. **95 assertions** green (incl. structured output).
     - `mormot.ai.embeddings` — `IEmbedder` (backend-neutral) + `TProviderEmbedder`
-      (OpenAI-Wire `/embeddings`). Client um `Embeddings(model, input[])` +
-      `ParseOpenAIEmbeddings` erweitert (Connect endpoint-parametrisiert). Demo
+      (OpenAI wire `/embeddings`). Client extended by `Embeddings(model, input[])` +
+      `ParseOpenAIEmbeddings` (connect parameterized by endpoint). Demo
       `demos/llm/llm-embed.lpr`. **Live**: text-embedding-3-small (1536d),
-      cos(Hund,Katze)=0.59 vs cos(Hund,Auto)=0.25. **104 Assertions** grün.
-  - **RAG (in Arbeit, Backend FPC Linux+Windows)**: Machbarkeit bestätigt — mORMots
-    **static-SQLite exportiert `sqlite3_load_extension`** (mormot.db.raw.sqlite3.static.pas:1047)
-    + `enable_load_extension`, also kann mORMots eigenes SQLite die Extensions
-    `vec0`/`lembed0` laden (FPC, Linux+Windows). Plan: `IEmbedder` (Provider ✓ /
-    lokal `TLembedEmbedder` via `select lembed(...)` offen) + `IVectorStore`
-    (sqlite-vec `vec0` KNN) + Chunking + `TLlmRag` (Ingest/Query→Grounding-Prompt→
-    ChatComplete). Basiert konzeptionell auf [landrix/sqlite-vec-for-Delphi]
-    (sqlite-vec + sqlite-lembed + sqlite-vector, GGUF z. B. BGE-M3).
-    **Fundament bewiesen** (Spike `demos/rag/rag-spike.lpr`, FPC/WSL aarch64 grün):
-    vec0+lembed0 in mORMots SQLite geladen (`db_config(SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION)`
-    + `load_extension`), GGUF-Modell registriert, deutscher Text lokal geembedded,
-    vec0-KNN semantisch korrekt — offline. Binaries/Modelle in `vendor/sqlite-ext/`
-    + `vendor/models/` (gitignored; aarch64-linux + win64 + all-MiniLM/bge-m3 da).
-    - **Units gebaut + review-gehärtet**: `mormot.ai.vectorstore` (Loader
+      cos(Hund,Katze)=0.59 vs cos(Hund,Auto)=0.25. **104 assertions** green.
+  - **RAG (in progress, backend FPC Linux+Windows)**: feasibility confirmed — mORMot's
+    **static SQLite exports `sqlite3_load_extension`** (mormot.db.raw.sqlite3.static.pas:1047)
+    + `enable_load_extension`, so mORMot's own SQLite can load the extensions
+    `vec0`/`lembed0` (FPC, Linux+Windows). Plan: `IEmbedder` (provider ✓ /
+    local `TLembedEmbedder` via `select lembed(...)` open) + `IVectorStore`
+    (sqlite-vec `vec0` KNN) + chunking + `TLlmRag` (ingest/query→grounding prompt→
+    ChatComplete). Conceptually based on [landrix/sqlite-vec-for-Delphi]
+    (sqlite-vec + sqlite-lembed + sqlite-vector, GGUF e.g. BGE-M3).
+    **Foundation proven** (spike `demos/rag/rag-spike.lpr`, FPC/WSL aarch64 green):
+    vec0+lembed0 loaded into mORMot's SQLite (`db_config(SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION)`
+    + `load_extension`), GGUF model registered, German text embedded locally,
+    vec0 KNN semantically correct — offline. Binaries/models in `vendor/sqlite-ext/`
+    + `vendor/models/` (gitignored; aarch64-linux + win64 + all-MiniLM/bge-m3 present).
+    - **Units built + review-hardened**: `mormot.ai.vectorstore` (loader
       `Enable/LoadSqliteExtension`, `IVectorStore`/`TVec0Store`, `TLembedEmbedder`
-      als lokaler `IEmbedder`, Blob-Helfer) + `mormot.ai.rag` (`ChunkText`
-      wortausgerichtet/UTF-8-sicher, `TLlmRag` Ingest/Query→Grounding→ChatComplete
-      mit Zitaten). Provider-`Embeddings` im Client (`/embeddings` +
+      as a local `IEmbedder`, blob helpers) + `mormot.ai.rag` (`ChunkText`
+      word-aligned/UTF-8-safe, `TLlmRag` ingest/query→grounding→ChatComplete
+      with citations). Provider `Embeddings` in the client (`/embeddings` +
       `ParseOpenAIEmbeddings`) + `mormot.ai.embeddings.TProviderEmbedder`. Demo
-      `demos/rag/rag-chat.lpr` **live**: lokales lembed-Retrieval + OpenAI-Antwort,
-      geerdet + zitiert. Chunking/Blob hermetisch.
-      Review-Fixes: Embedder pinnt Store-Lifetime; dim/topK-Guards; Add
-      transaktional; Embed wirft bei Leerergebnis; Injection-Delimiter; empty-store
-      Early-Return.
+      `demos/rag/rag-chat.lpr` **live**: local lembed retrieval + OpenAI answer,
+      grounded + cited. Chunking/blob hermetic.
+      Review fixes: embedder pins store lifetime; dim/topK guards; add
+      transactional; embed throws on an empty result; injection delimiter; empty-store
+      early return.
   - **Agentic RAG** ✓ (`mormot.ai.rag.tool`): `TRagSearchTool` =
-    `TMcpToolBase<TRagSearchParams>` exponiert Retrieval als **`search_docs`**-MCP-Tool
-    — dasselbe Tool für externe MCP-Clients **und** für den In-Process-Agenten (über
-    den vorhandenen `TLlmMcpToolbox`-Bridge, keine neue Toolbox-Verdrahtung). Der Agent
-    entscheidet selbst, **wann** er retrievt, und antwortet zitiert nur aus den
-    Treffern. Demo `demos/rag/rag-agent.lpr` **live** (verfeinerte Query → Retrieval).
-  - **Anthropic-Treiber** ✓ (`mormot.ai.llm.anthropic`, `TAnthropicClient`): nativer
-    Messages-API-Adapter hinter derselben `ILlmClient`-Naht — `system` top-level,
-    `max_tokens` Pflicht, Tools via `input_schema`/`tool_use`/`tool_result`,
-    `x-api-key`+`anthropic-version`, event-getypte SSE (`TAnthropicSseStream`:
-    message_start/content_block_delta/message_delta/message_stop/**error**). Parallele
-    Tool-Resultate werden zu **einer** User-Message mit mehreren `tool_result`-Blöcken
-    gebündelt; `input_tokens` aus `message_start` füllt `TotalTokens`. Test hermetisch
-    (kein Key/Netz). **Live** (`claude-opus-4-8`): Tool-Loop `get_weather` → geerdete
-    Antwort.
-  - **Vision/multimodal** ✓: `TLlmMessage.Images` (`TLlmImage` Source/MediaType/Data;
-    `LlmImageBase64`/`LlmImageUrl`/`LlmImageMessage`) — beide Wires serialisieren
-    (OpenAI `image_url` inkl. base64-`data:`-URI, Anthropic `image`-Block mit
-    typisiertem `source`); leerer `MediaType` → Default `image/png`. Demo
-    `demos/llm/llm-vision.lpr` provider-agnostisch (`VISION_PROVIDER=openai|anthropic`).
-    **Live** gegen `gpt-4o-mini` **und** `claude-opus-4-8` (beide erkennen denselben
-    inline-base64-Kreis).
-  - **Offene Punkte** (Roadmap → siehe [CONCEPT.md §6](CONCEPT.md), dort konsolidiert):
-    1. **x86_64-linux-`.so`** von `vec0`/`lembed0` ✓ **vorhanden + laufzeit-verifiziert**
-       (alle 4 Arch-Builds da; vec0 `v0.1.10-alpha.4` + lembed0 gegen mORMots statisches
-       SQLite geprüft — aarch64 nativ + x86_64 im amd64-Container via
-       `scripts/x64-ext-verify.sh`). Rest: Verdrahtung ins Docker-Image.
-    2. **Interface/Impl-Split** der VectorStore-/Embedder-Units (CONCEPT §3) ✓
-       **umgesetzt** — `vectorstore`(+`.sqlitevec`) / `embeddings`(+`embed.provider`/
-       `embed.lembed`); Engine ist SQLite-frei, Demos grün. Rest = pgvector (Punkt 3).
-    3. **Merge** mit dem parallelen `mormot.ai.*`-Repo (CONCEPT §4): Namespaces
-       angleichen (SSE → `mormot.ai.http.sse`, Chunking → `mormot.ai.chunk`), RAG
-       zerlegen, pgvector als zweites `IVectorStore`-Backend.
-    4. **Memory-/Session-Interfaces** (Schicht A) definieren, Backend-Bindung
-       (Schicht B) implementieren — siehe
+    `TMcpToolBase<TRagSearchParams>` exposes retrieval as the **`search_docs`** MCP tool
+    — the same tool for external MCP clients **and** for the in-process agent (via
+    the existing `TLlmMcpToolbox` bridge, no new toolbox wiring). The agent
+    decides itself **when** it retrieves, and answers with citations only from the
+    hits. Demo `demos/rag/rag-agent.lpr` **live** (refined query → retrieval).
+  - **Anthropic driver** ✓ (`mormot.ai.llm.anthropic`, `TAnthropicClient`): native
+    Messages API adapter behind the same `ILlmClient` seam — `system` top-level,
+    `max_tokens` mandatory, tools via `input_schema`/`tool_use`/`tool_result`,
+    `x-api-key`+`anthropic-version`, event-typed SSE (`TAnthropicSseStream`:
+    message_start/content_block_delta/message_delta/message_stop/**error**). Parallel
+    tool results are bundled into **one** user message with several `tool_result` blocks;
+    `input_tokens` from `message_start` fills `TotalTokens`. Test hermetic
+    (no key/network). **Live** (`claude-opus-4-8`): tool loop `get_weather` → grounded
+    answer.
+  - **Vision/multimodal** ✓: `TLlmMessage.Images` (`TLlmImage` source/media type/data;
+    `LlmImageBase64`/`LlmImageUrl`/`LlmImageMessage`) — both wires serialize
+    (OpenAI `image_url` incl. base64 `data:` URI, Anthropic `image` block with
+    typed `source`); empty `MediaType` → default `image/png`. Demo
+    `demos/llm/llm-vision.lpr` provider-agnostic (`VISION_PROVIDER=openai|anthropic`).
+    **Live** against `gpt-4o-mini` **and** `claude-opus-4-8` (both recognize the same
+    inline base64 circle).
+  - **Open points** (roadmap → see [CONCEPT.md §6](CONCEPT.md), consolidated there):
+    1. **x86_64-linux `.so`** of `vec0`/`lembed0` ✓ **present + runtime-verified**
+       (all 4 arch builds present; vec0 `v0.1.10-alpha.4` + lembed0 checked against mORMot's static
+       SQLite — aarch64 native + x86_64 in the amd64 container via
+       `scripts/x64-ext-verify.sh`). Remainder: wiring into the Docker image.
+    2. **Interface/impl split** of the VectorStore/embedder units (CONCEPT §3) ✓
+       **implemented** — `vectorstore`(+`.sqlitevec`) / `embeddings`(+`embed.provider`/
+       `embed.lembed`); the engine is SQLite-free, demos green. Remainder = pgvector (Point 3).
+    3. **Merge** with the parallel `mormot.ai.*` repo (CONCEPT §4): align
+       namespaces (SSE → `mormot.ai.http.sse`, chunking → `mormot.ai.chunk`), split up
+       RAG, pgvector as a second `IVectorStore` backend.
+    4. Define **memory/session interfaces** (layer A), implement the backend binding
+       (layer B) — see
        [docs/Feature-LandrixAI-Agent.md](../../../docs/Feature-LandrixAI-Agent.md).
-    5. **Anthropic-Restfläche** ✓ **erledigt**: Structured Output via
-       `output_config.format` (Adapter übersetzt das neutrale `ResponseFormat` +
-       injiziert `additionalProperties:false`) und Anthropic-**Streaming** — beide
-       **live** gegen `claude-opus-4-8` verifiziert; `llm-structured`/`llm-chat` jetzt
-       provider-agnostisch (`LLM_PROVIDER`).
-    6. **MCP-Transport-Produktionsreife** (kritischer Review, CONCEPT §6): der
-       echte Auth-Resolver war der letzte verbliebene Punkt und ist mit **Phase B**
-       eingelöst — der Konsument setzt einen `IMcpTokenVerifier` (OAuth-2.1-Resource-
-       Server). Ohne ihn bleibt der Core offen (Spec: `OPTIONAL`); mit ihm wird jeder
-       nicht akzeptierte Request vor dem Dispatch abgelehnt.
-       Sessions/Legacy-SSE sind mit 2026-07-28 **gelöscht** (damit entfallen
-       Session-Ablauf, UAF-Fläche und Härtung des Legacy-Transports); Nebenläufigkeit
-       deckt jetzt `ConcurrentPosts` ab (4 parallele Clients + Keep-Alive-Reuse).
-       Offen bleiben TVec0Store/lembed-Realtests + RAG-Atomar-Rollback (brauchen die
-       sqlite-vec-Runtime).
-    7. **MCP-Features nach Phase 1+2**: `CacheableResult` (`ttlMs`/`cacheScope`),
-       `subscriptions/listen`, **MRTR**, **Auth** (OAuth-Resource-Server),
-       **Pagination** und **Prompts** sind **gebaut** (siehe Protokoll-Abschnitt
-       oben); `-32021` wird vom MRTR-Capability-Gate ausgelöst, die
-       `tools/list`-Reihenfolge ist jetzt deterministisch (sortiert — Voraussetzung
-       der Pagination, nicht Kosmetik); `resources/templates/list` und
-       `completion/complete` sind ebenfalls gebaut. **Seit 2026-08-01 ebenfalls
-       gebaut** (die frühere Restliste): `x-mcp-header`, Extensions-Framework,
-       JSON-Schema-2020-12-Regeln, OTel-`_meta`-Keys, Progress-Notifications und
-       der **Template-Resolver** — Details unten unter „Protokoll-Restlücken".
-       **Logging-Notifications werden bewusst NICHT gebaut**: `notifications/message`
-       ist in 2026-07-28 *deprecated* („New implementations **SHOULD NOT** adopt
-       it"), und [CONCEPT.md §6](CONCEPT.md) hat das mit „Roots / Sampling /
-       Logging (deprecated) — gar nicht erst bauen" bereits entschieden. Die
-       frühere Nennung als offene Lücke war ein Doku-Fehler.
+    5. **Anthropic remaining surface** ✓ **done**: structured output via
+       `output_config.format` (the adapter translates the neutral `ResponseFormat` +
+       injects `additionalProperties:false`) and Anthropic **streaming** — both
+       verified **live** against `claude-opus-4-8`; `llm-structured`/`llm-chat` now
+       provider-agnostic (`LLM_PROVIDER`).
+    6. **MCP transport production readiness** (critical review, CONCEPT §6): the
+       real auth resolver was the last remaining point and is redeemed with **phase B**
+       — the consumer sets an `IMcpTokenVerifier` (OAuth 2.1 resource
+       server). Without it the core stays open (spec: `OPTIONAL`); with it every
+       request that is not accepted is rejected before dispatch.
+       Sessions/legacy SSE are **deleted** with 2026-07-28 (which removes
+       session expiry, UAF surface and hardening of the legacy transport); concurrency
+       is now covered by `ConcurrentPosts` (4 parallel clients + keep-alive reuse).
+       Still open are TVec0Store/lembed real tests + RAG atomic rollback (they need the
+       sqlite-vec runtime).
+    7. **MCP features after phase 1+2**: `CacheableResult` (`ttlMs`/`cacheScope`),
+       `subscriptions/listen`, **MRTR**, **auth** (OAuth resource server),
+       **pagination** and **prompts** are **built** (see the protocol section
+       above); `-32021` is triggered by the MRTR capability gate, the
+       `tools/list` order is now deterministic (sorted — a prerequisite
+       of pagination, not cosmetics); `resources/templates/list` and
+       `completion/complete` are built as well. **Also built since 2026-08-01**
+       (the earlier remaining list): `x-mcp-header`, extensions framework,
+       JSON Schema 2020-12 rules, OTel `_meta` keys, progress notifications and
+       the **template resolver** — details below under "Remaining protocol gaps closed".
+       **Logging notifications are deliberately NOT built**: `notifications/message`
+       is *deprecated* in 2026-07-28 ("New implementations **SHOULD NOT** adopt
+       it"), and [CONCEPT.md §6](CONCEPT.md) already decided this with "Roots / Sampling /
+       Logging (deprecated) — do not even build". The
+       earlier mention as an open gap was a documentation error.
 
-### Protokoll-Restlücken geschlossen (2026-08-01, MCP **829** Assertions grün)
+### Remaining protocol gaps closed (2026-08-01, MCP **829** assertions green)
 
-Die nach dem 2026-07-28-Umbau verbliebene Restliste, jede gegen den Spec-Text gebaut:
+The list remaining after the 2026-07-28 rework, each built against the spec text:
 
-- **OTel-`_meta`-Keys** — `traceparent`/`tracestate`/`baggage` sind die einzigen
-  reservierten Keys **ohne** Prefix (ausdrückliche Ausnahme der Namensregel) und liegen
-  als `TMcpTraceContext` im `TMcpCallContext`, damit ein Handler sie an nachgelagerte
-  Dienste weiterreicht. **Ein Wert mit Steuerzeichen wird verworfen**, nicht
-  durchgereicht: ein Handler, der ihn in einen ausgehenden Header schreibt, trüge sonst
-  eine CRLF-Injection mit. Ein Nicht-String wird ignoriert statt stringifiziert.
-- **Extensions-Framework** — `TMcpServer.RegisterExtension`, ausgeliefert in
-  `server/discover` unter `capabilities.extensions`; **weggelassen**, wenn nichts
-  registriert ist. `McpIsValidExtensionId` erzwingt den bei Extension-Identifiern
-  **verpflichtenden** Prefix (anders als bei einem gewöhnlichen `_meta`-Key); eine
-  ungültige ID **wirft**, statt still ignoriert zu werden. Gegenrichtung:
-  `McpClientSupportsExtension` liest `_meta.clientCapabilities.extensions` — per
-  Request, denn es gibt keinen Handshake, den man sich merken könnte.
-- **Progress-Notifications** — `progressToken` (string|integer, sonst kein Opt-in) wird
-  gelesen, `TMcpCallContext.Progress` ist **immer** gesetzt, sodass kein Handler eine
-  nil-Prüfung braucht. Die Monotonie-Pflicht („MUST increase") wird **serverseitig
-  erzwungen**: ein wiederholter oder kleinerer Wert wird verworfen statt gesendet.
-  Der Transport reicht eine **lazy** Sink herein, die den SSE-Kopf erst beim ersten
-  Report schreibt — ein Handler, der schweigt, behält damit die volle Statuswahl
-  (das 400 von `-32021`, das 403+`WWW-Authenticate` einer Scope-Ablehnung).
-- **`x-mcp-header`** — Autorenseite `TMcpToolBase<T>.MirrorToHeader`, Prüfseite
-  `McpCollectHeaderParams` + Validierung gegen den Body (`-32020` + 400, über
-  `McpValidateRequestHeaders` — Core-Unit, nicht Transport, s. o.).
-  Erzwungen werden alle Constraints der Spec: Token-Syntax (RFC 9110 `1*tchar`), nur
-  `string`/`integer`/`boolean` (**kein `number`**), case-insensitive eindeutig, und
-  **statisch erreichbar** — eine Annotation unter `items`/`oneOf`/`$ref` macht die
-  Tool-Definition ungültig und wird nicht stillschweigend ignoriert. Integer werden
-  **numerisch** verglichen, der `=?base64?…?=`-Sentinel vorher dekodiert.
-- **JSON Schema 2020-12** — `McpCheckSchema`, angewandt **einmal bei `RegisterTool`**
-  statt bei jedem `tools/list`. Es werden **keine Keywords mehr eingeschränkt** (die
-  Revision hat `inputSchema`/`outputSchema` bewusst geöffnet); geprüft wird, was ein
-  *Server* schuldet: kein `$ref` ins Netz (der Konsument dürfte ihn ohnehin nicht
-  auflösen) und Grenzen für Tiefe/Subschema-Zahl (`SchemaMaxDepth` 32,
-  `SchemaMaxNodes` 4096) gegen DoS am Validator der Gegenseite.
-- **Template-Resolver** — neues Add-on `IMcpExpandableResourceTemplate`:
-  `resources/read` fällt vom exakten Registry-Treffer auf Template-Matching zurück.
-  `McpMatchUriTemplate` beherrscht RFC 6570 **Level 1**; Operator-Formen (`{+var}`,
-  `{#var}`, `{var*}`, …) machen ein Template **unmatchbar** statt halb verstanden — ein
-  geratener Operator löste sonst auf die *falsche* Ressource auf. Die letzte Variable
-  ist greedy (sonst könnte `file:///{path}` nie eine echte Datei-URI treffen). Ein
-  Template **ohne** das Add-on bleibt reine Werbung und antwortet weiter `-32602`.
+- **OTel `_meta` keys** — `traceparent`/`tracestate`/`baggage` are the only
+  reserved keys **without** a prefix (an explicit exception to the naming rule) and live
+  as `TMcpTraceContext` in `TMcpCallContext`, so that a handler passes them on to downstream
+  services. **A value with control characters is discarded**, not
+  passed on: a handler that writes it into an outgoing header would otherwise carry
+  a CRLF injection along. A non-string is ignored instead of stringified.
+- **Extensions framework** — `TMcpServer.RegisterExtension`, delivered in
+  `server/discover` under `capabilities.extensions`; **omitted** if nothing
+  is registered. `McpIsValidExtensionId` enforces the prefix that is **mandatory**
+  for extension identifiers (unlike an ordinary `_meta` key); an
+  invalid ID **throws** instead of being silently ignored. Reverse direction:
+  `McpClientSupportsExtension` reads `_meta.clientCapabilities.extensions` — per
+  request, because there is no handshake to remember it from.
+- **Progress notifications** — `progressToken` (string|integer, otherwise no opt-in) is
+  read, `TMcpCallContext.Progress` is **always** set, so that no handler needs
+  a nil check. The monotonicity duty ("MUST increase") is **enforced on the
+  server side**: a repeated or smaller value is discarded instead of sent.
+  The transport passes in a **lazy** sink that writes the SSE head only at the first
+  report — a handler that stays silent thereby keeps the full choice of status
+  (the 400 of `-32021`, the 403+`WWW-Authenticate` of a scope rejection).
+- **`x-mcp-header`** — author side `TMcpToolBase<T>.MirrorToHeader`, check side
+  `McpCollectHeaderParams` + validation against the body (`-32020` + 400, via
+  `McpValidateRequestHeaders` — core unit, not transport, see above).
+  All constraints of the spec are enforced: token syntax (RFC 9110 `1*tchar`), only
+  `string`/`integer`/`boolean` (**no `number`**), unique case-insensitively, and
+  **statically reachable** — an annotation under `items`/`oneOf`/`$ref` makes the
+  tool definition invalid and is not silently ignored. Integers are compared
+  **numerically**, the `=?base64?…?=` sentinel is decoded beforehand.
+- **JSON Schema 2020-12** — `McpCheckSchema`, applied **once at `RegisterTool`**
+  instead of on every `tools/list`. **No keywords are restricted any more** (the
+  revision deliberately opened up `inputSchema`/`outputSchema`); what is checked is what a
+  *server* owes: no `$ref` into the network (the consumer would not be allowed to
+  resolve it anyway) and limits for depth/subschema count (`SchemaMaxDepth` 32,
+  `SchemaMaxNodes` 4096) against DoS on the counterpart's validator.
+- **Template resolver** — new add-on `IMcpExpandableResourceTemplate`:
+  `resources/read` falls back from the exact registry hit to template matching.
+  `McpMatchUriTemplate` handles RFC 6570 **level 1**; operator forms (`{+var}`,
+  `{#var}`, `{var*}`, …) make a template **unmatchable** instead of half understood — a
+  guessed operator would otherwise resolve to the *wrong* resource. The last variable
+  is greedy (otherwise `file:///{path}` could never match a real file URI). A
+  template **without** the add-on remains pure advertising and keeps answering `-32602`.
 
-**Nicht gebaut, mit Absicht:** Logging-Notifications (`notifications/message`) — siehe
-den Hinweis oben; deprecated in dieser Revision und in CONCEPT.md §6 abgewählt.
+**Not built, on purpose:** logging notifications (`notifications/message`) — see
+the note above; deprecated in this revision and deselected in CONCEPT.md §6.
 
-### Review-Härtung (kritischer Review, behoben — Build + Tests grün)
+### Review hardening (critical review, fixed — build + tests green)
 
-Befunde aus einem kritischen Review abgearbeitet (verifiziert: MCP **202** + LLM **256**
-Assertions, alle 15 Demos bauen):
-- **JSON-RPC robust**: `ParseRequest` validiert `jsonrpc:"2.0"` + Params-Typ;
-  `ExecuteRequest` fängt **jede** Exception (nicht nur `ESynException`) und mappt auf
-  korrekte Codes (−32600 Invalid Request / −32601 Method Not Found / −32603 Internal) —
-  eine Tool-Exception kann den HTTP-Worker nicht mehr abreißen.
-- **Auth ehrlich**: `IsAuthenticated` ist **fail-closed** (Identität kommt nur aus einem
-  echten Auth-Resolver, nie aus dem Transport).
-  > Die früheren Session-Befunde (Streamable-UAF über Lock-Grenzen, Thread-Safety und
-  > Leak der Legacy-SSE-Session-Map) sind mit dem Umstieg auf 2026-07-28 **gegenstandslos**:
-  > Protokoll-Sessions und der SSE-Transport wurden gelöscht, nicht repariert.
-- **RAG-Ingestion strikt + atomar**: exakte Vektoranzahl erzwungen (sonst Fehler);
-  `IVectorStore.AddBatch` committet ein Dokument in **einer** Transaktion (kein
-  Teil-Index).
-- **build-demo.sh** baut wieder **alle** Demos (vorher nur 5 MCP-Demos trotz „ALL DEMOS
-  OK"); **Demo-Härtung**: Streamable-Demo bindet Loopback, `ask_claude` nur per
-  `MCP_ENABLE_ASK_CLAUDE=1` (neue `BindAddress`-Property am Transport).
+Findings from a critical review worked off (verified: MCP **202** + LLM **256**
+assertions, all 15 demos build):
+- **JSON-RPC robust**: `ParseRequest` validates `jsonrpc:"2.0"` + params type;
+  `ExecuteRequest` catches **every** exception (not only `ESynException`) and maps to
+  correct codes (−32600 Invalid Request / −32601 Method Not Found / −32603 Internal) —
+  a tool exception can no longer tear down the HTTP worker.
+- **Auth honest**: `IsAuthenticated` is **fail-closed** (identity comes only from a
+  real auth resolver, never from the transport).
+  > The earlier session findings (Streamable UAF across lock boundaries, thread safety and
+  > leak of the legacy SSE session map) are **moot** with the switch to 2026-07-28:
+  > protocol sessions and the SSE transport were deleted, not repaired.
+- **RAG ingestion strict + atomic**: exact vector count enforced (otherwise an error);
+  `IVectorStore.AddBatch` commits a document in **one** transaction (no
+  partial index).
+- **build-demo.sh** builds **all** demos again (before only 5 MCP demos despite "ALL DEMOS
+  OK"); **demo hardening**: the Streamable demo binds loopback, `ask_claude` only via
+  `MCP_ENABLE_ASK_CLAUDE=1` (new `BindAddress` property on the transport).
 
-### Review-Härtung Runde 2 (nach dem 2026-07-28-Umbau, MCP **402** Assertions grün)
+### Review hardening round 2 (after the 2026-07-28 rework, MCP **402** assertions green)
 
-Multi-Angle-Review des Umbaus (5 Claude-Angles + Codex als modellfremder Zweitleser):
+Multi-angle review of the rework (5 Claude angles + Codex as a second reader from a different model family):
 
-- **HTTP-Status kam immer als 200**: der Deferral schreibt den SSE-Kopf, bevor das
-  Ergebnis existiert. Neu entscheidet `TMcpServer.PreflightRequest` **vor** dem Streamen
-  und der Transport antwortet gepuffert mit 400/404 (Spec: MUSS).
-- **`OnStreamCall` umging die gesamte Validierung**: ein Hook, der `true` lieferte, bekam
-  ungeprüfte Anfragen (kein `_meta`, keine Version) und antwortete ohne `resultType`/
-  `serverInfo`. Jetzt läuft der Preflight davor und `FinalizeResponseJson` danach.
-- **`McpRequestParams` hängte ein zweites `_meta` an**, wenn der Aufrufer schon eines
-  hatte (`TDocVariantData` erlaubt Duplikate, Lookups sehen nur das erste) → der Server
-  wies die eigene Client-Anfrage als unvollständig ab. Jetzt echter Merge.
-- **`-32602` statt `-32603`** für unbekanntes Tool / unbekannte Ressource / fehlenden
-  Namen (`EMcpInvalidParams`); `-32002` gibt es seit dieser Revision nicht mehr.
-- **Sentinel `=?base64?…?=` case-sensitiv** (Spec: MUSS exakt lowercase) — sonst würde
-  ein legitimer Name, der wie das Sentinel aussieht, still umgeschrieben.
-- **`FinalizeResult` verwarf Nicht-Objekt-Payloads still** → leere Erfolgsantwort statt
-  Fehler; jetzt Exception. Doppel-Keys via `AddOrUpdateValue` ausgeschlossen.
-- **Bootstrapping**: jede `_meta`-Ablehnung nennt jetzt die unterstützte Version — ein
-  Erstkontakt-Client kann sie sonst nirgends erfahren (`server/discover` braucht selbst
-  gültige `_meta`).
-- **Leerer 400 vermieden**: auch Array-Body/fehlendes `method` liefern einen JSON-RPC-
-  Fehler, sonst liest die Kompatibilitäts-Probe der Spec „Legacy-Server" und fällt auf
-  den entfernten Handshake zurück.
-- **Testlücken**: `GetAndDeleteReturn405` sendete nie DELETE; neu `HeaderValidationFailures`
-  (9 `-32020`-Fälle inkl. Sentinel-Groß-/Kleinschreibung), `ProtocolErrorsUseHttpStatus`
-  (404/400/Array-Body/kein Stream bei Ablehnung), `ConcurrentPosts` (Nebenläufigkeit +
-  Keep-Alive nach einem Stream), `RequestParamsMergeExistingMeta`, `ResultMustBeAnObject`,
-  `PreflightDecidesHttpStatus`. Test-Helfer nutzen jetzt `McpRequestParams` statt einer
-  zweiten, divergierenden Kopie der `_meta`-Regeln.
-- **Demos**: `tools/call`/`resources/read` trugen kein `_meta` (liefen also in `-32602`,
-  meldeten aber „SUCCESS"); curl-Beispielen fehlten die Pflicht-Header; das DELETE-
-  Beispiel und der Banner „2025-03-26" waren veraltet. Die `jsonrpc`-Demo fehlte in
-  `build-demo.sh` und wurde nie gebaut.
-- **Delphi-Artefakte entfernt**: `.dproj`/`.groupproj` gelöscht (die Projektgruppe
-  referenzierte noch die gelöschte SSE-Demo), `.dpr` → `.lpr`. Das Repo ist FPC-only.
+- **HTTP status always came as 200**: the deferral writes the SSE head before the
+  result exists. Now `TMcpServer.PreflightRequest` decides **before** streaming
+  and the transport answers buffered with 400/404 (spec: MUST).
+- **`OnStreamCall` bypassed the entire validation**: a hook that returned `true` got
+  unchecked requests (no `_meta`, no version) and answered without `resultType`/
+  `serverInfo`. Now the preflight runs before it and `FinalizeResponseJson` after it.
+- **`McpRequestParams` appended a second `_meta`** if the caller already had one
+  (`TDocVariantData` allows duplicates, lookups only see the first) → the server
+  rejected its own client request as incomplete. Now a real merge.
+- **`-32602` instead of `-32603`** for an unknown tool / unknown resource / missing
+  name (`EMcpInvalidParams`); `-32002` no longer exists in this revision.
+- **Sentinel `=?base64?…?=` case-sensitive** (spec: MUST be exactly lowercase) — otherwise
+  a legitimate name that looks like the sentinel would be silently rewritten.
+- **`FinalizeResult` silently discarded non-object payloads** → empty success response instead of an
+  error; now an exception. Duplicate keys excluded via `AddOrUpdateValue`.
+- **Bootstrapping**: every `_meta` rejection now names the supported version — a
+  first-contact client otherwise cannot learn it anywhere (`server/discover` itself needs
+  valid `_meta`).
+- **Empty 400 avoided**: an array body/missing `method` also returns a JSON-RPC
+  error, otherwise the spec's compatibility probe reads "legacy server" and falls back to
+  the removed handshake.
+- **Test gaps**: `GetAndDeleteReturn405` never sent DELETE; new `HeaderValidationFailures`
+  (9 `-32020` cases incl. sentinel upper/lower case), `ProtocolErrorsUseHttpStatus`
+  (404/400/array body/no stream on rejection), `ConcurrentPosts` (concurrency +
+  keep-alive after a stream), `RequestParamsMergeExistingMeta`, `ResultMustBeAnObject`,
+  `PreflightDecidesHttpStatus`. Test helpers now use `McpRequestParams` instead of a
+  second, diverging copy of the `_meta` rules.
+- **Demos**: `tools/call`/`resources/read` carried no `_meta` (so they ran into `-32602`,
+  but reported "SUCCESS"); curl examples lacked the mandatory headers; the DELETE
+  example and the banner "2025-03-26" were outdated. The `jsonrpc` demo was missing from
+  `build-demo.sh` and was never built.
+- **Delphi artifacts removed**: `.dproj`/`.groupproj` deleted (the project group
+  still referenced the deleted SSE demo), `.dpr` → `.lpr`. The repo is FPC-only.
 
-### Review-Härtung Runde 3 (MRTR, MCP **483** Assertions grün)
+### Review hardening round 3 (MRTR, MCP **483** assertions green)
 
-Zwei Claude-Angles + Codex auf den MRTR-Diff. Der Kern-Befund zieht sich durch alle drei:
-**alles, was der Preflight nicht entscheiden kann, war unbehandelt geblieben.**
+Two Claude angles + Codex on the MRTR diff. The core finding runs through all three:
+**everything that the preflight cannot decide had been left unhandled.**
 
-- **`-32021` kam als HTTP 200** und **ohne `data.requiredCapabilities`** — beides
-  MUSS-Regeln. Es ist der einzige Statusfall, den der Preflight nicht sehen kann (ob eine
-  Capability fehlt, zeigt erst der Handler). Neu leitet `McpHttpStatus` den Status aus der
-  **fertigen Antwort** ab; der Streamable-Transport führt ohne Hook deshalb erst aus und
-  schreibt den Kopf danach, der einfache HTTP-Transport setzt den Status ebenso.
-- **`OnStreamCall` umging die MRTR-Regeln** — dieselbe Klasse wie in Runde 2, zum dritten
-  Mal: `FinalizeHookResponse` stempelte hart `complete` (ein Hook konnte also gar keinen
-  Round Trip beantworten: der Client bekäme ein „fertiges" Result mit `requestState`, das
-  er nie ansieht) und kannte die Retry-Felder nicht. Es bekommt jetzt den **Request-Body**
-  statt nur des Methodennamens und leitet beides selbst ab.
-- **`VarIsVoid` hält ein leeres Objekt für leer**: `inputResponses: {}` galt damit als
-  „nicht vorhanden" und die personalisierte Antwort wäre als `public` cachebar gewesen.
-  Jetzt entscheidet die **Anwesenheit** des Feldes (`HasInputResponses`/`HasRequestState`).
-- **Retry-Felder ohne Typprüfung**: `requestState: 42` wurde stillschweigend zu `"42"`.
-  Beide Felder sind jetzt typgeprüft (`-32602`).
-- **`inputRequests` als Array rutschte als „requestState-only" durch** und wurde still
-  verworfen → der Client hätte ewig ohne den erwarteten Input wiederholt. Nur ein
-  wirklich abwesender Wert zählt jetzt als abwesend.
-- **`McpInputRequest` akzeptierte `params: null`** — der Server hätte eine Nachricht
-  erzeugt, die sein eigener Parser ablehnt.
-- **Eigener Folgefehler**: die Typprüfung machte `CallContext` werfend, das aber
-  **außerhalb** des `try` in `ExecuteRequest` stand — die Exception wäre in den
-  HTTP-Worker entkommen. (Angle A hatte die Stelle als Beobachtung notiert und mangels
-  Wurf-Pfad verworfen; der Fix hat genau diesen Pfad geschaffen.)
+- **`-32021` came as HTTP 200** and **without `data.requiredCapabilities`** — both
+  MUST rules. It is the only status case that the preflight cannot see (whether a
+  capability is missing only shows in the handler). Now `McpHttpStatus` derives the status from the
+  **finished response**; the Streamable transport therefore executes first without a hook and
+  writes the head afterwards, the plain HTTP transport sets the status likewise.
+- **`OnStreamCall` bypassed the MRTR rules** — the same class as in round 2, for the third
+  time: `FinalizeHookResponse` hard-stamped `complete` (so a hook could not answer a round
+  trip at all: the client would get a "finished" result with `requestState`, which
+  it never looks at) and did not know the retry fields. It now gets the **request body**
+  instead of just the method name and derives both itself.
+- **`VarIsVoid` considers an empty object empty**: `inputResponses: {}` thus counted as
+  "not present" and the personalized response would have been cacheable as `public`.
+  Now the **presence** of the field decides (`HasInputResponses`/`HasRequestState`).
+- **Retry fields without type check**: `requestState: 42` silently became `"42"`.
+  Both fields are now type-checked (`-32602`).
+- **`inputRequests` as an array slipped through as "requestState-only"** and was silently
+  discarded → the client would have retried forever without the expected input. Only a
+  truly absent value now counts as absent.
+- **`McpInputRequest` accepted `params: null`** — the server would have produced
+  a message that its own parser rejects.
+- **Own follow-up error**: the type check made `CallContext` throwing, but it sat
+  **outside** the `try` in `ExecuteRequest` — the exception would have escaped into the
+  HTTP worker. (Angle A had noted the spot as an observation and discarded it for lack of
+  a throwing path; the fix created exactly this path.)
 
-### Review-Härtung Runde 4 (Auth/Resource-Server, MCP **560** Assertions grün)
+### Review hardening round 4 (auth/resource server, MCP **560** assertions green)
 
-Zwei Claude-Angles + Codex. Der schwerste Befund kam von **allen dreien unabhängig**:
+Two Claude angles + Codex. The most severe finding came from **all three independently**:
 
-- **Der verifizierte Auth-Kontext erreichte den Handler nie.** Beide Transporte prüften
-  das Token und warfen das Ergebnis weg; `ExecuteRequest` baute sich intern einen
-  fail-closed Kontext. Jedes Tool sah also für **jeden** gültigen Token einen
-  unauthentifizierten Aufrufer — die ganze Naht war dekorativ, und `Scopes`/`Issuer`
-  kamen nirgends an. `ExecuteRequest` nimmt den Kontext jetzt entgegen; der
-  Streamable-Pfad löst ihn vor dem Deferral erneut auf, weil er die Hand-off nicht
-  überlebt.
-- **Die well-known-URL war falsch konstruiert**: RFC 9728 **fügt** das Segment zwischen
-  Host und Pfad **ein** (`https://host/.well-known/oauth-protected-resource/mcp`), wir
-  hängten es an. Jeder Client wäre auf ein 404 gelaufen — und ohne Metadata findet er
-  den Authorization Server nicht. Der eigene Test hatte den Fehler mitzementiert.
-- **`authorization_servers` fehlte** — laut Spec ein MUSS mit mindestens einem Eintrag.
-  `Start` lehnt eine Konfiguration ohne jetzt ab, solange es ein Entwicklerfehler ist.
-- **Das Scope-Gate war strukturell unerreichbar**: `mtrInsufficientScope`, der
-  `aScope`-Parameter und `McpScopeSatisfied` existierten, aber kein Pfad führte dorthin.
-  Neu: `EMcpInsufficientScope` aus dem Handler → 403 + Challenge mit **allen** nötigen
-  Scopes auf einmal.
-- **Ein `subscriptions/listen`-Stream lief nach der einmaligen Prüfung unbegrenzt
-  weiter** — auch wenn das Token längst abgelaufen war. Der Stream endet jetzt selbst,
-  sobald `TMcpAuthContext.ExpiresUnix` erreicht ist.
-- **CORS hätte jeden Browser-Client ausgesperrt**: `Authorization` war nicht erlaubt
-  (Preflight scheitert) und `WWW-Authenticate` nicht exponiert (die Challenge ist für
-  JavaScript unlesbar). Ein geschützter Server wäre aus dem Browser unbenutzbar gewesen.
-- **Verifier-Tausch zur Laufzeit** war ein Data-Race (Interface-Read + AddRef ist nicht
-  atomar) — mein eigener Kommentar behauptete, das sei abgedeckt. Auth ist jetzt
-  Startup-Konfiguration und nach `Start` gesperrt.
-- **Die `:`-Scope-Hierarchie ist eine Konvention, keine OAuth-Regel** (Codex): wo `admin`
-  und `admin:delete` unabhängig sind, würde die erste die zweite still gewähren. Exakte
-  Prüfung ist jetzt anforderbar.
+- **The verified auth context never reached the handler.** Both transports checked
+  the token and threw the result away; `ExecuteRequest` internally built itself a
+  fail-closed context. So every tool saw an unauthenticated caller for **every** valid token —
+  the whole seam was decorative, and `Scopes`/`Issuer`
+  arrived nowhere. `ExecuteRequest` now accepts the context; the
+  Streamable path resolves it again before the deferral, because it does not
+  survive the hand-off.
+- **The well-known URL was constructed wrongly**: RFC 9728 **inserts** the segment between
+  host and path (`https://host/.well-known/oauth-protected-resource/mcp`), we
+  appended it. Every client would have run into a 404 — and without metadata it
+  does not find the authorization server. Our own test had cemented the error.
+- **`authorization_servers` was missing** — according to the spec a MUST with at least one entry.
+  `Start` now rejects a configuration without one, while that is still a developer error.
+- **The scope gate was structurally unreachable**: `mtrInsufficientScope`, the
+  `aScope` parameter and `McpScopeSatisfied` existed, but no path led there.
+  New: `EMcpInsufficientScope` from the handler → 403 + challenge with **all** needed
+  scopes at once.
+- **A `subscriptions/listen` stream kept running indefinitely after the one-time check**
+  — even if the token had long expired. The stream now ends itself
+  as soon as `TMcpAuthContext.ExpiresUnix` is reached.
+- **CORS would have locked out every browser client**: `Authorization` was not allowed
+  (preflight fails) and `WWW-Authenticate` was not exposed (the challenge is unreadable
+  for JavaScript). A protected server would have been unusable from the browser.
+- **Swapping the verifier at runtime** was a data race (interface read + AddRef is not
+  atomic) — my own comment claimed this was covered. Auth is now
+  startup configuration and locked after `Start`.
+- **The `:` scope hierarchy is a convention, not an OAuth rule** (Codex): where `admin`
+  and `admin:delete` are independent, the first would silently grant the second. An exact
+  check can now be requested.
 
-### Review-Härtung Runde 5 (Whole-System-Review, MCP **852** Assertions grün)
+### Review hardening round 5 (whole-system review, MCP **852** assertions green)
 
-Vier P1 aus dem Landrix-Review 2026-08 (eigene Finder + Codex, adversarisch verifiziert).
-Die Unit `ai-mcp` war die einzige Fläche, die fremde Anfragen aus dem Netz annimmt und
-bis dahin von keinem Review erfasst worden war.
+Four P1 from the Landrix review 2026-08 (own finders + Codex, adversarially verified).
+The unit `ai-mcp` was the only surface that accepts foreign requests from the network and
+had not been covered by any review until then.
 
-- **Uninitialisierter Zeiger, vom Netz erreichbar.** `ExecuteToolCall` klammerte nur den
-  Namens-Check in `if _Safe(aParams, doc)`; die Zwei-Argument-Überladung belegt ihren
-  `out`-Zeiger **nur** auf dem Erfolgspfad (mORMot markiert das selbst mit `{%H-}`), das
-  `GetValueOrDefault(arguments)` eine Zeile darunter lag außerhalb. Erreichbar über eine
-  **Notification** (`tools/call` ohne `id` und ohne `params`): `Preflight` überspringt bei
-  fehlender `id` beide Guards, die eine Nicht-Objekt-`params` sonst abfangen. Damit wurde
-  fremder Stack-Inhalt als `TDocVariantData` gelesen und ein Wert daraus **kopiert** — bei
-  Garbage-`VType` ein Refcount-Zugriff auf eine wilde Adresse. Das Projekt kannte den
-  Fehler bereits und hatte ihn an der Schwesterstelle `GetPrompt` behoben, samt Kommentar;
-  `ExecuteToolCall` und `ExecuteResourceRead` waren beim Fix übersehen worden. Beide nutzen
-  jetzt die Ein-Argument-Form.
-- **`RecordLoadJson`-Ergebnis verworfen, Record nicht genullt.** `TMcpToolBase<T>.Execute`
-  ignorierte den Rückgabewert und führte `ExecuteTyped` auch dann aus, wenn die Argumente
-  nicht geparst werden konnten. `jpoClearValues` steckt in **keinem** der beiden
-  Default-Optionssätze, und der Compiler initialisiert nur die *managed* Felder — jedes
-  einfache Feld trug also Stack-Müll ins Tool. Jetzt: `RecordZero` vorab, Rückgabewert
-  ausgewertet, `-32602` bei Nicht-Parsen (Argumente, die das Tool nicht lesen kann, sind
-  Falscheingabe, keine stillen Defaults).
-- **`OnStreamCall` bekam keinen Auth-Kontext.** Ein Hook, der `true` liefert, ersetzt den
-  gesamten autorisierten Dispatch samt Scope-Prüfung und 403-Pfad — konnte aber gar nicht
-  autorisieren: der Typ trug keinen Kontext, der Emitter hält nur den Transport, und ein
-  „aktueller Aufrufer" am Transport wäre unter `THttpAsyncServer` racy. `TMcpStreamCall`
-  trägt jetzt `aAuthCtx` (**Breaking Change**, bewusst jetzt, solange die Extension jung
-  ist). Damit gilt für den Hook dieselbe Regel wie für jeden Transport: wer dispatcht,
-  autorisiert.
-- **Doku versprach fail-closed, der Code war (spec-konform) offen.** `README`/`SECURITY`
-  behaupteten „ohne Verifier wird jeder Request abgelehnt"; `AuthorizeToken` liefert ohne
-  Verifier `mtrValid`, weil Auth laut Spec `OPTIONAL` ist (stdio SOLL sie sogar nicht
-  verwenden). `DESIGN.md` widersprach sich dabei selbst — die „Auth"-Sektion sagte es
-  richtig, zwei Rückblick-Stellen falsch. Der Irrtumspfad ist real: wer der Doku glaubt,
-  verdrahtet keinen Verifier und betreibt einen Streamable-HTTP-Server, der `tools/call`
-  anonym ausführt. Korrigiert wurde die **Doku**, nicht das Verhalten.
+- **Uninitialized pointer, reachable from the network.** `ExecuteToolCall` only wrapped the
+  name check in `if _Safe(aParams, doc)`; the two-argument overload assigns its
+  `out` pointer **only** on the success path (mORMot marks this itself with `{%H-}`), the
+  `GetValueOrDefault(arguments)` one line below was outside. Reachable via a
+  **notification** (`tools/call` without `id` and without `params`): `Preflight` skips both
+  guards that would otherwise catch a non-object `params` when `id` is
+  missing. As a result, foreign stack content was read as `TDocVariantData` and a value from it was **copied** — with
+  garbage `VType` a refcount access to a wild address. The project already knew the
+  error and had fixed it at the sister spot `GetPrompt`, including a comment;
+  `ExecuteToolCall` and `ExecuteResourceRead` had been overlooked in the fix. Both now use
+  the one-argument form.
+- **`RecordLoadJson` result discarded, record not zeroed.** `TMcpToolBase<T>.Execute`
+  ignored the return value and ran `ExecuteTyped` even if the arguments
+  could not be parsed. `jpoClearValues` is in **neither** of the two
+  default option sets, and the compiler initializes only the *managed* fields — so every
+  simple field carried stack garbage into the tool. Now: `RecordZero` beforehand, return value
+  evaluated, `-32602` on failure to parse (arguments that the tool cannot read are
+  wrong input, not silent defaults).
+- **`OnStreamCall` got no auth context.** A hook that returns `true` replaces the
+  entire authorized dispatch including scope check and 403 path — but could not
+  authorize at all: the type carried no context, the emitter holds only the transport, and a
+  "current caller" on the transport would be racy under `THttpAsyncServer`. `TMcpStreamCall`
+  now carries `aAuthCtx` (**breaking change**, deliberately now, while the extension is young). With that, the same rule applies to the hook as to every transport: whoever dispatches
+  authorizes.
+- **Docs promised fail-closed, the code was (spec-conformantly) open.** `README`/`SECURITY`
+  claimed "without a verifier every request is rejected"; `AuthorizeToken` returns `mtrValid` without a
+  verifier, because auth is `OPTIONAL` according to the spec (stdio even SHOULD not
+  use it). `DESIGN.md` contradicted itself there — the "Auth" section said it
+  correctly, two retrospective passages incorrectly. The path to the error is real: whoever believes the docs
+  wires up no verifier and runs a Streamable HTTP server that executes `tools/call`
+  anonymously. The **docs** were corrected, not the behavior.
 
-Der Review der Fixes (zwei Claude-Angles + Codex) hat zwei davon nochmal bewegt:
+The review of the fixes (two Claude angles + Codex) moved two of them again:
 
-- **Die Argument-Zurückweisung war zuerst ein `-32602` — das war spec-widrig.** Die Spec
-  teilt `tools/call`-Fehler in zwei Klassen und stellt „Input validation errors" ausdrücklich
-  auf die `isError`-Seite, weil das die Hälfte ist, aus der ein Modell sich selbst korrigieren
-  kann (`server/tools.mdx:760-783`); `-32602` ist dort für einen unbekannten Tool-Namen oder
-  eine kaputte `CallToolRequest`-Hülle reserviert — und `arguments` ist in dieser Hülle
-  untypisiert, ein Verstoß gegen das **Tool**-`inputSchema` also kein Hüllen-Verstoß. Jetzt
-  `isError:true` mit erklärendem Text, dieselbe Form wie die Leerabfrage-Zurückweisung des
-  RAG-Tools. (`schema.mdx` trägt ein älteres Beispiel mit `-32602` für genau diesen Fall —
-  die beiden Stellen widersprechen sich; wir folgen dem spezifischeren Prosa-Abschnitt.)
-- **Der deferred Hand-off verwarf die Antwort seiner eigenen zweiten Token-Prüfung**
-  (`server.pas:521`, von Codex gefunden). Der Streamable-Pfad fragt zweimal — Preflight, dann
-  beim Hand-off, weil der Kontext ihn nicht überlebt — und die zweite Antwort **kann anders
-  ausfallen**: abgelaufen, widerrufen, ein Verifier mit Backend-Anbindung. Ihr Ergebnis wurde
-  ignoriert, der Request lief mit dem genullten Kontext weiter, den `AuthorizeToken` bei jeder
-  Ablehnung hinterlässt — **anonym auf einem Server, der Auth eingeschaltet hat**, beantwortet
-  mit 200 statt 401. Jetzt wird die zweite Antwort ausgewertet und mit RFC-6750-Challenge
-  abgelehnt. Dieselbe Fehlerklasse wie die beiden Punkte oben: ein Auth-Ergebnis, das
-  weggeworfen wird.
+- **The argument rejection was first a `-32602` — that was against the spec.** The spec
+  divides `tools/call` errors into two classes and explicitly puts "input validation errors"
+  on the `isError` side, because that is the half from which a model can correct itself
+  (`server/tools.mdx:760-783`); `-32602` is reserved there for an unknown tool name or
+  a broken `CallToolRequest` envelope — and `arguments` is untyped in this envelope,
+  so a violation of the **tool** `inputSchema` is not an envelope violation. Now
+  `isError:true` with an explanatory text, the same form as the empty-query rejection of the
+  RAG tool. (`schema.mdx` carries an older example with `-32602` for exactly this case —
+  the two places contradict each other; we follow the more specific prose section.)
+- **The deferred hand-off discarded the response of its own second token check**
+  (`server.pas:521`, found by Codex). The Streamable path asks twice — preflight, then
+  at the hand-off, because the context does not survive it — and the second response **can
+  turn out differently**: expired, revoked, a verifier with a backend connection. Its result was
+  ignored, the request continued with the nulled context that `AuthorizeToken` leaves behind on every
+  rejection — **anonymous on a server that has auth switched on**, answered
+  with 200 instead of 401. Now the second response is evaluated and rejected with an RFC 6750 challenge.
+  The same class of error as the two points above: an auth result that
+  is thrown away.
 
-Offen geblieben (kein Fix, weil Feature statt Bugfix): das aus dem Record generierte
-`inputSchema` deklariert alle Felder als `required`, **erzwungen wird das nirgends** — ein
-`arguments` ohne Pflichtfeld parst sauber in Defaultwerte. Codex hat das erneut gemeldet, das
-ursprüngliche Finding nennt es als Querverweis (`:1994`). Eine echte Schema-Validierung
-gegen das publizierte Schema gehört als eigener Schritt gebaut.
+Remaining open (no fix, because feature instead of bugfix): the `inputSchema` generated from the
+record declares all fields as `required`, **this is enforced nowhere** — an
+`arguments` without a required field parses cleanly into default values. Codex reported it again, the
+original finding mentions it as a cross reference (`:1994`). A real schema validation
+against the published schema should be built as a separate step.
 
-Mitgenommen, weil dieselbe Codestelle:
+Taken along, because it is the same code spot:
 
-- **Der Notification-Zweig warf den aufgelösten Kontext weg** (`server.pas`): Token
-  geprüft, dann über die Ein-Argument-Überladung dispatcht — als einziger Pfad, während
-  `:379`, der deferred SSE-Pfad und `StreamDeferredResponse` die Identität durchreichen.
-  Wirkrichtung war fail-closed (Identität fällt weg, Rechte entstehen nicht), deshalb P2.
-- **Das Test-Gate baute geänderte `src/`-Units nicht neu.** Beim Gegenprobieren fiel auf,
-  dass `run-fpc-tests.sh` einen Fix ausbauen konnte, ohne dass ein Test rot wurde — FPC
-  erkannte die geänderte `.pas` neben der bestehenden `.ppu` nicht, erst eine Änderung
-  unter `tests/` löste den Rebuild aus. Ein Gate, das Quelländerungen ignoriert, belegt
-  Fixes, die nicht drin sind. Beide Testskripte werfen die eigenen `.ppu` jetzt vorab weg
-  (der mORMot2-Cache bleibt stehen). Das ist der Grund, warum in diesem Abschnitt jede
-  Gegenprobe zählt: vorher hätte sie nichts bewiesen.
+- **The notification branch threw away the resolved context** (`server.pas`): token
+  checked, then dispatched via the one-argument overload — the only path, while
+  `:379`, the deferred SSE path and `StreamDeferredResponse` pass the identity through.
+  The effect direction was fail-closed (identity is lost, rights do not arise), hence P2.
+- **The test gate did not rebuild changed `src/` units.** While running counterproofs
+  it turned out that `run-fpc-tests.sh` could have a fix removed without any test turning red — FPC
+  did not recognize the changed `.pas` next to the existing `.ppu`, only a change
+  under `tests/` triggered the rebuild. A gate that ignores source changes proves
+  fixes that are not in. Both test scripts now throw away their own `.ppu` beforehand
+  (the mORMot2 cache stays). That is the reason why in this section every
+  counterproof counts: before, it would have proven nothing.
 
-Gegenproben (Fix einzeln ausgebaut, Test muss rot werden): für die Argument-Zurückweisung,
-den Notification-Kontext und die zweite Token-Prüfung **hält sie**. Für den
-uninitialisierten Zeiger **nicht**: die AV wird vom `try/except` in `ExecuteRequest`
-gefangen und die Antwort einer Notification ohnehin verworfen, FPC warnt bei
-`out`-Parametern nicht. Der Beleg dort ist statisch (mORMots eigenes `{%H-}`, der
-identische Fix an der Schwesterstelle); der Test sichert nur das Verhalten gegen
-Regression — wer diese Stelle anfasst, kann sich nicht auf ihn stützen.
+Counterproofs (fix removed individually, the test must turn red): for the argument rejection,
+the notification context and the second token check **it holds**. For the
+uninitialized pointer **not**: the AV is caught by the `try/except` in `ExecuteRequest`
+and the response of a notification is discarded anyway, FPC does not warn for
+`out` parameters. The evidence there is static (mORMot's own `{%H-}`, the
+identical fix at the sister spot); the test only secures the behavior against
+regression — whoever touches this spot cannot rely on it.
 
-### Review-Härtung Runde 5b (die P2/Cleanups derselben Unit, MCP **892** Assertions grün)
+### Review hardening round 5b (the P2s/cleanups of the same unit, MCP **892** assertions green)
 
-- **`fExtensions` ohne Lock** (`mcp.pas:2197`): `RegisterExtension` mutiert, `HandleDiscover`
-  liest und **kopiert** pro Request auf einem 32-Thread-Pool. Bewusst **nicht** über
-  `CheckNotStarted` gelöst wie die Schwestersetter — Registrieren nach `Start` ist
-  dokumentiert und wird von der Suite genutzt; eine Fähigkeit wegzunehmen, um ein Lock zu
-  sparen, wäre der falsche Tausch. Jetzt `TLightLock` um beide Zugriffe.
-- **`AddFile` baute einen Content-Block, den das Schema nicht kennt** (`mcp.pas:4970`): flach
-  `type:resource` + `data` + `fileName`, ohne das von `EmbeddedResource` **verlangte**
-  verschachtelte `resource`-Objekt und ohne `uri`. `data` gehört zu Image/Audio, `fileName`
-  zu gar nichts. Jetzt `EmbeddedResource` → `BlobResourceContents { uri; mimeType; blob }`.
-  Die `uri` trägt **nur den Basisnamen** (`file:///name.pdf`) — dem Aufrufer das
-  Verzeichnislayout des Servers zu geben gehört nicht zum Ausliefern einer Datei.
-  Der Test kodierte die flache Form und zementierte damit den Defekt; er ist mitgezogen.
-- **Ein werfender Verifier antwortete dem Anrufer mit seiner eigenen Fehlermeldung**
-  (`server.pas:704`): `AuthorizeToken` lag an keiner der drei Aufrufstellen in einem `try`.
-  mORMot rendert Klassenname + Message in den 500er-Body, ein DB-gestützter Verifier reichte
-  also seinen SQLite-Fehlertext an einen **unauthentifizierten** Anrufer durch; auf dem
-  deferred Pfad entkam die Exception zusätzlich in `OnRead`, das keinen eigenen Handler hat.
-  Gefangen wird jetzt **im Core**, um den `VerifyToken`-Aufruf herum — eine Stelle statt drei,
-  und nur die Grenze zu fremdem Code, damit der absichtliche Wiring-Fehler
-  („Verifier ohne AuthResource") weiterhin hart bleibt. Ergebnis: `mtrInvalid` (wer nicht
-  antworten konnte, hat niemanden autorisiert), Grund als `sllWarning` ins **lokale** Log.
-- **`subscriptions/listen` war nur global gedeckelt** (`server.pas:995`): acht Slots, jeder
-  hält einen HTTP-Worker — ein einzelner Prinzipal konnte alle acht belegen und allen anderen
-  die Methode verweigern. Neu: `MaxSubscriptionsPerPrincipal` (Default 4, gezählt gegen
-  `TMcpAuthContext.UserID`; unauthentifizierte teilen den `''`-Topf, weil sie ohne Verifier
-  nicht unterscheidbar **sind**) und `MaxSubscriptionSeconds` (Default 3600). Die zweite
-  Grenze fehlte ganz: der Ablauf-Check greift nur, wenn ein Verifier eine Expiry meldet — auf
-  einem offenen Server also nie, und der Angreifer musste sich nicht einmal authentifizieren.
-- **`EMcpInsufficientScope` fuhr als `-32600`** (`mcp.pas:4145`), dem Code für ein kaputtes
-  Request-Objekt. Nicht in `-32020..-32099` verschoben: diese Sub-Range ist „defined
-  exclusively by the MCP specification" und wir dürften daraus **nichts** emittieren, was sie
-  nicht definiert (`basic/index.mdx:118-128`) — und sie definiert für Scope nichts, weil sie
-  das auf der HTTP-Ebene regelt. Also dorthin, wo die Spec anwendungsdefinierte Codes hinhaben
-  will: außerhalb des reservierten Bereichs (`:153-155`), `-31001`. Dazu `error.data.
-  requiredScopes` — auf stdio gibt es keinen `WWW-Authenticate`-Header, der sie tragen könnte.
-- **DEL passierte den OTel-Filter** (`mcp.pas:3440`): verworfen wurde alles `< 0x20`, aber
-  0x7F ist laut RFC 9110 weder `VCHAR` noch `obs-text` — JSON verbietet nur `< 0x20`, also kam
-  es durch und ein forwardender Handler baute ein ungültiges Header-Feld.
+- **`fExtensions` without a lock** (`mcp.pas:2197`): `RegisterExtension` mutates, `HandleDiscover`
+  reads and **copies** per request on a 32-thread pool. Deliberately **not** solved via
+  `CheckNotStarted` like the sister setters — registering after `Start` is
+  documented and used by the suite; taking a capability away to save a lock
+  would be the wrong trade. Now a `TLightLock` around both accesses.
+- **`AddFile` built a content block that the schema does not know** (`mcp.pas:4970`): flat
+  `type:resource` + `data` + `fileName`, without the nested `resource` object that
+  `EmbeddedResource` **requires** and without `uri`. `data` belongs to image/audio, `fileName`
+  to nothing at all. Now `EmbeddedResource` → `BlobResourceContents { uri; mimeType; blob }`.
+  The `uri` carries **only the base name** (`file:///name.pdf`) — giving the caller the
+  server's directory layout is not part of delivering a file.
+  The test encoded the flat form and thereby cemented the defect; it was updated along.
+- **A throwing verifier answered the caller with its own error message**
+  (`server.pas:704`): `AuthorizeToken` was in a `try` at none of the three call sites.
+  mORMot renders class name + message into the 500 body, so a DB-backed verifier passed
+  its SQLite error text on to an **unauthenticated** caller; on the
+  deferred path the exception additionally escaped into `OnRead`, which has no handler of its own.
+  It is now caught **in the core**, around the `VerifyToken` call — one place instead of three,
+  and only the boundary to foreign code, so that the intentional wiring error
+  ("verifier without AuthResource") remains hard. Result: `mtrInvalid` (whoever could not
+  answer has authorized nobody), reason as `sllWarning` into the **local** log.
+- **`subscriptions/listen` was capped only globally** (`server.pas:995`): eight slots, each
+  holds an HTTP worker — a single principal could occupy all eight and deny everyone else
+  the method. New: `MaxSubscriptionsPerPrincipal` (default 4, counted against
+  `TMcpAuthContext.UserID`; unauthenticated callers share the `''` bucket, because without a verifier they
+  **are** not distinguishable) and `MaxSubscriptionSeconds` (default 3600). The second
+  limit was missing entirely: the expiry check only applies if a verifier reports an expiry — on
+  an open server never, and the attacker did not even have to authenticate.
+- **`EMcpInsufficientScope` went out as `-32600`** (`mcp.pas:4145`), the code for a broken
+  request object. Not moved into `-32020..-32099`: this sub-range is "defined
+  exclusively by the MCP specification" and we may **not** emit anything from it that it
+  does not define (`basic/index.mdx:118-128`) — and it defines nothing for scope, because it
+  regulates that at the HTTP level. So to where the spec wants application-defined codes:
+  outside the reserved range (`:153-155`), `-31001`. In addition `error.data.
+  requiredScopes` — on stdio there is no `WWW-Authenticate` header that could carry them.
+- **DEL passed the OTel filter** (`mcp.pas:3440`): everything `< 0x20` was discarded, but
+  0x7F is neither `VCHAR` nor `obs-text` according to RFC 9110 — JSON forbids only `< 0x20`, so it
+  got through and a forwarding handler built an invalid header field.
 
-**Das `required`-Schema ist jetzt ehrlich — und wird erzwungen** (`mcp.pas:1994`). Der
-Generator listete **jede** RTTI-Property als `required`, durchgesetzt wurde nichts: ein
-fehlendes Argument parste in seine Null und das Werkzeug rechnete mit einer Zahl, die niemand
-geschickt hatte. Beide Richtungen falsch, und die strenge Hälfte war nach außen sichtbar —
-Clients SOLLEN gegen `inputSchema` validieren (`server/tools.mdx:799-801`) und wiesen damit
-Aufrufe ab, die dieser Server angenommen hätte. RTTI kennt keinen Optional-Marker, also nennt
-ihn das Werkzeug selbst: `MarkOptional([...])` zur Wiring-Zeit, gegen die echten Feldnamen
-geprüft (ein Tippfehler fliegt sofort, nicht erst als dauerhaft abgelehnter Aufruf). Was so
-nicht markiert ist, steht im Schema **und** wird geprüft; die Ablehnung ist ein `isError`, aus
-demselben Grund wie in Runde 5. Beide produktiven Werkzeuge im Konsumenten-Repo waren
-betroffen und sind mitgezogen — ihre eigenen Beschreibungen versprachen den argumentlosen
-Aufruf längst („Leave query empty…", „Without arguments…").
+**The `required` schema is now honest — and is enforced** (`mcp.pas:1994`). The
+generator listed **every** RTTI property as `required`, nothing was enforced: a
+missing argument parsed into its zero and the tool computed with a number that nobody
+had sent. Both directions wrong, and the strict half was visible from the outside —
+clients SHOULD validate against `inputSchema` (`server/tools.mdx:799-801`) and thereby rejected
+calls that this server would have accepted. RTTI knows no optional marker, so the tool
+itself names it: `MarkOptional([...])` at wiring time, checked against the real field names
+(a typo blows up immediately, not only as a permanently rejected call). What is not marked
+this way is in the schema **and** is checked; the rejection is an `isError`, for the
+same reason as in round 5. Both production tools in the consumer repo were
+affected and were updated along — their own descriptions had long promised the argument-less
+call ("Leave query empty…", "Without arguments…").
 
-Gegenproben gefahren für: Per-Prinzipal-Deckel, werfender Verifier, Argument-Refusal, den
-Scope-Code und die zweite Token-Prüfung. Für das Lock (`fExtensions`) **keine** — ein
-Race-Test wäre unzuverlässig und würde Grün melden, wo er nichts beweist; der Fix ist
-strukturell begründet.
+Counterproofs run for: per-principal cap, throwing verifier, argument refusal, the
+scope code and the second token check. For the lock (`fExtensions`) **none** — a
+race test would be unreliable and would report green where it proves nothing; the fix is
+structurally justified.
 
-### Review-Härtung Runde 6 (LLM-Client, Agent, SSE, RAG — MCP **892** + LLM **361** grün)
+### Review hardening round 6 (LLM client, agent, SSE, RAG — MCP **892** + LLM **361** green)
 
-Die zwölf Findings der Unit `ai-llm`. Der P1 stand für sich; die sechs P2 teilten sich ein
-Muster, das der Report selbst benannt hat: **der naive Fix ist fast immer eine Regression** —
-bei einem davon ist das jetzt auch belegt (s. u.).
+The twelve findings of the unit `ai-llm`. The P1 stood on its own; the six P2s shared a
+pattern that the report itself named: **the naive fix is almost always a regression** —
+for one of them this is now also proven (see below).
 
-**P1: Embedding-Vektoren wurden auf deutschem Windows um Zehnerpotenzen verfälscht.**
-`_Json` parst Fließkomma in `currency` und legt alles, was dort nicht hineinpasst, als
-**Text** ab. Beim Lesen in ein `single` läuft das über die RTL, und `PrepareFloatStr`
-**löscht jedes Zeichen, das gleich `DefaultFormatSettings.ThousandSeparator` ist** — auf
-deutschem Windows der **Punkt**. Aus `-0.0069619063` wird `-69619064`. Still, ohne Exception,
-direkt in Vektorspeicher und RAG-Index. Der Test setzt das Trennzeichen selbst, beweist es
-also auch auf dem Linux-Gate; ohne den Fix liefert er exakt die drei Werte, die der Report
-vorhergesagt hatte.
+**P1: Embedding vectors were falsified by orders of magnitude on German Windows.**
+`_Json` parses floating point into `currency` and stores everything that does not fit there as
+**text**. When reading into a `single` this goes through the RTL, and `PrepareFloatStr`
+**deletes every character that equals `DefaultFormatSettings.ThousandSeparator`** — on
+German Windows the **dot**. `-0.0069619063` becomes `-69619064`. Silently, without an exception,
+straight into the vector store and the RAG index. The test sets the separator itself, so it
+proves this on the Linux gate as well; without the fix it returns exactly the three values that the report
+had predicted.
 
-**Und dieselbe Falle lag an zwölf weiteren Stellen** — der Report hatte nur die eine gesehen.
-Überall dort, wo fremdes JSON geparst und **wieder serialisiert** wird, ging ein Float als
-**String** hinaus:
+**And the same trap lay in twelve further places** — the report had seen only one.
+Everywhere where foreign JSON is parsed and **serialized again**, a float went out as a
+**string**:
 
-- `anthropic.pas` Antwort-Parser → `ToJson` des `input`-Blocks: die Argumente, die das Modell
-  selbst gewählt hat, erreichten das Werkzeug als `"threshold":"0.12345678"`. Wir haben das
-  Modell seinem eigenen Werkzeug gegenüber falsch zitiert.
-- Tool-Schemas und `response_format` in beiden Request-Buildern und in `structured.pas`: eine
-  Konstante wie `"minimum":0.12345678` ging als String hinaus — ein ungültiges JSON-Schema,
-  das ein Provider zu Recht ablehnt.
-- `agent.mcp.pas`: das `inputSchema` eines MCP-Werkzeugs wird re-serialisiert und dem Modell
-  als sein Vertrag gereicht; die Argumente gehen umgekehrt an einen echten MCP-Server, der
-  gegen genau dieses Schema validiert.
-- `mcp.pas`/`mcp.server.pas` zur Konsistenz mit: dort **entsteht kein Datenfehler** (der
-  typisierte Pfad konvertiert über mORMots eigenen, locale-unabhängigen Parser zurück — mit
-  einer Probe geprüft), aber ein Werkzeug, das den rohen Variant liest oder ihn nach
-  `structuredContent` spiegelt, sieht einen String, wo sein Schema `number` sagt.
+- `anthropic.pas` response parser → `ToJson` of the `input` block: the arguments that the model
+  itself had chosen reached the tool as `"threshold":"0.12345678"`. We misquoted the
+  model to its own tool.
+- Tool schemas and `response_format` in both request builders and in `structured.pas`: a
+  constant like `"minimum":0.12345678` went out as a string — an invalid JSON schema
+  that a provider rightly rejects.
+- `agent.mcp.pas`: the `inputSchema` of an MCP tool is re-serialized and handed to the model
+  as its contract; the arguments go the other way to a real MCP server, which validates
+  against exactly this schema.
+- `mcp.pas`/`mcp.server.pas` for consistency: there **no data error arises** (the
+  typed path converts back via mORMot's own, locale-independent parser — checked with
+  a probe), but a tool that reads the raw variant or mirrors it into
+  `structuredContent` sees a string where its schema says `number`.
 
-Die Regel lautet jetzt ausnahmslos: **fremdes JSON → `_JsonFastFloat`**.
+The rule is now without exception: **foreign JSON → `_JsonFastFloat`**.
 
-Die sechs P2:
+The six P2s:
 
-- **2xx-Antwortparser waren fail-open.** Ungültiges JSON → `_Json` liefert `false`, `_Safe`
-  gibt `DocVariantDataFake` zurück, dessen `dvoReturnNullForUnknownProperty` jedes Feld als
-  null liest — heraus kam eine leere Antwort, ohne dass irgendwo etwas warf. Der Agent-Loop
-  hält das für „das Modell hat geantwortet" und endet in Iteration 1 mit leerem Inhalt; der
-  Iterationsdeckel greift nicht, weil der Loop **regulär** verlassen wird. Beide Parser
-  prüfen jetzt Root-Typ und Pflichtfelder und erkennen ein Provider-Fehlerobjekt auch bei
-  2xx. Der Embeddings-Konsument zog diese Linie längst („fail loudly instead of returning an
-  empty vector"); der Chat-Pfad war der letzte ungeschützte.
-- **Abgeschnittene Streams galten als vollständig.** Das `Done`-Flag existierte, wurde aber
-  in keinem der beiden Clients geprüft. `ChatStream` gibt nichts zurück — der Aufrufer konnte
-  es also auch selbst nicht. Beide werfen jetzt bei 2xx ohne Terminalereignis, und die
-  Inband-Fehlerbehandlung des Anthropic-Zweigs ist auf OpenAI gespiegelt (`fStreamError` sitzt
-  dafür jetzt in der Basisklasse). **Einschränkung:** der `raise` selbst ist nicht getestet —
-  dazu bräuchte diese Suite einen HTTP-Server, den sie nicht hat; getestet ist die
-  Erkennungsgrundlage (`Done` bleibt false, `StreamError` wird gefüllt).
-- **Schemawidrige Antworten galten als erfolgreiche Extraktion.** `{}` parst fehlerfrei, ein
-  Wrapper-Objekt verliert seinen Inhalt an `jpoIgnoreUnknownProperty` — und weil
-  `jpoClearValues` fehlt, blieb der Record dabei unberührt. `ChatStructured` nullt jetzt
-  vorab, verlangt ein JSON-Objekt mit **allen** als `required` deklarierten Feldern und lässt
-  bei `false` nichts stehen. Damit erzwingt es dieselbe Zusage, die es im Request
-  veröffentlicht — die andere Hälfte der Schema-Härtung aus Runde 5b.
-- **`Extra` überschrieb den Transportmodus.** `AddOrUpdateFrom` überschreibt gleichnamige
-  Schlüssel, und `Extra` wird **nach** `stream` gemerged. `ChatComplete` mit
-  `Extra.stream=true` parste einen SSE-Body als JSON (leere Antwort, HTTP 200, keine
-  Exception); `ChatStream` mit `Extra.stream=false` feuerte **keinen einzigen** Callback.
-  Nicht „Extra zuerst mergen" — das bräche, dass `Extra` `model` überschreiben darf, was
-  getestet ist. Der Modus wird **nach** dem Merge wieder gesetzt, bei Anthropic gelöscht
-  (diese Wire lässt `stream` sonst weg). Das tote `TLlmChatRequest.Stream`-Feld ist entfernt:
-  es war die dritte scheinbare Stellschraube, von der keine wirkte.
-- **Parallele Tool-Calls gingen im Streaming verloren.** Gelesen wurde nur Slot 0, obwohl das
-  eigene Delta-Modell die Slots führt und der Anthropic-Parser sie korrekt nutzt. Der naive
-  Loop wäre eine Regression gewesen — **und das ist jetzt bewiesen**: mit ihm als Gegenprobe
-  verdoppelt sich der Text und die Usage wird doppelt gezählt. Korrekt sind eigene Deltas für
-  Slot 2..n, die **nur** die Tool-Felder tragen.
-- **`TVec0Store` serialisierte seine Transaktionen nicht.** `TSqlDataBase` sperrt pro
-  Statement, hält aber nichts über eine Transaktion, und die direkten
-  `Prepare`/`Bind`/`Step`-Aufrufe umgehen selbst das. Zwei Schreiber würden sich verschränken:
-  `TransactionBegin` rollt jede fremde offene Transaktion zurück, und `rowid` kommt aus
-  `LastInsertRowID` — **pro Verbindung**, nicht pro Anweisung. Alle vier Schreibpfade laufen
-  jetzt unter `fDB.Lock` (reentrant, das innere Sperren bleibt gültig); Leser bleiben
-  ungesperrt, SQLite serialisiert die selbst.
+- **2xx response parsers were fail-open.** Invalid JSON → `_Json` returns `false`, `_Safe`
+  returns `DocVariantDataFake`, whose `dvoReturnNullForUnknownProperty` reads every field as
+  null — an empty response came out, without anything throwing anywhere. The agent loop
+  takes that for "the model has answered" and ends in iteration 1 with empty content; the
+  iteration cap does not apply, because the loop is left **regularly**. Both parsers
+  now check root type and required fields and recognize a provider error object even on
+  2xx. The embeddings consumer drew this line long ago ("fail loudly instead of returning an
+  empty vector"); the chat path was the last unprotected one.
+- **Truncated streams counted as complete.** The `Done` flag existed, but was checked
+  in neither of the two clients. `ChatStream` returns nothing — so the caller could not
+  check it itself either. Both now throw on 2xx without a terminal event, and the
+  in-band error handling of the Anthropic branch is mirrored onto OpenAI (`fStreamError` now sits
+  in the base class for this). **Limitation:** the `raise` itself is not tested —
+  this suite would need an HTTP server for that, which it does not have; what is tested is
+  the detection basis (`Done` stays false, `StreamError` is filled).
+- **Schema-violating responses counted as a successful extraction.** `{}` parses without error, a
+  wrapper object loses its content to `jpoIgnoreUnknownProperty` — and because
+  `jpoClearValues` is missing, the record stayed untouched. `ChatStructured` now zeroes
+  beforehand, demands a JSON object with **all** fields declared as `required` and leaves
+  nothing standing on `false`. It thereby enforces the same promise that it
+  publishes in the request — the other half of the schema hardening from round 5b.
+- **`Extra` overwrote the transport mode.** `AddOrUpdateFrom` overwrites keys of the same
+  name, and `Extra` is merged **after** `stream`. `ChatComplete` with
+  `Extra.stream=true` parsed an SSE body as JSON (empty response, HTTP 200, no
+  exception); `ChatStream` with `Extra.stream=false` fired **not a single** callback.
+  Not "merge Extra first" — that would break that `Extra` may override `model`, which is
+  tested. The mode is set again **after** the merge, deleted for Anthropic
+  (this wire otherwise omits `stream`). The dead `TLlmChatRequest.Stream` field is removed:
+  it was the third apparent adjusting screw, none of which had any effect.
+- **Parallel tool calls were lost in streaming.** Only slot 0 was read, although the
+  own delta model carries the slots and the Anthropic parser uses them correctly. The naive
+  loop would have been a regression — **and this is now proven**: with it as a counterproof
+  the text doubles and the usage is counted twice. Correct are separate deltas for
+  slot 2..n that carry **only** the tool fields.
+- **`TVec0Store` did not serialize its transactions.** `TSqlDataBase` locks per
+  statement, but holds nothing across a transaction, and the direct
+  `Prepare`/`Bind`/`Step` calls bypass even that. Two writers would interleave:
+  `TransactionBegin` rolls back every foreign open transaction, and `rowid` comes from
+  `LastInsertRowID` — **per connection**, not per statement. All four write paths now run
+  under `fDB.Lock` (reentrant, the inner locking stays valid); readers stay
+  unlocked, SQLite serializes those itself.
 
-Cleanups: der `fRaw`-Puffer ist jetzt wirklich gedeckelt (der Kommentar behauptete „bounded in
-size", während nichts ihn begrenzte — `MaxResponseBytes` ist Opt-in und **keine** Factory setzt
-es); `additionalProperties` wird im Strict-Modus ersetzt statt dupliziert; die einzige
-deutschsprachige Nutzerausgabe der Bibliothek ist englisch und über `NoAnswerText`
-überschreibbar; und eine leere Frage geht in denselben deterministischen Miss-Zweig, den
-`Ingest` und das RAG-Werkzeug längst haben (kein `raise` — `Query` wirft bei einem Miss
-bewusst nicht).
+Cleanups: the `fRaw` buffer is now really capped (the comment claimed "bounded in
+size" while nothing limited it — `MaxResponseBytes` is opt-in and **no** factory sets
+it); `additionalProperties` is replaced in strict mode instead of duplicated; the only
+German-language user output of the library is English and can be
+overridden via `NoAnswerText`; and an empty question goes into the same deterministic miss branch that
+`Ingest` and the RAG tool have long had (no `raise` — `Query` deliberately does not throw on a miss).
 
-**Und wieder ein Gate-Befund:** der Vectorstore-Test übersprang sich stumm, weil
-`SQLITE_EXT_DIR` nicht gesetzt war — obwohl die vec0-Extension im Repo liegt. Er meldete dabei
-„1 assertion passed", sah also aus wie ein Lauf. Dieselbe Klasse wie der fehlende Rebuild aus
-Runde 5: ein Gate, das weniger prüft als es könnte, und das nicht sagt. Das Skript findet die
-Extension jetzt selbst — der Test läuft mit **10** Assertionen und deckt damit auch den
-Lock-Umbau oben ab.
+**And again a gate finding:** the vectorstore test skipped itself silently, because
+`SQLITE_EXT_DIR` was not set — although the vec0 extension is in the repo. It reported
+"1 assertion passed" in the process, so it looked like a run. The same class as the missing rebuild from
+round 5: a gate that checks less than it could, and does not say so. The script now finds the
+extension itself — the test runs with **10** assertions and thereby also covers the
+lock rework above.
 
 
-**Der Review der Fixes hat sechs eigene Findings ergeben** (zwei Claude-Angles + Codex) —
-fünf davon in dem, was diese Runde neu gebaut hat. Die Verschärfungen waren an drei Stellen
-zu grob:
+**The review of the fixes yielded six findings of its own** (two Claude angles + Codex) —
+five of them in what this round newly built. The tightenings were too coarse in three
+places:
 
-- **Ein Provider-Fehler wurde am SCHLÜSSEL erkannt, nicht am Wert.** `GetValueIndex('error')`
-  prüft nur, ob der Name vorkommt. Ein Server mit festem Response-Struct (Go, Rust, alles
-  statisch Typisierte) serialisiert `"error":null` im **Erfolgsfall** — und in **jedem**
-  Stream-Chunk. Jede gültige Antwort so eines Servers wäre verworfen worden, mit leerer
-  Fehlermeldung; jeder seiner Streams wäre am ersten Delta gescheitert. Die Gegenprobe zeigt
-  genau das. `LlmProviderError` entscheidet jetzt am Wert und liegt in `llm.types`, weil die
-  SSE-Unit unter dem Client sitzt und sie ebenfalls braucht.
-- **Die Envelope-Prüfungen waren zu flach.** `{"choices":[{}]}` und `{"choices":[null]}`
-  überleben eine reine Count-Prüfung und ergeben genau die leere Antwort, die der Guard
-  verhindern sollte; auf der Anthropic-Seite kam `"content":null` durch eine Existenzprüfung.
-  Beide schauen jetzt eine Ebene tiefer.
-- **`ChatStructured` hatte keinen Ausweg.** Das generierte Schema erklärt jedes Feld für
-  `required`, und die neue Prüfung verlangte sie damit auch alle — ein Record mit einem
-  wirklich optionalen Feld (zweiter Vorname, Adresszeile 2) wäre unbrauchbar geworden, jede
-  sonst korrekte Extraktion verworfen. `aOptional` ist jetzt derselbe Ausweg, den MCP-Tools
-  mit `MarkOptional` haben, und das veröffentlichte Schema folgt ihm: wir werben keinen
-  strengeren Vertrag an, als wir durchsetzen.
+- **A provider error was recognized by the KEY, not by the value.** `GetValueIndex('error')`
+  only checks whether the name occurs. A server with a fixed response struct (Go, Rust, anything
+  statically typed) serializes `"error":null` in the **success case** — and in **every**
+  stream chunk. Every valid response of such a server would have been discarded, with an empty
+  error message; every one of its streams would have failed at the first delta. The counterproof shows
+  exactly that. `LlmProviderError` now decides on the value and lives in `llm.types`, because the
+  SSE unit sits below the client and needs it as well.
+- **The envelope checks were too shallow.** `{"choices":[{}]}` and `{"choices":[null]}`
+  survive a pure count check and yield exactly the empty response that the guard was
+  supposed to prevent; on the Anthropic side `"content":null` got through an existence check.
+  Both now look one level deeper.
+- **`ChatStructured` had no way out.** The generated schema declares every field
+  `required`, and the new check thereby demanded them all too — a record with a
+  really optional field (middle name, address line 2) would have become unusable, every
+  otherwise correct extraction discarded. `aOptional` is now the same way out that MCP tools
+  have with `MarkOptional`, and the published schema follows it: we do not advertise a
+  stricter contract than we enforce.
 
-Dazu drei, die älter sind als diese Runde:
+In addition three that are older than this round:
 
-- **Der Lock war zu eng gezogen — und die Begründung dafür falsch.** Ich hatte notiert,
-  Leser bräuchten keinen, „SQLite serialisiert die selbst". Das gilt nur unter
-  `SQLITE_CONFIG_SERIALIZED`. mORMot initialisiert mit `SQLITE_CONFIG_MULTITHREAD`, und der
-  eigene Header sagt, was das heißt: „application is responsible for serializing access to
+- **The lock was drawn too narrowly — and the reasoning for it was wrong.** I had noted
+  that readers needed none, "SQLite serializes those itself". That only holds under
+  `SQLITE_CONFIG_SERIALIZED`. mORMot initializes with `SQLITE_CONFIG_MULTITHREAD`, and its
+  own header says what that means: "application is responsible for serializing access to
   database connections and prepared statements — as is the case with our TSqlDatabase and
-  its explicit Lock/LockJson/UnLock". `Search`, `Count` und `RowIdOfKey` laufen jetzt unter
-  demselben Lock. (Codex)
-- **Der `fRaw`-Deckel deckelte die falsche Kopie.** `fBuf` sammelt jeden Chunk, bis ein LF
-  kommt — eine endlose Zeile ließ ihn unbegrenzt wachsen, und `MaxResponseBytes` ist Opt-in.
-  Eine Zeile über 4 MB gilt jetzt als kaputt. (Codex)
-- **Beide Kürzungen schnitten an der Byte-Grenze** und konnten damit ein UTF-8-Zeichen
-  zerteilen — der Text landet in Exception-Meldungen, Logs und JSON-Fehlerbodies.
-  `Utf8TruncatedLength` schneidet auf der Codepoint-Grenze.
+  its explicit Lock/LockJson/UnLock". `Search`, `Count` and `RowIdOfKey` now run under
+  the same lock. (Codex)
+- **The `fRaw` cap capped the wrong copy.** `fBuf` collects every chunk until an LF
+  arrives — an endless line let it grow without limit, and `MaxResponseBytes` is opt-in.
+  A line over 4 MB is now considered broken. (Codex)
+- **Both truncations cut at the byte boundary** and could thereby split a UTF-8 character
+  — the text ends up in exception messages, logs and JSON error bodies.
+  `Utf8TruncatedLength` cuts at the codepoint boundary.
 
-Was der Review **geprüft und für sauber befunden** hat, mit Belegen: die Balance des neuen
-`try/finally`-Gerüsts auf allen Pfaden, die Reentranz von `TOSLock`, dass keine Referenz auf
-das entfernte `Stream`-Feld übrig ist, dass `_JsonFastFloat` Integers unangetastet lässt
-(nur Werte mit Punkt/Exponent gehen in den double-Zweig), die Initialisierung von
-`moreCalls` auf allen Pfaden, und dass keiner der neuen Tests leer läuft.
+What the review **checked and found clean**, with evidence: the balance of the new
+`try/finally` scaffolding on all paths, the reentrancy of `TOSLock`, that no reference to
+the removed `Stream` field is left, that `_JsonFastFloat` leaves integers untouched
+(only values with a dot/exponent go into the double branch), the initialization of
+`moreCalls` on all paths, and that none of the new tests runs empty.
 
-**Nicht abgedeckt bleibt der Leser-Lock:** der Vectorstore-Test ist rein sequenziell, ein
-Nebenläufigkeitstest wäre hier unzuverlässig. Der Beleg ist mORMots eigene Header-Zusage,
-nicht ein grüner Testlauf.
+**Not covered remains the reader lock:** the vectorstore test is purely sequential, a
+concurrency test would be unreliable here. The evidence is mORMot's own header promise,
+not a green test run.
 
-### Typprüfung der Werkzeug-Argumente (2026-10, MCP **992** grün, FPC und Delphi 13)
+### Type check of the tool arguments (2026-10, MCP **992** green, FPC and Delphi 13)
 
-Seit Runde 5b war `required` erzwungen, die **Typen** des `inputSchema` aber nicht.
-`RecordLoadJson` wandelt bewusst tolerant um — aus `0.5` wurde 0, aus `"5"` die 5, und ein
-`4294967297` lief in einem 32-Bit-Feld zu 1 über. Der Client bekam still ein anderes Ergebnis
-statt eines Fehlers, aus dem ein Modell lernen kann. Jetzt prüft `TMcpToolBase<T>.Execute` jedes
-**gesendete** Argument vor dem Laden (`InvalidArguments` → `TMcpSchemaGenerator.ArgumentTypeError`)
-und weist Abweichungen als `isError` mit Feldnamen und erwartetem Typ ab.
+Since round 5b `required` was enforced, but the **types** of the `inputSchema` were not.
+`RecordLoadJson` converts deliberately tolerantly — `0.5` became 0, `"5"` became 5, and a
+`4294967297` overflowed to 1 in a 32-bit field. The client silently got a different result
+instead of an error from which a model can learn. Now `TMcpToolBase<T>.Execute` checks every
+**sent** argument before loading (`InvalidArguments` → `TMcpSchemaGenerator.ArgumentTypeError`)
+and rejects deviations as `isError` with field names and the expected type.
 
-Der Weg dahin war lehrreich, weil drei Fassungen an mORMots Eigenheiten scheiterten:
+The way there was instructive, because three versions failed on mORMot's peculiarities:
 
-- **Nach Parser-Kennung entscheiden** war falsch: `char` läuft unter `ptByte`/`ptWord`,
-  eigene Serializer behalten ihre Kennung, Enumerationen liest der Loader auch als Zahl,
-  `RawJson` nimmt jedes JSON. **Nach RTTI-Kind** war zu breit: `TTimeLog`/`TUnixTime` sind
-  `Int64`-Aliase mit ISO-Text-Form, und `RegisterCustomSerializerFunction` hinterlässt keine
-  Spur. Was trägt, ist eine **Positivliste nach `TypeInfo`-Identität** — geprüft werden nur
-  die Standardtypen selbst; jeder eigene Typ bleibt Sache des Loaders.
-- **`2.0` als Ganzzahl** stimmt nur, solange der Wert exakt zurückgeschrieben wird: `Execute`
-  serialisiert die Argumente vor dem Laden neu. Currency (bis vier Nachkommastellen) ist
-  exakt; ein Double (`2e9`) kommt in Exponentenform zurück und wird von seinen ersten Ziffern
-  gelesen. Also: Ganzzahl oder ganzzahlige Currency, nie Double. Dasselbe für Currency-Felder,
-  dort zusätzlich im Currency-Bereich — eine größere Ganzzahl liefe beim Skalieren mit 10000 über.
-- **`ShortInt`/`SmallInt`** lädt mORMot vorzeichenlos (`GetCardinal`): `-1` wird 0. Sie
-  bleiben ungeprüft und veröffentlichen keinen Bereich, der etwas anderes verspricht —
-  Upstream-Kandidat für mORMot.
+- **Deciding by parser identifier** was wrong: `char` runs under `ptByte`/`ptWord`,
+  custom serializers keep their identifier, the loader also reads enumerations as numbers,
+  `RawJson` takes any JSON. **By RTTI kind** was too broad: `TTimeLog`/`TUnixTime` are
+  `Int64` aliases with an ISO text form, and `RegisterCustomSerializerFunction` leaves no
+  trace. What holds is a **positive list by `TypeInfo` identity** — only
+  the standard types themselves are checked; every custom type remains the loader's business.
+- **`2.0` as an integer** is only correct as long as the value is written back exactly: `Execute`
+  re-serializes the arguments before loading. Currency (up to four decimal places) is
+  exact; a double (`2e9`) comes back in exponent form and is read from its first digits.
+  So: integer or integral currency, never double. The same for currency fields,
+  there additionally within the currency range — a larger integer would overflow when scaling by 10000.
+- **`ShortInt`/`SmallInt`** are loaded unsigned by mORMot (`GetCardinal`): `-1` becomes 0. They
+  stay unchecked and publish no range that promises anything else —
+  upstream candidate for mORMot.
 
-Unbekannte Argumente bleiben **bewusst toleriert** (unverändert seit Runde 5b). Das Schema
-trägt für Ganzzahlen jetzt `minimum`/`maximum` und für `RawJson` keinen `type` mehr — **nur**
-im Tool-`inputSchema`; der `ChatStructured`-Weg zu LLM-Providern bleibt unverändert, weil deren
-Strict-Modi beides ablehnen und dort nichts erzwungen würde.
+Unknown arguments remain **deliberately tolerated** (unchanged since round 5b). The schema
+now carries `minimum`/`maximum` for integers and no `type` any more for `RawJson` — **only**
+in the tool `inputSchema`; the `ChatStructured` path to LLM providers stays unchanged, because their
+strict modes reject both and nothing would be enforced there.
 
-Gegenproben: Prüfung heraus → 23 Assertions rot; Currency-Zweig heraus → der `2.0`-Fall rot.
-Getestet über den **echten** Parserpfad (`ExecRawArgs`): der alte Test-Helfer `Exec` parst und
-schreibt die Anfrage neu und machte aus `2.0` schon vorher eine `2` — die Behauptung „`2.0` ist
-in Ordnung" galt anfangs nur im Test. Codex hat das in der dritten von vier Runden gefunden,
-der Claude-Review danach den `ChatStructured`-Seiteneffekt und den leergelaufenen
-Loader-Regressionstest.
+Counterproofs: check removed → 23 assertions red; currency branch removed → the `2.0` case red.
+Tested via the **real** parser path (`ExecRawArgs`): the old test helper `Exec` parses and
+rewrites the request and had already turned `2.0` into a `2` — the claim "`2.0` is
+fine" initially held only in the test. Codex found this in the third of four rounds,
+the Claude review afterwards the `ChatStructured` side effect and the emptied-out
+loader regression test.
 
-### Vollständiger Parse der Client-Bodies (2026-10, MCP **1012** grün, FPC und Delphi 13)
+### Complete parse of the client bodies (2026-10, MCP **1012** green, FPC and Delphi 13)
 
-`InitJson` prüft nur, ob der Text mit einem gültigen Wert **beginnt**: `{"jsonrpc":"2.0",…}garbage`
-lief als Request durch, und der Parser hält an einem eingebetteten `#0` an. Neu ist
-`McpInitJsonComplete` (`mormot.ai.mcp`): Nach dem Wert ist nur Leerraum erlaubt. Jedes Steuerzeichen
-außer TAB/LF/CR macht den Text ungültig (RFC 8259); mORMots Parser hält an `#0` an und überspringt
-`#1..#31` wie Leerraum. Bei Misserfolg wird das Dokument geleert, vorher aber initialisiert: Aufrufer
-übergeben meist ein nie initialisiertes lokales Record, und `Clear` liest dessen `VType` (unter Delphi
-`EVariantBadVarTypeError`). Alle Eingänge für Client-Bodies nutzen ihn:
-`ParseRequest` (und damit HTTP, stdio, Legacy-Brücke), `McpValidateRequestHeaders` und der Preflight
-des HTTP-Transports. Ein Host, der den Server als Route einhängt, sollte für seine eigene
-Vorab-Prüfung denselben Helfer nehmen. Sonst läuft ein Body mit Rest dort in die Header-Prüfung und
-bekommt `-32020` statt `-32700` (seit Issue #2 Parse error, vorher `-32600`). Er muss außerdem wie der Transport `PreflightRequest` vor
-`ExecuteRequest` aufrufen und dessen Status senden. Nur so bekommt ein Request ohne Pflicht-`_meta`
-die von der Spec verlangte 400 (`-32602`): Aus der fertigen Antwort ist das nicht abzuleiten, weil
-`-32602` auch für ein unbekanntes Werkzeug steht (200).
+`InitJson` only checks whether the text **begins** with a valid value: `{"jsonrpc":"2.0",…}garbage`
+passed as a request, and the parser stops at an embedded `#0`. New is
+`McpInitJsonComplete` (`mormot.ai.mcp`): after the value only whitespace is allowed. Every control character
+except TAB/LF/CR makes the text invalid (RFC 8259); mORMot's parser stops at `#0` and skips
+`#1..#31` like whitespace. On failure the document is cleared, but initialized beforehand: callers
+usually pass a never-initialized local record, and `Clear` reads its `VType` (under Delphi
+`EVariantBadVarTypeError`). All entry points for client bodies use it:
+`ParseRequest` (and thereby HTTP, stdio, legacy bridge), `McpValidateRequestHeaders` and the preflight
+of the HTTP transport. A host that mounts the server as a route should use the same helper for its own
+pre-check. Otherwise a body with trailing garbage runs into the header check there and
+gets `-32020` instead of `-32700` (since issue #2 parse error, before that `-32600`). It must also, like the transport, call `PreflightRequest` before
+`ExecuteRequest` and send its status. Only that way does a request without the mandatory `_meta` get
+the 400 (`-32602`) demanded by the spec: it cannot be derived from the finished response, because
+`-32602` also stands for an unknown tool (200).
 
-`McpHttpStatus` ordnet jetzt auch `-32600`/`-32700` HTTP 400 zu. Die Spec legt dafür keinen Status
-fest, aber der Preflight des eigenen Transports antwortet ohnehin mit 400. Eine eingehängte Route
-kennt nur die fertige Antwort und bekam bisher 200. Auch im Transport war es uneinheitlich: Der
-Body `{` bekam 200, ein Array-Body 400.
+`McpHttpStatus` now also maps `-32600`/`-32700` to HTTP 400. The spec fixes no status for this,
+but the preflight of our own transport answers with 400 anyway. A mounted route
+knows only the finished response and got 200 so far. It was inconsistent in the transport too: the
+body `{` got 200, an array body 400.
 
-### Befunde aus Issue #2 (externe Integration, 2026-11-02)
+### Findings from issue #2 (external integration, 2026-11-02)
 
-Ein Integrator hat `mormot.ai.mcp` (Stand 119518f) als Route in einer eigenen
-mORMot2-Anwendung betrieben und unter FPC-heaptrc gemessen. Alle fünf Befunde
-stimmten:
+An integrator ran `mormot.ai.mcp` (state 119518f) as a route in an own
+mORMot2 application and measured under FPC heaptrc. All five findings
+were correct:
 
-- **Leck in `TMcpSchemaGenerator.GenerateSchema`**: `propSchema` wurde je Feld
-  neu mit `InitObject` belegt, ohne vorher freigegeben zu werden. `Init*` setzt
-  `VName`/`VValue` auf nil, ohne sie freizugeben. Das passierte bei jedem
-  `tools/list`, `tools/call` und jeder Header-Prüfung eines typisierten Tools.
-  Jetzt steht `Clear` **nach** dem `AddValue`. Der im Issue vorgeschlagene
-  Platz **vor** dem `InitObject` wäre unter Delphi im ersten Durchlauf
-  gekracht: `Clear` auf einem nie initialisierten lokalen Record liest
-  Stack-Müll als `VType`.
-- **Dasselbe Muster in `ProtectedResourceMetadata`**: `arr` wurde für drei Arrays
-  wiederverwendet. Jetzt folgt jedem `AddValue` ein `Clear`. Ein Scan aller
-  `src`-Units fand keine weitere Stelle.
-- heaptrc über `mcp.tests` (FPC 3.2.4, aarch64-linux): vorher 907
-  unfreigegebene Blöcke, 894 davon über `GenerateSchema`; nachher 7, keiner
-  mehr über eine der beiden Routinen. Die 7 stammten aus Tests, die
-  `RegisterTool(TFoo.Create(…))` absichtlich mit einem doppelten Namen
-  aufrufen: Ein frisch erzeugtes Objekt an einem `const`-Interface-Parameter
-  bekommt nie einen Referenzzähler, und wenn die Registrierung warf, gab es
-  niemand frei. Seither nehmen `RegisterTool`/`RegisterResource`/
-  `RegisterPrompt`/`RegisterResourceTemplate` ihr Interface **ohne** `const`,
-  entgegen dem sonstigen mORMot-Stil, und geben ein abgelehntes Objekt beim
-  Werfen frei. Test: `RefusedRegistrationReleasesObject`. heaptrc meldet jetzt
-  0 unfreigegebene Blöcke.
-- **`FinalizeHookResponse`** liest die Hook-Antwort jetzt mit `JSON_FAST_FLOAT`
-  ein. Mit `JSON_FAST` ging `0.0809461` als String hinaus, entgegen dem
-  `outputSchema` des Tools.
-- **Envelope-Prüfung**: `ParseRequestEx` liefert `TMcpRequestParse` und
-  unterscheidet „kein JSON“ (`-32700`) von „JSON, aber kein Request“ (`-32600`).
-  `ParseRequest` bleibt als boolesche Hülle erhalten. Eine `id` muss ein String
-  oder eine ganze Zahl sein (`McpIsValidRequestId`). Eine Notification hat
-  **kein** `id`-Member; `"id": null` wird mit `-32600` beantwortet und nicht mehr
-  mit 202 verworfen. Eine Objekt-`id` wird abgelehnt und nicht mehr als `id` der
-  Antwort zurückgeschickt. `1.0` und `1e3` zählen nicht als ganze Zahl: Sie
-  kommen als Double an, und ein Echo als `1` bzw. `1000` könnte der Client
-  seinem Request nicht mehr zuordnen. Der Streamable-HTTP-Transport prüft
-  dasselbe in seiner eigenen Vorab-Prüfung, vor der Header-Prüfung. Dafür
-  parst er jetzt ebenfalls mit `JSON_FAST_FLOAT`: Mit `JSON_FAST` kam
-  `"id": 1e3` als String `"1e3"` an und rutschte durch die Typprüfung.
-- Ein gültiger JSON-Skalar (`42`, `"text"`) ist `-32600`, nicht `-32700`:
-  `InitJsonInPlace` baut nur Objekte und Arrays, sein Scheitern beweist also kein
-  ungültiges JSON. Die Unterscheidung trifft `McpJsonFailureCode`, den Core und
-  Transport gemeinsam nutzen. Bekannte Grenze: mORMots `IsValidJson` prüft
-  Zahlen und Escapes nur grob, deshalb bekommt ein Body wie `1e` oder `"\q"`
-  `-32600` statt `-32700`. Beides ist HTTP 400 und wird nicht ausgeführt; ein
-  eigener Grammatik-Validator nur für den genaueren Code lohnt nicht.
-- **`"id": ""` ist ein Request.** Ob ein Request eine Notification ist, entscheidet
-  jetzt, ob das `id`-Member vorhanden ist (`GetValueIndex`, im Core
-  `VarIsEmptyOrNull` auf dem Ergebnis von `ParseRequestEx`). `VarIsVoid` hielt den
-  leeren String für „keine id“, und der Request blieb unbeantwortet (HTTP 202).
-  Das betraf `Preflight`, `ExecuteRequest`, den Transport, die Legacy-Brücke und
-  `McpValidateRequestHeaders`. Der Fehler bestand schon vor Issue #2.
-- **`AdvertiseListNotifications`** (Processor, Default `true`): siehe den
-  Abschnitt zu `subscriptions/listen`.
+- **Leak in `TMcpSchemaGenerator.GenerateSchema`**: `propSchema` was assigned
+  anew with `InitObject` per field without being freed beforehand. `Init*` sets
+  `VName`/`VValue` to nil without freeing them. This happened on every
+  `tools/list`, `tools/call` and every header check of a typed tool.
+  Now `Clear` stands **after** the `AddValue`. The place proposed in the issue,
+  **before** the `InitObject`, would have crashed under Delphi on the first pass:
+  `Clear` on a never-initialized local record reads
+  stack garbage as `VType`.
+- **The same pattern in `ProtectedResourceMetadata`**: `arr` was reused for three arrays.
+  Now every `AddValue` is followed by a `Clear`. A scan of all
+  `src` units found no further spot.
+- heaptrc over `mcp.tests` (FPC 3.2.4, aarch64-linux): before 907
+  unfreed blocks, 894 of them via `GenerateSchema`; after 7, none
+  any more via one of the two routines. The 7 came from tests that
+  call `RegisterTool(TFoo.Create(…))` deliberately with a duplicate name:
+  a freshly created object at a `const` interface parameter
+  never gets a reference count, and when the registration threw, nobody freed it.
+  Since then `RegisterTool`/`RegisterResource`/
+  `RegisterPrompt`/`RegisterResourceTemplate` take their interface **without** `const`,
+  contrary to the usual mORMot style, and free a rejected object when
+  throwing. Test: `RefusedRegistrationReleasesObject`. heaptrc now reports
+  0 unfreed blocks.
+- **`FinalizeHookResponse`** now reads in the hook response with `JSON_FAST_FLOAT`.
+  With `JSON_FAST`, `0.0809461` went out as a string, contrary to the
+  `outputSchema` of the tool.
+- **Envelope check**: `ParseRequestEx` returns `TMcpRequestParse` and
+  distinguishes “no JSON” (`-32700`) from “JSON, but not a request” (`-32600`).
+  `ParseRequest` is kept as a boolean wrapper. An `id` must be a string
+  or an integer (`McpIsValidRequestId`). A notification has
+  **no** `id` member; `"id": null` is answered with `-32600` and no longer
+  dropped with 202. An object `id` is rejected and no longer sent back as the `id` of the
+  response. `1.0` and `1e3` do not count as an integer: they
+  arrive as a double, and an echo as `1` or `1000` could no longer be matched by the client
+  to its request. The Streamable HTTP transport checks
+  the same in its own pre-check, before the header check. For that it
+  now also parses with `JSON_FAST_FLOAT`: with `JSON_FAST`,
+  `"id": 1e3` arrived as the string `"1e3"` and slipped through the type check.
+- A valid JSON scalar (`42`, `"text"`) is `-32600`, not `-32700`:
+  `InitJsonInPlace` builds only objects and arrays, so its failure alone does
+  not prove the JSON invalid. The distinction is made by `McpJsonFailureCode`, which core and
+  transport share. Known limit: mORMot's `IsValidJson` checks
+  numbers and escapes only roughly, so a body like `1e` or `"\q"` gets
+  `-32600` instead of `-32700`. Both are HTTP 400 and are not executed; a
+  grammar validator of our own just for the more precise code is not worth it.
+- **`"id": ""` is a request.** Whether a request is a notification is now decided by
+  whether the `id` member is present (`GetValueIndex`, in the core
+  `VarIsEmptyOrNull` on the result of `ParseRequestEx`). `VarIsVoid` took the
+  empty string for “no id”, and the request stayed unanswered (HTTP 202).
+  This affected `Preflight`, `ExecuteRequest`, the transport, the legacy bridge and
+  `McpValidateRequestHeaders`. The error existed before issue #2.
+- **`AdvertiseListNotifications`** (processor, default `true`): see the
+  section on `subscriptions/listen`.
 
-### Beiträge aus PR #3 und #4 (flydev, 2026-11-05)
+### Contributions from PR #3 and #4 (flydev, 2026-11-05)
 
-- **Header ohne Trenner (PR #3)**: `SetOutCustomHeader` ist nur ein
-  `AppendLine` und setzt keinen Trenner. Fünf Aufrufe übergaben Name und Wert
-  als zwei Argumente, gesendet wurden also `WWW-AuthenticateBearer …` und
-  `Access-Control-Allow-Origin*`. Ein Client fand den RFC-6750-Challenge
-  damit nie und kam nicht an die `resource_metadata`-URL, die
-  OAuth-Discovery scheiterte beim ersten Kontakt. Der alte Test suchte nur
-  nach Teilstrings, die auch in der verklebten Zeile stehen. Jetzt sucht er
-  den Header über `FindNameValue` beim Namen, auch für `TMcpHttpTransport`
+- **Header without separator (PR #3)**: `SetOutCustomHeader` is only an
+  `AppendLine` and sets no separator. Five calls passed name and value
+  as two arguments, so what was sent was `WWW-AuthenticateBearer …` and
+  `Access-Control-Allow-Origin*`. A client thereby never found the RFC 6750 challenge
+  and did not get to the `resource_metadata` URL, so
+  OAuth discovery failed at first contact. The old test only searched
+  for substrings that are also present in the glued-together line. Now it looks for
+  the header via `FindNameValue` by name, also for `TMcpHttpTransport`
   (`HttpTransportAuthHeaders`).
-- **`MaximumAllowedContentLength` (PR #4)**, Default 0 (kein Deckel): `Start`
-  gibt den Wert an den `THttpAsyncServer` weiter. Ein zu großer Body wird
-  dann mit 413 abgewiesen, noch bevor er gelesen wird. Ein Body mit
-  `Content-Length` scheitert schon am Header, ein chunked Body, sobald er
-  über den Deckel wächst (`ContentMaxSize`). Beides passiert vor der
-  Bearer-Prüfung, die erst nach dem Lesen des Bodys läuft. Nachgearbeitet:
-  - Die Property sitzt in `TMcpTransportBase` und gilt damit auch für
-    `TMcpHttpTransport`, im PR stand sie nur am Streamable-Transport.
-  - **Chunked Bodys umgingen den Deckel** (Codex-Review, fünf Runden):
-    `THttpAsyncServer` verglich `MaximumAllowedContentLength` nur mit dem
-    `Content-Length`-Header. `ContentMaxSize`, die laufende Summe für
-    chunked Bodys, setzte mORMot nur, wenn `OnBodyDownload` einen Stream
-    lieferte. Im Speicher gepuffert wuchs ein chunked Body bis zum
-    1-GB-Default, bei jeder Methode und auch bei Upgrade-Requests. Behoben
-    ist das upstream in synopse/mORMot2#724: `ContentMaxSize` gilt jetzt bei
-    jedem Request.
-    Bis dahin lief eine Umgehung in landrixai: `BoundChunkedBody` als
-    `OnBodyDownload`, `RefuseUnboundedUpgrade` als `OnBeforeBody`,
-    `ReadRequestBody` für den Stream-Body. Mit dem Synopse2-Stand
-    `1b8bdad5b` ist sie entfernt; `ApplyBodyLimit` setzt nur noch den Wert.
-    Unterwegs gefunden und upstream gemeldet:
-    - Keep-alive-Requests verloren die Request-Optionen
-      (synopse/mORMot2#725, gemergt).
-    - Eine Header- oder Chunk-Zeile ohne CR wuchs im `THttpAsyncServer`
-      unbegrenzt (synopse/mORMot2#726, gemergt). Der Socket-Server ist davon
-      nicht betroffen, er deckelt Zeilen per `SockRecvLn` bei 16 KB.
+- **`MaximumAllowedContentLength` (PR #4)**, default 0 (no cap): `Start`
+  passes the value on to the `THttpAsyncServer`. An oversized body is then
+  rejected with 413, even before it is read. A body with
+  `Content-Length` already fails at the header, a chunked body as soon as it grows
+  beyond the cap (`ContentMaxSize`). Both happen before the
+  bearer check, which only runs after the body is read. Reworked:
+  - The property sits in `TMcpTransportBase` and thereby also applies to
+    `TMcpHttpTransport`, in the PR it was only on the Streamable transport.
+  - **Chunked bodies bypassed the cap** (Codex review, five rounds):
+    `THttpAsyncServer` compared `MaximumAllowedContentLength` only with the
+    `Content-Length` header. `ContentMaxSize`, the running total for
+    chunked bodies, was set by mORMot only if `OnBodyDownload` supplied a stream.
+    Buffered in memory, a chunked body grew up to the
+    1 GB default, for every method and also for upgrade requests. This is fixed
+    upstream in synopse/mORMot2#724: `ContentMaxSize` now applies to
+    every request.
+    Until then a workaround ran in landrixai: `BoundChunkedBody` as
+    `OnBodyDownload`, `RefuseUnboundedUpgrade` as `OnBeforeBody`,
+    `ReadRequestBody` for the stream body. With the Synopse2 state
+    `1b8bdad5b` it is removed; `ApplyBodyLimit` now only sets the value.
+    Found along the way and reported upstream:
+    - Keep-alive requests lost the request options
+      (synopse/mORMot2#725, merged).
+    - A header or chunk line without CR grew without limit in the `THttpAsyncServer`
+      (synopse/mORMot2#726, merged). The socket server is not
+      affected, it caps lines via `SockRecvLn` at 16 KB.
     Tests: `HttpTransportRefusesOversizedBody` (POST, OPTIONS, GET,
-    Upgrade, zweiter Request einer Keep-alive-Verbindung, kleiner chunked
-    Body wird bedient; ohne Deckel bleibt chunked wie bisher) und
-    `OversizedBodyRefusedBeforeReading` (auch über den SSE-Pfad). Gegen den
-    mORMot-Stand vor #724 schlagen 8 Assertions fehl.
-- **`OnStreamAuthorized` + `StreamCheckIntervalMs` (PR #4)**: Eine offene
-  Listen-Subscription fragt den Host höchstens einmal pro Intervall
-  (Default 1000 ms), ob der Aufrufer noch berechtigt ist, etwa wenn sein
-  API-Key widerrufen wurde. Bei `false` endet sie über `sub.Cancel` wie bei
-  einem abgelaufenen Token. Nachgearbeitet:
-  - Der Callback ist fremder Code. Wirft er, würde die Exception in `OnRead`
-    entkommen und den Worker mitten im Stream abreißen. Sie wird deshalb
-    gefangen und zählt als `false`.
-  - Ablauf- und Callback-Prüfung (`StreamAuthorizationEnded`) stehen jetzt
-    **vor** dem Drain. Hinter dem Drain lief die Prüfung bei stetigem
-    Notification-Fluss nie, denn ein nicht-leerer Drain springt mit
-    `continue` zurück. Außerdem bekäme ein Aufrufer ohne Berechtigung noch
-    die Warteschlange zugestellt. Die Lebensdauergrenze bleibt hinter dem
-    Drain, sie ist keine Berechtigungsfrage.
-  - Für die Verhungern-Lücke gibt es keinen eigenen Test: Er bräuchte einen
-    Producer, der schneller feuert, als die Schleife schreibt, und wäre damit
-    zeitabhängig. Getestet sind der werfende Callback
-    (`SubscriptionStreamEndsWhenAuthorizationCheckRaises`) und der Deckel am
-    einfachen HTTP-Transport (`HttpTransportRefusesOversizedBody`). Beide
-    Tests schlagen fehl, wenn der jeweilige Fix fehlt.
+    upgrade, second request of a keep-alive connection, a small chunked
+    body is served; without a cap chunked stays as before) and
+    `OversizedBodyRefusedBeforeReading` (also via the SSE path). Against the
+    mORMot state before #724, 8 assertions fail.
+- **`OnStreamAuthorized` + `StreamCheckIntervalMs` (PR #4)**: an open
+  listen subscription asks the host at most once per interval
+  (default 1000 ms) whether the caller is still authorized, for example if their
+  API key was revoked. On `false` it ends via `sub.Cancel`, like
+  an expired token. Reworked:
+  - The callback is foreign code. If it throws, the exception would escape into `OnRead`
+    and tear down the worker in the middle of the stream. It is therefore
+    caught and counts as `false`.
+  - The expiry and callback check (`StreamAuthorizationEnded`) now stand
+    **before** the drain. Behind the drain the check never ran with a steady
+    notification flow, because a non-empty drain jumps back with
+    `continue`. In addition, a caller without authorization would still
+    get the queue delivered. The lifetime limit stays behind the
+    drain, it is not a question of authorization.
+  - There is no separate test for the starvation gap: it would need a
+    producer that fires faster than the loop writes, and would thereby be
+    time-dependent. Tested are the throwing callback
+    (`SubscriptionStreamEndsWhenAuthorizationCheckRaises`) and the cap on the
+    plain HTTP transport (`HttpTransportRefusesOversizedBody`). Both
+    tests fail if the respective fix is missing.
 
-## Lizenz / Veröffentlichung
+## License / publication
 
-> **Überholt (2026-07-29):** Ein Synopse-PR ist **nicht** mehr das Ziel — LandrixAI
-> wird eine **eigenständige FPC-only-Extension** in eigenem Repo. Begründung und Plan:
-> [CONCEPT.md §1 / §7](CONCEPT.md). Dieses Dokument ist ein historisches Bau-Log;
-> maßgeblich ist CONCEPT.md.
+> **Obsolete (2026-07-29):** a Synopse PR is **no longer** the goal — LandrixAI
+> becomes a **standalone FPC-only extension** in its own repo. Reasoning and plan:
+> [CONCEPT.md §1 / §7](CONCEPT.md). This document is a historical build log;
+> CONCEPT.md is authoritative.
 >
-> **Überholt:** „FPC-only" gilt nicht mehr. Seit 2026-09-10 baut die Extension auch mit
-> Delphi 13, seit 2026-10-14 mit Delphi 7 bis 13 (`scripts/run-delphi-tests.ps1`,
-> `scripts/run-delphi7-tests.ps1`), maßgeblich ist [CONCEPT.md §1](CONCEPT.md). Die
-> Einträge in diesem Log, die „FPC-only" nennen (z. B. „Delphi-Artefakte entfernt"),
-> sind Stand ihres Datums.
+> **Obsolete:** "FPC-only" no longer applies. Since 2026-09-10 the extension also builds with
+> Delphi 13, since 2026-10-14 with Delphi 7 to 13 (`scripts/run-delphi-tests.ps1`,
+> `scripts/run-delphi7-tests.ps1`), authoritative is [CONCEPT.md §1](CONCEPT.md). The
+> entries in this log that mention "FPC-only" (e.g. "Delphi artifacts removed"),
+> are as of their date.
 
-Lizenz bleibt die mORMot-Drei-Lizenz (MPL 1.1 / GPL 2.0 / LGPL 2.1) — die adoptierten
-MCP-Units verlangen es. Namespace `mormot.ai.*` bleibt, ist aber bei
-[flydev](https://github.com/flydev-fr/mormot.ai) ebenfalls belegt → im Zuge der
-Vollintegration (CONCEPT §4) mit ihm abstimmen.
+The license remains the mORMot triple license (MPL 1.1 / GPL 2.0 / LGPL 2.1) — the adopted
+MCP units require it. The namespace `mormot.ai.*` stays, but is also taken at
+[flydev](https://github.com/flydev-fr/mormot.ai) → to be coordinated with him in the course of
+the full integration (CONCEPT §4).

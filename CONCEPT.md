@@ -61,12 +61,14 @@ published as a **standalone extension in its own repository**.
   - **Docs**: `///` before public symbols, details as a `// - …` list,
     comments in English.
 
-  **Documentation language** (decision 2026-10-19): it follows its readers. Everything
-  users and contributors read is English: `README.md`, `SECURITY.md`, `CONCEPT.md`,
-  `CHANGELOG.md`, the READMEs under `tests/data` and `tools`. The working documents for the maintainers and
-  their agents stay German: `docs/native-inference.md`, `docs/backlog.md`,
-  `docs/native-embeddings.md`, `docs/distributed-execution.md`, `docs/ideas.md` and
-  `DESIGN.md` (mostly a log of review rounds). Code comments are English.
+  **Documentation language** (decision 2026-12-05, replacing the split of 2026-10-19):
+  everything in this repository is English - `README.md`, `SECURITY.md`, `CONCEPT.md`,
+  `DESIGN.md`, `CHANGELOG.md`, the reports under `docs/` (`native-inference.md`,
+  `native-embeddings.md`, `distributed-execution.md`, `ideas.md`), the READMEs under
+  `tests/data` and `tools`, script and code comments. New text is written in English.
+  The one exception is `docs/backlog.md`, the maintainers' working list, which stays
+  German; finished items move to the English `CHANGELOG.md`. German test data (corpus
+  texts, prompts) stays as it is.
 
   **Stricter than mORMot2** (landrixai decisions, because of Delphi 7 and readability):
   - **Non-generic core**: no generics in the library, except as an optional
@@ -116,7 +118,7 @@ published as a **standalone extension in its own repository**.
 > (flydev pgvector) as well as with LGPL-2.1 + linking exception. **Decided
 > (2026-10-14):** the triple license applies for good to the whole repo, including the
 > native inference engine; `LICENSE` is worded accordingly. Ported third-party code
-> comes only from MIT sources ([docs/native-inference.md](docs/native-inference.md#vorlagen-und-lizenzen)).
+> comes only from MIT sources ([docs/native-inference.md](docs/native-inference.md#templates-and-licences)).
 
 ## 2. Layer model (the core rule)
 
@@ -502,7 +504,7 @@ to choose (`mormot.ai` is taken by flydev) — e.g. `landrix/mormot-ai-ext`.
 
 Everything below is **built + review-hardened + green**; current numbers per platform (as of
 2026-10-14: MCP 1012; LLM 647–659 depending on platform and vec0 test) in
-[docs/native-inference.md](docs/native-inference.md#plattformen-und-tests). Streaming/tool loop/RAG/vision also
+[docs/native-inference.md](docs/native-inference.md#platforms-and-tests). Streaming/tool loop/RAG/vision also
 verified **live** (OpenAI/Ollama/Anthropic). Build-up history: [DESIGN.md](DESIGN.md).
 
 - **LLM client**: `mormot.ai.llm` (OpenAI wire = lingua franca, covers OpenAI/LiteLLM/
@@ -624,7 +626,7 @@ roadmap — DESIGN.md points here.
    otherwise skipped). Open: a TLembedEmbedder real test + RAG atomic rollback (they need the
    lembed runtime, see item 4).
 9. **Platform range like mORMot2** (2026-10-14, findings in
-   [docs/native-inference.md](docs/native-inference.md#plattformen-und-tests)):
+   [docs/native-inference.md](docs/native-inference.md#platforms-and-tests)):
    - **Delphi 7** (Win32) ✓ **done 2026-10-14**: all 22 units, MCP and LLM suite
      green (`scripts/run-delphi7-tests.ps1`). MCP registries on `TSynDictionary`,
      typed tools on `TMcpRecordTool` (`TMcpToolBase<T>` stays as a wrapper under

@@ -1,553 +1,553 @@
-# Native Embeddings + Vektorsuche in Pascal — Analyse
+# Native embeddings + vector search in Pascal — analysis
 
-> **Status (2026-10-13):** Plan entschieden und in Umsetzung. **Gebaut + gemessen:**
-> Schritt 1 (Referenzvertrag, Testkorpus, Basis-Metriken) und Schritt 2a (nativer Store,
-> exakte Suche) — siehe „Plan mit Prüfpunkten". **Noch Schätzung:** alles zu den
-> späteren Stufen (int8/IVF, nativer Encoder), insbesondere Aufwand und Performance.
-> Ziel: die C-Abhängigkeiten `vec0` (sqlite-vec) und `lembed0` + `libllama`/`ggml`
-> (sqlite-lembed) durch nativen Pascal-Code ersetzen — kein `load_extension`, keine
-> Arch-Bundles je Plattform. Entstanden aus einer Design-Diskussion (Claude + Codex),
-> gegen den echten Code geprüft; die Umsetzung ist mit Codex und Claude Fable reviewt.
+> **Status (2026-10-13):** Plan decided and being implemented. **Built + measured:**
+> step 1 (reference contract, test corpus, baseline metrics) and step 2a (native store,
+> exact search) — see "Plan with checkpoints". **Still an estimate:** everything about the
+> later stages (int8/IVF, native encoder), in particular effort and performance.
+> Goal: replace the C dependencies `vec0` (sqlite-vec) and `lembed0` + `libllama`/`ggml`
+> (sqlite-lembed) with native Pascal code — no `load_extension`, no
+> per-platform arch bundles. It came out of a design discussion (Claude + Codex),
+> checked against the real code; the implementation is reviewed with Codex and Claude Fable.
 >
-> Geprüfte Stände: dieses Repo, mORMot2 (Submodul), neural-api `b172061`
-> (2026-10-11), Modelldatei `vendor/models/bge-m3-q8_0.gguf`.
-> Einordnung in die Gesamtstrategie: [CONCEPT.md §3/§5](../CONCEPT.md).
+> Versions checked: this repo, mORMot2 (submodule), neural-api `b172061`
+> (2026-10-11), model file `vendor/models/bge-m3-q8_0.gguf`.
+> Classification in the overall strategy: [CONCEPT.md §3/§5](../CONCEPT.md).
 >
-> **Nachtrag 2026-10-14:** Teil B geht in den Plan für eine **eigene Inferenz-Engine** über
-> ([native-inference.md](native-inference.md)). Option D wird dort zu Phase 1; die Schritte
-> 3–6 unten heißen dort Phasen 1a–1c. neural-api wird nicht weiter verfolgt (#225
-> geschlossen). Teil B bleibt hier als Analyse stehen.
+> **Addendum 2026-10-14:** Part B turns into the plan for an **own inference engine**
+> ([native-inference.md](native-inference.md)). Option D becomes phase 1 there; steps
+> 3–6 below are called phases 1a–1c there. neural-api is no longer pursued (#225
+> closed). Part B stays here as an analysis.
 
-## Kurzfassung
+## Summary
 
-Die Ablösung zerfällt in **zwei unabhängige Teile mit sehr unterschiedlichem Risiko**:
+The replacement splits into **two independent parts with very different risk**:
 
-| Teil | ersetzt | Aufwand | Risiko |
+| Part | replaces | Effort | Risk |
 |---|---|---|---|
-| **A. Nativer Vektor-Store** | `vec0` | ~1 Woche | gering |
-| **B. Nativer Embedder** | `lembed0` + `libllama`/`ggml` | mehrere Wochen | hoch (Tokenizer, Numerik, Performance) |
+| **A. Native vector store** | `vec0` | ~1 week | low |
+| **B. Native embedder** | `lembed0` + `libllama`/`ggml` | several weeks | high (tokenizer, numerics, performance) |
 
-Teil A lohnt sich unabhängig davon, wie B ausgeht. Für B ist **neural-api kein
-fertiger Weg für unser Modell** (bge-m3). Seit 2026-10-14 gilt: eine eigene Engine für
-Embeddings **und** generative Inferenz, siehe [native-inference.md](native-inference.md).
+Part A is worthwhile regardless of how B turns out. For B, **neural-api is not a
+ready-made route for our model** (bge-m3). Since 2026-10-14: an own engine for
+embeddings **and** generative inference, see [native-inference.md](native-inference.md).
 
 ---
 
-## Teil A — Vektorsuche nativ (vec0 ersetzen)
+## Part A — native vector search (replacing vec0)
 
-### Ausgangslage
+### Starting point
 
-- `TVec0Store` (`src/mormot.ai.vectorstore.sqlitevec.pas`) lädt `vec0` per
-  `load_extension`, Tabelle `vec_documents USING vec0(embedding float[N])`, KNN über
+- `TVec0Store` (`src/mormot.ai.vectorstore.sqlitevec.pas`) loads `vec0` via
+  `load_extension`, table `vec_documents USING vec0(embedding float[N])`, KNN via
   `WHERE embedding MATCH ? AND k = ?`.
-- Das Schema nennt **keine Metrik** → vec0 rechnet mit **L2** (Default). Wichtig für
-  die Parität: Cosine ändert Distanzwerte und bei nicht normierten Vektoren auch das
-  Ranking. Bei Einheitsvektoren ist das Ranking gleich, die Distanzwerte nicht.
-- mORMot bindet `sqlite3.create_function_v2` und `create_module_v2` — auch in der
-  **statischen** SQLite (`mormot.db.raw.sqlite3.static.pas`). Eigene SQL-Funktionen
-  und Virtual Tables in Pascal sind also ohne C möglich.
-- mORMot hat **kein** SIMD-Skalarprodukt für `single`-Vektoren.
+- The schema names **no metric** → vec0 computes with **L2** (default). Important for
+  parity: cosine changes distance values and, for non-normalized vectors, the
+  ranking too. For unit vectors the ranking is the same, the distance values are not.
+- mORMot binds `sqlite3.create_function_v2` and `create_module_v2` — also in the
+  **static** SQLite (`mormot.db.raw.sqlite3.static.pas`). Own SQL functions
+  and virtual tables in Pascal are therefore possible without C.
+- mORMot has **no** SIMD dot product for `single` vectors.
 
-### Mengengerüst (Stand 2026-10-13, vom Nutzer genannt)
+### Quantity structure (state 2026-10-13, given by the user)
 
-Größte reale SQLite-DB: **2 Mio Artikel**. Alternativ ein Index über Vorgänge mit
-Positionen: **30 000 Dokumente in 14 Jahren** mit je 10–100 (teils mehr) Positionen,
-also grob 1,5 Mio Positionen (~107k/Jahr); in weiteren 10 Jahren linear ~2,6 Mio.
+Largest real SQLite DB: **2 million articles**. Alternatively an index over transactions with
+items: **30,000 documents in 14 years** with 10–100 (sometimes more) items each,
+so roughly 1.5 million items (~107k/year); in another 10 years linearly ~2.6 million.
 
-| Bestand (bge-m3, 1024 dim) | Vektoren | float32 | int8 | 1-bit |
+| Holdings (bge-m3, 1024 dim) | Vectors | float32 | int8 | 1-bit |
 |---|---|---|---|---|
-| Artikel (größte DB) | 2 Mio | 7,6 GiB | 1,9 GiB | 244 MiB |
-| Positionen heute | ~1,5 Mio | 5,7 GiB | 1,4 GiB | 183 MiB |
-| Positionen in 10 Jahren | ~2,6 Mio | 9,9 GiB | 2,5 GiB | 317 MiB |
-| Artikel + Positionen | ~4,6 Mio | ~17,5 GiB | ~4,4 GiB | ~560 MiB |
+| Articles (largest DB) | 2 million | 7.6 GiB | 1.9 GiB | 244 MiB |
+| Items today | ~1.5 million | 5.7 GiB | 1.4 GiB | 183 MiB |
+| Items in 10 years | ~2.6 million | 9.9 GiB | 2.5 GiB | 317 MiB |
+| Articles + items | ~4.6 million | ~17.5 GiB | ~4.4 GiB | ~560 MiB |
 
-Folgerungen:
-- **Brute-Force mit float32 im RAM scheidet aus.** Ein exakter Scan über 2 Mio × 1024 sind
-  ~2 Mrd. Multiplikationen und ~2 GB Speicherlesen je Abfrage (auch int8) — grob
-  ≥ 100 ms pro Abfrage und Kern (**Schätzung, ungemessen**); mit vier Workern zu langsam.
-- **Quantisierung + Nachbewertung gehören in v1** (umgesetzt in 2b als 1-Bit-Index), ein
-  **ANN-Index (IVF) nur bei Bedarf** (2c).
-- **Artikel und Positionen sind getrennte Stores** (Nutzer, 2026-10-13: Positionen sind
-  i. d. R. keine Artikelkopien und sollen nicht zusammengelegt werden) — je eigener
-  Indexvertrag, kein Dedup über Bestände hinweg. Innerhalb eines Stores optional nur ein
-  Embedding-Cache für **wortgleiche** Texte (gleicher Text = gleicher Vektor), kein
-  semantisches Zusammenführen.
-- **Vorfilter + hybride Suche**: Vorgänge sucht man fast immer eingeschränkt (Kunde,
-  Projekt, Zeitraum, Warengruppe) — Filter vor dem Vektorvergleich verkleinern die Menge
-  um Größenordnungen. Für Artikelnummern/EAN/Maße ist FTS5 ohnehin besser; robust ist
-  **FTS5 + Vektor, zusammengeführt per Reciprocal Rank Fusion**.
-- **Engpass ist die Embedding-Erzeugung, nicht die Suche**: bge-m3 hat 568 Mio Parameter;
-  bei angenommenen 50 Texten/s dauert die Erstindizierung von 2 Mio Artikeln ~11 h, bei
-  200/s ~3 h (**Durchsatz ungemessen**, Gate 5). Deshalb ein **kleineres Modell** mit auf
-  den Prüfstand (z. B. multilingual-e5-small, 384 dim: Vektoren ⅓ so groß, Inferenz grob
-  5× schneller — Qualität bei kurzen deutschen Artikeltexten am Testkorpus entscheiden).
-  Erstindizierung als fortsetzbarer Hintergrund-Job, nie im Request-Handler.
+Consequences:
+- **Brute force with float32 in RAM is ruled out.** An exact scan over 2 million × 1024 is
+  ~2 billion multiplications and ~2 GB of memory reads per query (int8 too) — roughly
+  ≥ 100 ms per query and core (**estimate, unmeasured**); too slow with four workers.
+- **Quantization + rescoring belong in v1** (implemented in 2b as a 1-bit index), an
+  **ANN index (IVF) only if needed** (2c).
+- **Articles and items are separate stores** (user, 2026-10-13: items are
+  usually not copies of articles and are not to be merged) — each with its own
+  index contract, no dedup across holdings. Within a store, optionally only an
+  embedding cache for **word-identical** texts (same text = same vector), no
+  semantic merging.
+- **Prefilter + hybrid search**: transactions are almost always searched in a restricted way (customer,
+  project, period, product group) — filters before the vector comparison shrink the set
+  by orders of magnitude. For article numbers/EAN/dimensions FTS5 is better anyway; robust is
+  **FTS5 + vector, merged by reciprocal rank fusion**.
+- **The bottleneck is embedding generation, not search**: bge-m3 has 568 million parameters;
+  at an assumed 50 texts/s the initial indexing of 2 million articles takes ~11 h, at
+  200/s ~3 h (**throughput unmeasured**, gate 5). Hence a **smaller model** is also to be
+  put to the test (e.g. multilingual-e5-small, 384 dim: vectors ⅓ the size, inference roughly
+  5× faster — decide quality on short German article texts with the test corpus).
+  Initial indexing as a resumable background job, never in the request handler.
 
-**Präzisierung durch den Nutzer (2026-10-13):**
-- **Was eingebettet wird**: zunächst nur die **Texte** von Artikeln bzw. Positionen.
-  Zweck ist **Analyse** über aktuelle Positionen („was wurde genommen, was gesucht"),
-  nicht nur Suche. Folgen:
-  - **Fachfilter sind Pflicht** (Zeitraum, Kunde, Vorgangsart …): `IVectorStore.Search`
-    braucht eine Filter-Erweiterung (erlaubte ID-Menge oder SQL-Join auf eine Fachtabelle),
-    Filter **vor** Top-k.
-  - **Clustering fällt mit IVF ab**: die k-Means-Zentroiden sind zugleich Themencluster
-    (z. B. „welche Positionsgruppen 2025 häufiger als 2024") — ein weiterer Grund für IVF.
-  - Für Analyseläufe ist ein exakter Scan über eine gefilterte Teilmenge eher tragbar als
-    für interaktive Suche.
-- **Hardware**: Consumer-Klasse, **32/64 GB RAM** zumutbar. ⇒ ursprünglich **int8 im RAM**
-  als Default geplant (2 Mio × 1024 ≈ 1,9 GiB); umgesetzt ist in 2b der **1-Bit-Index**
-  (244 MiB) mit exakter Nachbewertung, weil int8 ohne SIMD ~10× langsamer war; RAM-Budget je Store
-  konfigurierbar (Richtwert 2–4 GiB). SIMD-Ziel **AVX2 + NEON** (AVX-512 ist bei Consumer-
-  CPUs nicht verlässlich; ARM-Laptops/Macs kommen vor).
-- **Modell**: bge-m3 war bei Deutsch gut; ein **externer Anbieter** ist möglich —
-  **flexibel bleiben**. Daraus:
-  - **Indexvertrag je Store** (Modell, Dimension, Metrik, Fingerprint); Modellwechsel =
-    Neuindizierung, nie stilles Mischen von Vektorräumen.
-  - **Neuindizierung ohne Ausfall**: neuen Index im Hintergrund parallel aufbauen, dann
-    umschalten — der Store muss zwei Vektorräume nebeneinander halten können.
-  - **bge-m3 auch extern** (sofern gehostet angeboten): lokale und externe Vektoren sind
-    dann praktisch austauschbar (q8 vs. fp16 — am Testkorpus prüfen); lokal und extern
-    mischbar ohne Neuindizierung. Ein anderes Modell beim Anbieter = Neuindizierung.
-  - **Datenschutz**: Positionstexte enthalten Kundendaten — externer Anbieter braucht
-    AV-Vertrag/DSGVO-Klärung; als Betreiber-Schalter vorsehen.
-- **Externer Anbieter: IONOS AI Model Hub** bietet **BGE M3 (1024 dim)** an und soll
-  DSGVO-konform sein (AV-Vertrag trotzdem nötig). Anbindung über den Provider-Weg
-  (`TProviderEmbedder`, OpenAI-Wire) — Endpunkt/Kompatibilität beim Einbau prüfen.
-  Zu testen: Austauschbarkeit lokaler (q8) und IONOS-Vektoren. Mahnendes Beispiel für den
-  Indexvertrag: IONOS entfernt BGE Large 1.5 am 2026-10-22 („Embeddings from the two
-  models are not interchangeable") — Abkündigungen erzwingen Neuindizierung.
-- **Folge für die Reihenfolge**: Teil A (nativer Store) ist der Kern. Teil B (Option D)
-  verliert an Dringlichkeit — bis dahin decken lembed und der Provider das Embedding ab;
-  D bleibt das Ziel für reinen Offline-Betrieb ohne C-Abhängigkeiten.
+**Clarification by the user (2026-10-13):**
+- **What is embedded**: at first only the **texts** of articles or items.
+  The purpose is **analysis** of current items ("what was taken, what was searched for"),
+  not just search. Consequences:
+  - **Domain filters are mandatory** (period, customer, transaction type …): `IVectorStore.Search`
+    needs a filter extension (allowed ID set or SQL join onto a domain table),
+    filter **before** top-k.
+  - **Clustering comes for free with IVF**: the k-means centroids are at the same time topic clusters
+    (e.g. "which item groups more often in 2025 than in 2024") — another reason for IVF.
+  - For analysis runs an exact scan over a filtered subset is more bearable than
+    for interactive search.
+- **Hardware**: consumer class, **32/64 GB RAM** acceptable. ⇒ originally **int8 in RAM**
+  was planned as the default (2 million × 1024 ≈ 1.9 GiB); what is implemented in 2b is the **1-bit index**
+  (244 MiB) with exact rescoring, because int8 without SIMD was ~10× slower; RAM budget per store
+  configurable (guideline 2–4 GiB). SIMD target **AVX2 + NEON** (AVX-512 cannot be relied on in consumer
+  CPUs; ARM laptops/Macs do occur).
+- **Model**: bge-m3 was good for German; an **external provider** is possible —
+  **stay flexible**. From this:
+  - **Index contract per store** (model, dimension, metric, fingerprint); model change =
+    reindexing, never silent mixing of vector spaces.
+  - **Reindexing without downtime**: build the new index in parallel in the background, then
+    switch over — the store must be able to hold two vector spaces side by side.
+  - **bge-m3 externally too** (if offered hosted): local and external vectors
+    are then practically interchangeable (q8 vs. fp16 — check with the test corpus); local and external
+    can be mixed without reindexing. A different model at the provider = reindexing.
+  - **Data protection**: item texts contain customer data — an external provider needs a
+    data processing agreement/GDPR clarification; provide it as an operator switch.
+- **External provider: IONOS AI Model Hub** offers **BGE M3 (1024 dim)** and is said to be
+  GDPR-compliant (a data processing agreement is still needed). Connection via the provider route
+  (`TProviderEmbedder`, OpenAI wire) — check endpoint/compatibility when building it in.
+  To test: interchangeability of local (q8) and IONOS vectors. A cautionary example for the
+  index contract: IONOS removes BGE Large 1.5 on 2026-10-22 ("Embeddings from the two
+  models are not interchangeable") — deprecations force reindexing.
+- **Consequence for the order**: part A (native store) is the core. Part B (option D)
+  loses urgency — until then lembed and the provider cover the embedding;
+  D remains the goal for pure offline operation without C dependencies.
 
-### Anwendungsfall und Fachfilter (vom Nutzer bestätigt, 2026-10-13)
+### Use case and domain filters (confirmed by the user, 2026-10-13)
 
-**Ziel**: neue Angebote aus reinem Text oder GAEB-Import analysieren und automatisch
-aus alten Positionen aufbauen.
+**Goal**: analyze new quotes from plain text or GAEB import and build them automatically
+from old items.
 
-1. **Eingang**: GAEB-LV oder Freitext (Freitext zuerst in Positionen zerlegen, z. B. per
-   LLM mit `mormot.ai.llm.structured`) → je Position Kurztext, Langtext, Menge, Einheit.
-2. **Je neue Position**: einbetten → ähnliche **alte** Positionen suchen.
-3. **Vorschlag**: Kalkulation (EP-Zerlegung), Artikel, Langtext übernehmen; der
-   Bearbeiter bestätigt.
+1. **Input**: GAEB bill of quantities or free text (free text first split into items, e.g. via
+   LLM with `mormot.ai.llm.structured`) → per item short text, long text, quantity, unit.
+2. **Per new item**: embed → search similar **old** items.
+3. **Proposal**: take over calculation (unit price breakdown), article, long text; the
+   editor confirms.
 
-**Harte Filter** (schließen aus, **vor** Top-k — sonst bleiben nach dem Aussortieren keine
-Treffer übrig):
-- Mandant/Firma (Sicherheit);
-- Positionsart: nur echte Leistungspositionen (Legacy `poaNormal`, `poaBedarfMitGB`); Text-/
-  Ausführungsbeschreibungen, Alternativ, NichtVerarbeiten, Schatten fallen heraus.
+**Hard filters** (exclude, **before** top-k — otherwise no hits remain after
+sorting out):
+- tenant/company (security);
+- item type: only real service items (legacy `poaNormal`, `poaBedarfMitGB`); text/
+  execution descriptions, alternative, do-not-process, shadow drop out.
 
-**Ranking-Signale** (gewichten, schließen nicht aus):
-- Einheit (m² vs. Stk vs. psch): gleiche Einheit wiegt mehr — bewusst **kein** harter
-  Filter (Nutzer, 2026-10-13), weil gleiche Leistungen in verschiedenen Einheiten
-  angeboten werden;
-- „genommen": Positionen aus Angeboten, die Auftrag/Rechnung wurden, nach oben;
-  abgelehnte bleiben als „angeboten, nicht genommen" sichtbar;
-- Aktualität (neuere Preise wiegen mehr; kein harter Zeitfilter, sonst verschwinden seltene
-  Leistungen);
-- gleicher Kunde;
-- exakte Treffer schlagen das Embedding: gleiche STLB-Leistungsnummer, Artikelnummer,
-  FTS5-Treffer — zusammengeführt per Reciprocal Rank Fusion.
+**Ranking signals** (weighted, do not exclude):
+- unit (m² vs. pcs vs. lump sum): the same unit weighs more — deliberately **not** a hard
+  filter (user, 2026-10-13), because the same services are
+  offered in different units;
+- "taken": items from quotes that became an order/invoice move up;
+  rejected ones stay visible as "offered, not taken";
+- recency (newer prices weigh more; no hard time filter, otherwise rare
+  services disappear);
+- same customer;
+- exact hits beat the embedding: same STLB service number, article number,
+  FTS5 hit — merged by reciprocal rank fusion.
 
-**Gruppieren statt Einzeltreffer** (der Analyse-Teil): fast gleiche alte Positionen zu
-**einem** Vorschlag bündeln — „37× verwendet, zuletzt 2025, EP-Median X, Spanne Y–Z".
+**Grouping instead of single hits** (the analysis part): bundle almost identical old items into
+**one** proposal — "used 37×, last in 2025, unit price median X, range Y–Z".
 
-**Schnitt zwischen Extension und Fachschicht:**
-- Extension (`IVectorStore`): `Search` mit Filter, der per **SQL-Join** auf die
-  Positionstabelle derselben DB wirkt (geht nur, weil die Vektoren als schlichter BLOB in
-  einer normalen Tabelle liegen — ein weiteres Argument gegen vec0). Bei sehr selektivem
-  Filter entscheidet der Store selbst, ob ein exakter Scan der gefilterten Menge günstiger
-  ist als IVF.
-- Fachschicht (Backend): Ranking-Signale, Fusion mit FTS5/STLB, Gruppierung und
-  Statistik — **nicht** in die generische Extension.
+**Split between extension and domain layer:**
+- Extension (`IVectorStore`): `Search` with a filter that works through an **SQL join** onto the
+  items table of the same DB (only possible because the vectors lie as a plain BLOB in
+  a normal table — another argument against vec0). For a very selective
+  filter the store itself decides whether an exact scan of the filtered set is cheaper
+  than IVF.
+- Domain layer (backend): ranking signals, fusion with FTS5/STLB, grouping and
+  statistics — **not** in the generic extension.
 
-### Optionen
+### Options
 
-| | Ansatz | Bewertung |
+| | Approach | Assessment |
 |---|---|---|
-| (a) | Normale Tabelle mit `embedding BLOB` + Brute-Force-KNN in Pascal über eine Matrix im Speicher | **empfohlen** |
-| (b) | Pascal-SQL-Funktion `vec_distance_*(blob, blob)` + `ORDER BY … LIMIT k` | optional, für Diagnose/Ad-hoc-SQL |
-| (c) | Eigene vec0-artige Virtual Table | Aufwand ohne Gegenwert |
+| (a) | Normal table with `embedding BLOB` + brute-force KNN in Pascal over a matrix in memory | **recommended** |
+| (b) | Pascal SQL function `vec_distance_*(blob, blob)` + `ORDER BY … LIMIT k` | optional, for diagnostics/ad-hoc SQL |
+| (c) | Own vec0-like virtual table | Effort without return |
 
-### Empfohlener Entwurf: `mormot.ai.vectorstore.native`
+### Recommended design: `mormot.ai.vectorstore.native`
 
-- **Schema** (umgesetzt in 2a): je **Vektorraum** („space", z. B. `articles`,
-  `positions`, `positions_v2`) zwei Tabellen `<space>_items(id, ext_id, content,
-  embedding BLOB NOT NULL CHECK(Länge = dim·4))` und `<space>_meta` (Vertrag als JSON).
-  Text, Schlüssel und Vektor sind **eine** atomare Zeile — die Zwei-Tabellen-
-  Synchronisation von vec0 (`documents` ↔ `vec_documents`) entfällt. Mehrere Räume
-  liegen nebeneinander in derselben Datei (Neuindizierung ohne Ausfall).
-- **Validierung beim Schreiben**: exakte Länge (= Dimension), keine NaN/Inf, kein
-  Nullvektor.
-- **Store-Metadaten** (eigene Tabelle): Dimension, Metrik, Fingerprint von Modell und
-  Tokenizer, Formatversion. Modellwechsel ⇒ erzwungene Neuindexierung.
-- **Suche (gestuft, umgesetzt in 2b)**: jede Zeile speichert zusätzlich einen
-  **1-Bit-Code** (Spalte `sign`, Bit i = Komponente i > 0; 128 Byte bei 1024 dim). Ab
-  `IndexMinRows` (Default 20 000) hält der Store diese Codes im RAM (244 MiB bei 2 Mio),
-  wählt per **Hamming-Distanz** (Popcount, Zählsortierung statt sortierter Liste)
-  `Oversample` Kandidaten (Default 2000) und bewertet sie **exakt mit den float32-
-  Originalen aus SQLite** nach — Kandidaten-Scan unter einem Read-Lock (parallele
-  Anfragen, auch gefiltert), Nachbewertung in **einer** Anweisung
-  (`id IN (SELECT value FROM json_each(?))`) und die Treffertexte danach — beides im
-  **selben** Lese-Snapshot. Darunter, oder wenn
-  k ≥ Zeilenzahl: exakter Scan (2a). Fachfilter maskieren die Index-Slots **vor** der
-  Kandidatenwahl (Vorauswahl) und werden in der Nachbewertungs-Anweisung **erneut**
-  angewandt — so passen Filter, Vektor und Text immer zum selben Snapshot, auch wenn eine
-  andere Verbindung die Fachdaten dazwischen ändert.
-  **Abweichung vom ursprünglichen Plan (int8 als Default):** gemessen ohne SIMD-Assembler
-  (200k Vektoren, ein Kern, aarch64): exakt float32 160 ms, int8 + Nachbewertung 95 ms,
-  **1 Bit + Nachbewertung 10 ms** (1000 Kandidaten, Recall@10 0,99) — hochgerechnet auf
-  2 Mio wäre int8 rund 950 ms. int8 bleibt eine Option für eine spätere SIMD-Stufe.
-- **Embedding-Cache (optional)**: wortgleiche Texte innerhalb **eines** Stores nur einmal
-  einbetten; Artikel und Positionen bleiben getrennte Stores.
-- **Fachfilter**: Erweiterung von `Search` um Filter (ID-Menge oder SQL-Join), angewandt
-  vor Top-k.
-- **Mehrere Vektorräume**: ein Store kann während einer Neuindizierung zwei Indexverträge
-  nebeneinander halten; Umschalten erst nach vollständigem Aufbau.
-- **v2 — IVF-Partitionierung**: k-Means-Zentroiden (≈ √N Cluster), Spalte `cluster_id`
-  mit normalem Index; Suche prüft nur die nächsten `nprobe` Cluster. Einfügen = nächsten
-  Zentroid zuordnen, Löschen = `DELETE`, periodisches Neutrainieren. Vollständig
-  persistent in normalen Tabellen, kein RAM-Graph (deshalb IVF statt HNSW: HNSW braucht
-  Graph + Vektoren im RAM und hat schwieriges Löschen).
-- **Transaktionen**: `AddBatch` bleibt vollständig atomar; das bestehende
-  `RollbackIfOpen`-Muster übernehmen (mORMots `Commit` löscht das Transaktionsflag
-  auch bei Commit-Fehlern).
-- **Cache-Invalidierung (umgesetzt in 2b)**: ein **persistenter** Generationszähler in
-  `<space>_meta`, den Trigger bei jedem INSERT/UPDATE/DELETE auf `<space>_items` erhöhen —
-  egal welche Verbindung schreibt. Eigene Schreibvorgänge lesen die Generation in ihrer
-  IMMEDIATE-Transaktion vor und nach den Anweisungen und **patchen** den RAM-Index nach
-  dem Commit, sofern er genau auf dem Vorher-Stand war; sonst (fremder Schreiber
-  dazwischen) wird er verworfen. Jede Suche vergleicht die Generation und lädt den Index
-  bei Abweichung neu (nur die Codes). Rollback/Commit-Fehler veröffentlichen nichts.
-  Damit ist die frühere Einschränkung „ein koordinierter Schreibpfad je Datenbank"
-  für die **Konsistenz** aufgehoben; WAL bleibt Voraussetzung (siehe unten).
-  **Latenz-Grenze:** jede fremde Änderung erzwingt ein Voll-Neuladen der Codes (2,8–11 s
-  bei 2 Mio, je nach Dateicache) unter der Verbindungssperre. Ein zweiter Prozess, der
-  laufend schreibt, macht damit jede Suche langsam — Schreiben gehört in den Prozess, der
-  auch sucht (dann wird der Index nur gepatcht), oder Massenimporte laufen vor dem Start.
-- **Speicher**: float32 nur persistent (Wahrheit), im RAM nur die quantisierte Kopie —
-  bei 2 Mio × 1024 sind float32 7,6 GiB, int8 1,9 GiB, 1-bit 244 MiB. Recall der
-  Quantisierung gegen den exakten Scan messen. Cache mit Speicherlimit/LRU, nicht alle
-  Stores dauerhaft geladen; vorladen vs. streamen per Konfiguration.
-- **SIMD**: zuerst skalare Referenz (zugleich Test-Orakel), danach AVX2 (mit
-  Laufzeitprüfung) und NEON. SIMD ist Optimierung, keine Voraussetzung. Für Stufe 2b
-  beachten: `column_blob` liefert bei kleinen BLOBs innerhalb einer Seite **nicht
-  ausgerichtete** Zeiger — Kernel mit ausgerichteten Loads müssen in einen eigenen,
-  ausgerichteten Puffer kopieren (der RAM-Index ist das ohnehin).
-- **Nebenläufigkeit / WAL** (umgesetzt in 2a, dokumentiert im Unit-Kopf): Der Store hat
-  eine eigene Verbindung. Schreibt die Anwendung dieselbe Datei parallel, **muss** die
-  Datei im WAL-Modus laufen — im Rollback-Journal hält ein Scan eine SHARED-Sperre, an
-  der jedes COMMIT der Anwendung sofort mit SQLITE_BUSY scheitert (mORMot setzt dort
-  keinen Busy-Timeout). `TNativeVectorStore.JournalMode` meldet den Modus beim Öffnen;
-  die Anwendung setzt WAL und einen Busy-Timeout auf ihrer Seite. Der RAM-Index von 2b
-  verkürzt die Lesesperre auf das Nachladen der Treffer.
-- ~~**Extension-Lader**~~ — **erledigt**: `EnableSqliteExtensions`/`LoadSqliteExtension`
-  liegen in `mormot.ai.sqlite`; lembed braucht sie, bis Teil B steht.
+- **Schema** (implemented in 2a): per **vector space** ("space", e.g. `articles`,
+  `positions`, `positions_v2`) two tables `<space>_items(id, ext_id, content,
+  embedding BLOB NOT NULL CHECK(length = dim·4))` and `<space>_meta` (contract as JSON).
+  Text, key and vector are **one** atomic row — the two-table
+  synchronization of vec0 (`documents` ↔ `vec_documents`) is gone. Several spaces
+  lie side by side in the same file (reindexing without downtime).
+- **Validation on write**: exact length (= dimension), no NaN/Inf, no
+  zero vector.
+- **Store metadata** (own table): dimension, metric, fingerprint of model and
+  tokenizer, format version. Model change ⇒ forced reindexing.
+- **Search (staged, implemented in 2b)**: each row additionally stores a
+  **1-bit code** (column `sign`, bit i = component i > 0; 128 bytes at 1024 dim). From
+  `IndexMinRows` (default 20,000) the store keeps these codes in RAM (244 MiB at 2 million),
+  selects `Oversample` candidates (default 2000) by **Hamming distance** (popcount, counting sort
+  instead of a sorted list) and rescores them **exactly with the float32
+  originals from SQLite** — candidate scan under a read lock (parallel
+  requests, filtered too), rescoring in **one** statement
+  (`id IN (SELECT value FROM json_each(?))`) and the hit texts afterwards — both in the
+  **same** read snapshot. Below that, or when
+  k ≥ row count: exact scan (2a). Domain filters mask the index slots **before** the
+  candidate selection (preselection) and are applied **again** in the rescoring statement —
+  so filter, vector and text always match the same snapshot, even if another
+  connection changes the domain data in between.
+  **Deviation from the original plan (int8 as default):** measured without SIMD assembler
+  (200k vectors, one core, aarch64): exact float32 160 ms, int8 + rescoring 95 ms,
+  **1 bit + rescoring 10 ms** (1000 candidates, recall@10 0.99) — extrapolated to
+  2 million, int8 would be around 950 ms. int8 remains an option for a later SIMD stage.
+- **Embedding cache (optional)**: embed word-identical texts within **one** store only once;
+  articles and items remain separate stores.
+- **Domain filters**: extension of `Search` by filters (ID set or SQL join), applied
+  before top-k.
+- **Several vector spaces**: during reindexing a store can hold two index contracts
+  side by side; switching over only after the build is complete.
+- **v2 — IVF partitioning**: k-means centroids (≈ √N clusters), column `cluster_id`
+  with a normal index; search checks only the nearest `nprobe` clusters. Insert = assign the nearest
+  centroid, delete = `DELETE`, periodic retraining. Fully
+  persistent in normal tables, no RAM graph (hence IVF instead of HNSW: HNSW needs
+  graph + vectors in RAM and has difficult deletion).
+- **Transactions**: `AddBatch` stays fully atomic; adopt the existing
+  `RollbackIfOpen` pattern (mORMot's `Commit` clears the transaction flag
+  even on commit errors).
+- **Cache invalidation (implemented in 2b)**: a **persistent** generation counter in
+  `<space>_meta`, which triggers raise on every INSERT/UPDATE/DELETE on `<space>_items` —
+  no matter which connection writes. Own writes read the generation in their
+  IMMEDIATE transaction before and after the statements and **patch** the RAM index after
+  the commit, provided it was exactly at the before state; otherwise (a foreign writer
+  in between) it is discarded. Each search compares the generation and reloads the index
+  on a mismatch (only the codes). Rollback/commit errors publish nothing.
+  This lifts the earlier restriction "one coordinated write path per database"
+  for **consistency**; WAL remains a prerequisite (see below).
+  **Latency limit:** every foreign change forces a full reload of the codes (2.8–11 s
+  at 2 million, depending on the file cache) under the connection lock. A second process that
+  keeps writing thus makes every search slow — writing belongs in the process that
+  also searches (then the index is only patched), or bulk imports run before the start.
+- **Memory**: float32 only persistent (truth), in RAM only the quantized copy —
+  at 2 million × 1024 float32 is 7.6 GiB, int8 1.9 GiB, 1-bit 244 MiB. Measure the recall of
+  the quantization against the exact scan. Cache with memory limit/LRU, not all
+  stores permanently loaded; preload vs. stream per configuration.
+- **SIMD**: first a scalar reference (also the test oracle), then AVX2 (with
+  run-time check) and NEON. SIMD is an optimization, not a prerequisite. For stage 2b
+  note: `column_blob` returns **unaligned** pointers for small BLOBs within a page —
+  kernels with aligned loads must copy into an own,
+  aligned buffer (the RAM index is that anyway).
+- **Concurrency / WAL** (implemented in 2a, documented in the unit header): The store has
+  its own connection. If the application writes the same file in parallel, the
+  file **must** run in WAL mode — in rollback journal a scan holds a SHARED lock, on
+  which every COMMIT of the application fails immediately with SQLITE_BUSY (mORMot sets no
+  busy timeout there). `TNativeVectorStore.JournalMode` reports the mode on opening;
+  the application sets WAL and a busy timeout on its side. The RAM index of 2b
+  shortens the read lock to the reloading of the hits.
+- ~~**Extension loader**~~ — **done**: `EnableSqliteExtensions`/`LoadSqliteExtension`
+  live in `mormot.ai.sqlite`; lembed needs them until part B is in place.
 
-### Vergleich mit sqlite-vec — gleichwertig, besser oder schlechter?
+### Comparison with sqlite-vec — equivalent, better or worse?
 
-Wir nutzen von vec0 nur einen kleinen Teil: flache `float[N]`-Tabelle, L2-Default,
-`MATCH … AND k = ?` — **keine** ANN-Indizes, Metadaten-/Partitionsspalten oder
-int8/Bit-Vektoren. Ausgeliefert ist `v0.1.10-alpha.4` (stabil: v0.1.9; ANN-Indizes
-DiskANN/IVF/Rescore kamen mit 0.1.10-alpha, IVF noch experimentell, Deletes mit DiskANN
-laut Release-Notes teuer).
+We use only a small part of vec0: flat `float[N]` table, L2 default,
+`MATCH … AND k = ?` — **no** ANN indexes, metadata/partition columns or
+int8/bit vectors. What is shipped is `v0.1.10-alpha.4` (stable: v0.1.9; ANN indexes
+DiskANN/IVF/Rescore came with 0.1.10-alpha, IVF still experimental, deletes with DiskANN
+expensive according to the release notes).
 
-**Besser:**
-- keine Fremdabhängigkeit (kein `load_extension`, keine Arch-Bundles, kein SHA256-Download),
-  Store auch unter Delphi baubar;
-- keine Alpha-Version als Produktionsabhängigkeit;
-- eine atomare Zeile statt zwei synchron zu haltender Tabellen; Upsert ohne
-  Delete + Re-Insert;
-- volle Kontrolle: Filter vor Top-k, deterministische Gleichstände, Eingabevalidierung,
-  Modell-/Metrik-Vertrag in den Metadaten;
-- voraussichtlich schnellere Suche (zusammenhängende Matrix im RAM statt Chunk-Lesen aus
-  SQLite-Seiten je Abfrage) — **ungemessen**.
+**Better:**
+- no third-party dependency (no `load_extension`, no arch bundles, no SHA256 download),
+  store buildable under Delphi too;
+- no alpha version as a production dependency;
+- one atomic row instead of two tables to be kept in sync; upsert without
+  delete + re-insert;
+- full control: filter before top-k, deterministic ties, input validation,
+  model/metric contract in the metadata;
+- presumably faster search (contiguous matrix in RAM instead of reading chunks from
+  SQLite pages per query) — **unmeasured**.
 
-**Schlechter:**
-- **RAM**: vec0 scannt von der Platte (Seiten-Cache), unser Entwurf hält die Matrix im
-  Speicher (~391 MiB bei 100k × 1024) + Aufbaukosten nach Neustart/Invalidierung;
-- **kein ANN**: ab ~10⁶ Vektoren skaliert vec0 (sobald stabil) besser;
-- **kein KNN in SQL** (Joins in einer Abfrage), solange Option (b) nicht gebaut ist;
-- **anfangs langsamer ohne SIMD** (vec0 bringt nach unserem Kenntnisstand AVX-/NEON-
-  Distanzfunktionen mit — nicht am ausgelieferten Build geprüft);
-- **Reife**: vec0 ist verbreitet und fuzz-getestet, unser Code neu.
+**Worse:**
+- **RAM**: vec0 scans from disk (page cache), our design keeps the matrix in
+  memory (~391 MiB at 100k × 1024) + build cost after restart/invalidation;
+- **no ANN**: from ~10⁶ vectors vec0 scales better (once stable);
+- **no KNN in SQL** (joins in one query), as long as option (b) is not built;
+- **slower at first without SIMD** (to our knowledge vec0 brings AVX/NEON
+  distance functions — not checked on the shipped build);
+- **Maturity**: vec0 is widespread and fuzz-tested, our code is new.
 
-**Einordnung** (geschrieben unter der Annahme ≤ 10⁵ Vektoren — durch das Mengengerüst
-oben überholt; für 2 Mio+ gilt der gestufte Entwurf mit Quantisierung + IVF, gegen den vec0
-im genutzten Flat-Modus ohnehin nicht mithält): Für ≤ 10⁵ Vektoren je Store gleichwertig bis besser — vec0 macht im von
-uns genutzten Modus intern ebenfalls Brute-Force. Die eigentliche Designfrage ist
-**Matrix im RAM** (schnell, speicherhungrig) vs. **je Abfrage aus SQLite streamen** (wie
-vec0, sparsam, langsamer); sie hängt am Mengengerüst (offene Frage unten). Echter
-ANN-Bedarf wird eine eigene Ausbaustufe hinter `IVectorStore` (HNSW/IVF in Pascal oder
-pgvector im Serverfall).
+**Assessment** (written under the assumption ≤ 10⁵ vectors — overtaken by the quantity structure
+above; for 2 million+ the staged design with quantization + IVF applies, which vec0
+in the flat mode used cannot keep up with anyway): For ≤ 10⁵ vectors per store equivalent to better — vec0 also does brute force internally in the mode
+we use. The real design question is
+**matrix in RAM** (fast, memory-hungry) vs. **streaming from SQLite per query** (like
+vec0, frugal, slower); it depends on the quantity structure (open question below). A real
+ANN need will become a separate expansion stage behind `IVectorStore` (HNSW/IVF in Pascal or
+pgvector in the server case).
 
-### Referenz: sqliteai/sqlite-vector — bestätigt den Entwurf
+### Reference: sqliteai/sqlite-vector — confirms the design
 
-[sqliteai/sqlite-vector](https://github.com/sqliteai/sqlite-vector) (geprüft: `0c2223a`,
-2026-09-11, Version 1.1.2) setzt fast genau Option (a) um — in C:
+[sqliteai/sqlite-vector](https://github.com/sqliteai/sqlite-vector) (checked: `0c2223a`,
+2026-09-11, version 1.1.2) implements almost exactly option (a) — in C:
 
-- **Lizenz Apache 2.0** (laut Changelog früher eingeschränkt, später freigegeben; Firma
-  sqliteai/SQLite Cloud dahinter → bei Nutzung Version pinnen).
-- **Normale Tabellen mit BLOB-Spalten**, keine Virtual Table für die Daten (nur die
-  Scan-Funktionen sind Table-valued Functions).
-- Typen f32/f16/bf16/i8/u8/bit; Metriken L2, L2², L1, Cosine, Dot, Hamming.
-- **Exakter Full-Scan** + **quantisierter Scan** (int8/uint8/1-bit/TurboQuant 2–4 bit),
-  jeweils **vorgeladen** oder **aus SQLite gestreamt**; **kein ANN** (bewusst, „no need to
-  preindex"). Filter über normales SQL.
-- SIMD je Backend-Datei: AVX2, AVX512, SSE2, NEON, RISC-V Vector.
-- Eigene Zahlen (Apple M5 Pro, dateibasierte DB): int8 vorgeladen 37,6 ms/Abfrage bei
-  740 MB, int8 gestreamt 114 ms bei 30 MB, exakter float32-Scan 484 ms — genau der
-  RAM-vs.-Streaming-Zielkonflikt aus der offenen Frage unten.
+- **License Apache 2.0** (according to the changelog earlier restricted, later released; company
+  sqliteai/SQLite Cloud behind it → pin the version when using it).
+- **Normal tables with BLOB columns**, no virtual table for the data (only the
+  scan functions are table-valued functions).
+- Types f32/f16/bf16/i8/u8/bit; metrics L2, L2², L1, cosine, dot, Hamming.
+- **Exact full scan** + **quantized scan** (int8/uint8/1-bit/TurboQuant 2–4 bit),
+  each **preloaded** or **streamed from SQLite**; **no ANN** (deliberately, "no need to
+  preindex"). Filters via normal SQL.
+- SIMD per backend file: AVX2, AVX512, SSE2, NEON, RISC-V Vector.
+- Own figures (Apple M5 Pro, file-based DB): int8 preloaded 37.6 ms/query at
+  740 MB, int8 streamed 114 ms at 30 MB, exact float32 scan 484 ms — exactly the
+  RAM-vs-streaming trade-off from the open question below.
 
-**Zukunftsfähigkeit** entsteht nicht durch die Bibliothekswahl, sondern durch zwei
-Entscheidungen: (1) Vektoren als **schlichter float32-BLOB in der eigenen Tabelle** —
-damit ist die Suchmaschine (unsere Pascal-Engine, sqlite-vector, später ANN) ohne
-Datenmigration austauschbar, anders als bei vec0 mit seinen Schattentabellen; (2) die
-Naht `IVectorStore`.
+**Future-proofing** comes not from the choice of library but from two
+decisions: (1) vectors as a **plain float32 BLOB in the own table** —
+so the search engine (our Pascal engine, sqlite-vector, later ANN) is exchangeable without
+data migration, unlike vec0 with its shadow tables; (2) the
+`IVectorStore` seam.
 
-**Empfehlung:**
-- Eigene Pascal-Engine nach diesem bewährten Design: Full-Scan (Referenz) +
-  **quantisierter Scan mit float32-Rescoring**, vorladen/streamen per Konfiguration.
-  (Umgesetzt in 2b als **1-Bit**-Index statt int8 — ohne SIMD war int8 rund 10× langsamer.)
-  Ideen übernehmen, Code clean-room (Apache 2.0 ist mit der GPL-2-Variante der
-  mORMot-Tri-Lizenz nicht kompatibel).
-- **sqlite-vector als mögliches Austausch-Backend** (`TSqliteVectorStore`), falls unsere
-  Engine nicht mithält — gleiches Datenformat, Umstieg per Konfiguration; dann aber wieder
-  C (statisch in mORMots SQLite gelinkt statt `load_extension`, C-Build je Architektur).
-- ANN erst bei echtem Bedarf (≫ 10⁶ Vektoren): HNSW in Pascal oder pgvector.
-- Benchmark-Methodik (dateibasierte DB, gemessener Peak-RSS) für Gate 5 übernehmen.
+**Recommendation:**
+- Own Pascal engine following this proven design: full scan (reference) +
+  **quantized scan with float32 rescoring**, preload/stream per configuration.
+  (Implemented in 2b as a **1-bit** index instead of int8 — without SIMD int8 was around 10× slower.)
+  Adopt ideas, code clean-room (Apache 2.0 is not compatible with the GPL-2 variant of the
+  mORMot tri-license).
+- **sqlite-vector as a possible replacement backend** (`TSqliteVectorStore`), if our
+  engine cannot keep up — same data format, switch by configuration; but then C again
+  (statically linked into mORMot's SQLite instead of `load_extension`, a C build per architecture).
+- ANN only on real need (≫ 10⁶ vectors): HNSW in Pascal or pgvector.
+- Adopt the benchmark methodology (file-based DB, measured peak RSS) for gate 5.
 
 ---
 
-## Teil B — Embeddings nativ (lembed ersetzen)
+## Part B — native embeddings (replacing lembed)
 
-### Was das vorhandene Modell mitbringt
+### What the existing model brings
 
-`vendor/models/bge-m3-q8_0.gguf` (GGUF v3) ist **selbsttragend**:
+`vendor/models/bge-m3-q8_0.gguf` (GGUF v3) is **self-contained**:
 
-| Schlüssel | Wert |
+| Key | Value |
 |---|---|
 | `general.architecture` | `bert` |
 | `bert.block_count` / `embedding_length` / `feed_forward_length` / `head_count` | 24 / 1024 / 4096 / 16 |
 | `bert.pooling_type` | 2 (CLS) |
 | `bert.attention.layer_norm_epsilon` | 1e-5 |
 | `tokenizer.ggml.model` | `t5` (= Unigram/UGM in llama.cpp) |
-| Tokens | 250 002, bereits im XLM-R-ID-Raum (bos 0, pad 1, eos/sep 2, unk 3) — **kein** Fairseq-Remapping |
-| `tokenizer.ggml.precompiled_charsmap` | 237 539 Byte |
-| Tensoren | 145 × Q8_0, 244 × F32; Positionstabelle `[1024, 8192]` |
+| Tokens | 250,002, already in the XLM-R ID space (bos 0, pad 1, eos/sep 2, unk 3) — **no** Fairseq remapping |
+| `tokenizer.ggml.precompiled_charsmap` | 237,539 bytes |
+| Tensors | 145 × Q8_0, 244 × F32; position table `[1024, 8192]` |
 
-### neural-api — Stand `b172061`
+### neural-api — state `b172061`
 
-**Vorhanden** (deutlich mehr als in CONCEPT.md bisher notiert):
-`BuildXLMRobertaFromSafeTensors` (inkl. `pQuantizeInt8`, auch für die
-Embedding-Tabelle), Unigram-/SentencePiece-Tokenizer, `PoolSentenceEmbedding` mit
-CLS/Mean/LastToken, Instruction-Präfixe für E5/BGE, ein GGUF-Reader
-(`neuralgguf.pas`) mit Q8_0/K-Quants, SafeTensors-Reader.
+**Present** (considerably more than noted in CONCEPT.md so far):
+`BuildXLMRobertaFromSafeTensors` (incl. `pQuantizeInt8`, also for the
+embedding table), Unigram/SentencePiece tokenizer, `PoolSentenceEmbedding` with
+CLS/Mean/LastToken, instruction prefixes for E5/BGE, a GGUF reader
+(`neuralgguf.pas`) with Q8_0/K-quants, SafeTensors reader.
 
-**Lücken für bge-m3:**
+**Gaps for bge-m3:**
 
-1. **Charsmap wird ignoriert** (`neuralhftokenizer.pas:334/2444`) → Normalisierung
-   weicht bei deutschem/Unicode-Text ab. **Risiko Nr. 1.**
-2. GGUF-Pfad lehnt `architecture=bert` und `tokenizer.model=t5` ab (nur
-   llama/qwen2/gemma2) → für unser Asset wäre ein SafeTensors-Download + eigener
-   Bereitstellungsschritt nötig.
-3. **AArch64 ohne SIMD** (`NOTAVX`, rein skalar) — betrifft ARM-Entwicklungsrechner,
-   Apple Silicon und ARM-Server.
-4. Ein Netz ist **nicht reentrant** (`Compute` überschreibt interne Outputs) →
-   serialisierte Queue.
-5. Abhängigkeitsfläche: `neuralpretrained.pas` hat ~91k Zeilen und zieht Chat-,
-   Audio-, Diffusion-, Torch-/GGUF-Units; `neuralthread` braucht Lazarus `UTF8Process`.
-6. Paritätstests nur gegen ein Pico-Fixture (2 Layer, Hidden 8, Vokabular 11).
-7. Die BERT-Satz-Helfer passen nicht direkt (`[CLS]/[SEP]`, Mean-Pooling, keine
-   Padding-Maske) — BGE braucht eigene Tokenaufbereitung + `epCLS` + Normierung.
+1. **Charsmap is ignored** (`neuralhftokenizer.pas:334/2444`) → normalization
+   deviates for German/Unicode text. **Risk no. 1.**
+2. The GGUF path rejects `architecture=bert` and `tokenizer.model=t5` (only
+   llama/qwen2/gemma2) → for our asset a SafeTensors download + an own
+   provisioning step would be needed.
+3. **AArch64 without SIMD** (`NOTAVX`, purely scalar) — affects ARM development machines,
+   Apple Silicon and ARM servers.
+4. A network is **not reentrant** (`Compute` overwrites internal outputs) →
+   serialized queue.
+5. Dependency surface: `neuralpretrained.pas` has ~91k lines and pulls in chat,
+   audio, diffusion, Torch/GGUF units; `neuralthread` needs Lazarus `UTF8Process`.
+6. Parity tests only against a pico fixture (2 layers, hidden 8, vocabulary 11).
+7. The BERT sentence helpers do not fit directly (`[CLS]/[SEP]`, mean pooling, no
+   padding mask) — BGE needs its own token preparation + `epCLS` + normalization.
 
-Lizenz: LGPL-2.1 mit Linking-Exception — für uns unkritisch. FPC-only galt damals als
-erlaubt (Backend hinter der Naht); seit 2026-10-14 verlangt CONCEPT.md §1 Delphi 7 bis 13,
-und neural-api ist verworfen.
+License: LGPL-2.1 with linking exception — uncritical for us. FPC-only was considered
+allowed at the time (backend behind the seam); since 2026-10-14 CONCEPT.md §1 requires Delphi 7 to 13,
+and neural-api is discarded.
 
-### Option D — eigener schlanker Encoder auf dem vorhandenen GGUF
+### Option D — own lean encoder on the existing GGUF
 
-| Unit | Inhalt |
+| Unit | Content |
 |---|---|
-| `mormot.ai.gguf` | read-only GGUF-v3-Reader (Metadaten + gemappte Tensoren; F32/F16/Q8_0), robust gegen beschädigte Dateien |
-| `mormot.ai.tokenizer.ugm` | Unigram/Viterbi-Tokenizer inkl. `precompiled_charsmap` (clean-room nach SentencePiece-Spezifikation) |
-| `mormot.ai.encoder.bert` | BERT/XLM-R-Forward + CLS-Pooling + L2-Norm; Q8_0×F32-Kernel |
-| `mormot.ai.embed.native` | `TNativeEmbedder: IEmbedder`, prozessweiter Dienst, eigene Queue |
+| `mormot.ai.gguf` | read-only GGUF v3 reader (metadata + mapped tensors; F32/F16/Q8_0), robust against damaged files |
+| `mormot.ai.tokenizer.ugm` | Unigram/Viterbi tokenizer incl. `precompiled_charsmap` (clean-room following the SentencePiece specification) |
+| `mormot.ai.encoder.bert` | BERT/XLM-R forward + CLS pooling + L2 norm; Q8_0×F32 kernel |
+| `mormot.ai.embed.native` | `TNativeEmbedder: IEmbedder`, process-wide service, own queue |
 
-**Vorteile:**
-- Dieselben Gewichte und Tokenizer-Daten wie lembed → **lembed ist das Test-Orakel**.
-- Keine Konvertierung, kein Python, das Modell-Asset bleibt unverändert.
-- Baut auch unter Delphi 7 bis 13 (Compiler-Breite der Extension).
-- Kleine, kontrollierte Codebasis; die Charsmap-Arbeit kann upstream an neural-api.
+**Advantages:**
+- Same weights and tokenizer data as lembed → **lembed is the test oracle**.
+- No conversion, no Python, the model asset stays unchanged.
+- Also builds under Delphi 7 to 13 (compiler range of the extension).
+- Small, controlled code base; the charsmap work can go upstream to neural-api.
 
-**Was leicht unterschätzt wird** (aus dem Review):
-- **Positionen**: die Tabelle hat 8192 Zeilen, der XLM-R-Offset (+2) ist beim
-  Konvertieren schon abgeschnitten → bei Position 0 beginnen.
-- **Charsmap**: binärer Darts/XCDA-Trie mit Ersatzstrings und längstem Präfixtreffer —
-  ein allgemeines NFKC genügt nicht. Dazu Whitespace-Reihenfolge, UTF-8-Grenzen,
-  Score-Gleichstände, Unknown-Zusammenfassung, Sondertokens.
-- **Numerik**: Embedding-LayerNorm, Attention-Skalierung `1/√64`, stabile Softmax,
-  Padding-Maske. ggml nutzt tanh-GELU und quantisiert im Q8_0-Pfad auch die
-  Aktivierungen → **Parität nur annähernd**, nicht exakt. Den ausgelieferten
-  lembed/llama-Build als Referenz pinnen.
-- **Speicher/Tempo**: volle Attention bei 8192 Tokens × 16 Köpfe ≈ 4 GiB float32 →
-  Kontextlänge kappen und/oder blockweise rechnen. Blocking, Pufferplanung und SIMD
-  dominieren den Produktionsaufwand.
-- Die anfängliche Schätzung „3–5k Zeilen" ist **nicht belastbar**; für den Encoder
-  mehrere Wochen einplanen.
+**What is easily underestimated** (from the review):
+- **Positions**: the table has 8192 rows, the XLM-R offset (+2) is already cut off when
+  converting → start at position 0.
+- **Charsmap**: binary Darts/XCDA trie with replacement strings and longest-prefix match —
+  a general NFKC is not enough. Plus whitespace order, UTF-8 boundaries,
+  score ties, unknown merging, special tokens.
+- **Numerics**: embedding LayerNorm, attention scaling `1/√64`, stable softmax,
+  padding mask. ggml uses tanh-GELU and in the Q8_0 path also quantizes the
+  activations → **parity only approximate**, not exact. Pin the shipped
+  lembed/llama build as the reference.
+- **Memory/speed**: full attention at 8192 tokens × 16 heads ≈ 4 GiB float32 →
+  cap the context length and/or compute in blocks. Blocking, buffer planning and SIMD
+  dominate the production effort.
+- The initial estimate "3–5k lines" is **not reliable**; plan several weeks for the
+  encoder.
 
-### Koexistenz und späterer Wechsel
+### Coexistence and later switch
 
-Beide Wege passen unverändert hinter `IEmbedder`. Je Modell ein geteilter Dienst,
-nie eine Modellkopie je Store. Für jeden Wechsel braucht es einen **Indexvertrag**
-(Fingerprint von Modell + Tokenizer, Pooling, Normierung, Trunkierung, Metrik) —
-`Model()` allein reicht nicht; Wechsel = kontrollierte Neuindexierung.
-~~neural-api übernimmt den Embedder, sobald es diesen Vertrag erfüllt~~ — überholt
-(2026-10-14): eigene Engine, siehe [native-inference.md](native-inference.md). Für E5-Modelle fehlt in
-`IEmbedder` noch der Verwendungszweck (Query vs. Dokument, Präfixe `query:`/`passage:`).
+Both routes fit unchanged behind `IEmbedder`. One shared service per model,
+never a model copy per store. Every switch needs an **index contract**
+(fingerprint of model + tokenizer, pooling, normalization, truncation, metric) —
+`Model()` alone is not enough; switch = controlled reindexing.
+~~neural-api takes over the embedder as soon as it fulfills this contract~~ — superseded
+(2026-10-14): own engine, see [native-inference.md](native-inference.md). For E5 models `IEmbedder` still lacks
+the intended use (query vs. document, prefixes `query:`/`passage:`).
 
-Alternative zum Einstieg (Codex, Runde 1): **multilingual-e5-small** (384 dim,
-Mean-Pooling, 512 Tokens) als kleinerer neural-api-Spike — löst aber das
-Tokenizer-Problem nicht automatisch und erzwingt einen Modellwechsel.
+Alternative as an entry point (Codex, round 1): **multilingual-e5-small** (384 dim,
+mean pooling, 512 tokens) as a smaller neural-api spike — but it does not solve the
+tokenizer problem automatically and forces a model change.
 
 ---
 
-## Referenzvertrag v1 (Schritt 1, 2026-10-13)
+## Reference contract v1 (step 1, 2026-10-13)
 
-Der Vertrag beschreibt, **was ein Vektor in einem Store bedeutet**. Jeder Store speichert
-ihn in seinen Metadaten; ein Embedder, der nicht exakt dazu passt, darf in diesen Store
-weder schreiben noch mit ihm suchen. Änderung eines Feldes = neuer Vektorraum =
-Neuindizierung.
+The contract describes **what a vector in a store means**. Every store keeps
+it in its metadata; an embedder that does not match it exactly may neither write into this store
+nor search with it. Change of a field = new vector space =
+reindexing.
 
-| Feld | Wert v1 | Herkunft |
+| Field | Value v1 | Origin |
 |---|---|---|
-| Modell | `BAAI/bge-m3` | Nutzerentscheidung |
-| Modelldatei | `bge-m3-q8_0.gguf`, **SHA-256 im Manifest** | `vendor/models/` |
-| Laufzeit (Orakel) | sqlite-lembed `v0.0.1-alpha.8-landrix.1` (llama.cpp), SQLite 3.51.2 | gemessen |
-| Dimension | 1024 | gemessen |
+| Model | `BAAI/bge-m3` | user decision |
+| Model file | `bge-m3-q8_0.gguf`, **SHA-256 in the manifest** | `vendor/models/` |
+| Runtime (oracle) | sqlite-lembed `v0.0.1-alpha.8-landrix.1` (llama.cpp), SQLite 3.51.2 | measured |
+| Dimension | 1024 | measured |
 | Pooling | CLS | GGUF `bert.pooling_type = 2` |
-| Normierung | L2 (Einheitsvektoren) | gemessen: Norm 1 ± 1e-6 |
-| Metrik | **Cosinus** = Skalarprodukt auf Einheitsvektoren; Distanz `1 − dot` | Entscheidung |
-| Max. Tokens | **512 inkl. `<s>`/`</s>`** | gemessen (llama.cpp-Default-Kontext) |
-| Präfixe | keine (weder Query noch Dokument) | bge-m3-Modellkarte |
-| Eingabetext | der Text unverändert (Kurztext + `\n` + Langtext) | Entscheidung |
-| Sondertokens | `add_special = true`; `parse_special`: Orakel `true`, nativ **`false`** | gemessen / Entscheidung |
+| Normalization | L2 (unit vectors) | measured: norm 1 ± 1e-6 |
+| Metric | **Cosine** = dot product on unit vectors; distance `1 − dot` | decision |
+| Max. tokens | **512 incl. `<s>`/`</s>`** | measured (llama.cpp default context) |
+| Prefixes | none (neither query nor document) | bge-m3 model card |
+| Input text | the text unchanged (short text + `\n` + long text) | decision |
+| Special tokens | `add_special = true`; `parse_special`: oracle `true`, native **`false`** | measured / decision |
 
-**Metrik**: vec0 rechnete bisher L2. Weil alle Vektoren Einheitslänge haben, ist das
-Ranking nach L2 und nach Cosinus **identisch** (`‖a−b‖² = 2 − 2·a·b`); nur die Zahlenwerte
-unterscheiden sich. Der native Store rechnet daher mit dem Skalarprodukt — das ist die
-billigste Operation und passt direkt zu int8-Quantisierung.
+**Metric**: vec0 so far computed L2. Because all vectors have unit length, the
+ranking by L2 and by cosine is **identical** (`‖a−b‖² = 2 − 2·a·b`); only the numeric values
+differ. The native store therefore computes with the dot product — that is the
+cheapest operation and fits int8 quantization directly.
 
-### Befunde am Orakel (gemessen)
+### Findings on the oracle (measured)
 
-- **Lange Texte**: lembed **verweigert** Eingaben über 512 Tokens mit einem SQL-Fehler
-  („Input too large: 548 tokens exceeds model context size of 512") statt zu kürzen. Wird
-  `n_ctx` über `lembed_context_options('n_ctx', 8192)` angehoben, **bricht der Prozess ab**
+- **Long texts**: lembed **refuses** inputs over 512 tokens with an SQL error
+  ("Input too large: 548 tokens exceeds model context size of 512") instead of truncating. If
+  `n_ctx` is raised via `lembed_context_options('n_ctx', 8192)`, **the process aborts**
   (`GGML_ASSERT(cparams.n_ubatch >= n_tokens && "encoder requires n_ubatch >= n_tokens")`) —
-  lembed lässt `n_ubatch` nicht setzen. ⇒ Der Aufrufer muss **vorher** auf 512 Tokens
-  kürzen; `n_ctx` darf in Produktion **nie** angehoben werden. Lange GAEB-Langtexte
-  brauchen eine Kürzungsregel (v1: abschneiden; Chunking erst bei Bedarf).
-- **Tokenizer**: mehrfache Leerzeichen werden zusammengefasst; Unicode-Normalisierung über
-  die Charsmap ist aktiv (NFD-„Größe" ergibt dieselben IDs wie NFC, Vollbreite/Ligaturen
-  werden gefaltet). `lembed_tokenize_json` liefert die Token-IDs — **Orakel für Schritt 3**.
-- **Sondertokens im Nutzertext**: lembed tokenisiert mit `parse_special = true`, d. h.
-  `</s>`, `<s>`, `<pad>` in einem Positionstext werden zu echten Steuertokens (IDs 2, 0, 1)
-  und verfälschen das Embedding. Der native Tokenizer behandelt Nutzertext als Text
-  (`parse_special = false`); der Testkorpus enthält diese Zeichenfolgen bewusst nicht.
-- **Determinismus**: zweimal derselbe Text ⇒ Cosinus 1,0; zwei getrennte Generatorläufe
-  liefern **bitgleiche** Vektordateien.
-- **Durchsatz** (Snapdragon X, WSL aarch64, serialisiert, stark längenabhängig):
-  **~25 Texte/s** bei ~15 Tokens, **~3,6–5,7 Texte/s** beim Korpus (⌀ 51 Tokens, max. 234;
-  Streuung über vier Läufe, der Wert im Manifest ist der des erzeugenden Laufs).
-  Hochgerechnet auf 2 Mio Artikel ≈ **22 h** (kurze Texte) bis **> 100 h** (Positionslänge)
-  Erstindizierung — bestätigt: die Erzeugung ist der Engpass; IONOS oder ein schnellerer
-  lokaler Pfad ist für Großbestände Pflicht. Auf x86_64 noch nicht gemessen.
+  lembed does not let `n_ubatch` be set. ⇒ The caller must truncate to 512 tokens **beforehand**;
+  `n_ctx` must **never** be raised in production. Long GAEB long texts
+  need a truncation rule (v1: cut off; chunking only if needed).
+- **Tokenizer**: multiple spaces are merged; Unicode normalization via
+  the charsmap is active (NFD "Größe" yields the same IDs as NFC, full-width/ligatures
+  are folded). `lembed_tokenize_json` returns the token IDs — **oracle for step 3**.
+- **Special tokens in user text**: lembed tokenizes with `parse_special = true`, i.e.
+  `</s>`, `<s>`, `<pad>` in an item text become real control tokens (IDs 2, 0, 1)
+  and distort the embedding. The native tokenizer treats user text as text
+  (`parse_special = false`); the test corpus deliberately does not contain these strings.
+- **Determinism**: the same text twice ⇒ cosine 1.0; two separate generator runs
+  deliver **bit-identical** vector files.
+- **Throughput** (Snapdragon X, WSL aarch64, serialized, strongly length-dependent):
+  **~25 texts/s** at ~15 tokens, **~3.6–5.7 texts/s** on the corpus (⌀ 51 tokens, max. 234;
+  spread over four runs, the value in the manifest is that of the generating run).
+  Extrapolated to 2 million articles ≈ **22 h** (short texts) to **> 100 h** (item length)
+  of initial indexing — confirmed: generation is the bottleneck; IONOS or a faster
+  local path is mandatory for large holdings. Not yet measured on x86_64.
 
-### Referenzdaten
+### Reference data
 
-- Korpus: [`tests/data/embed-de/`](../tests/data/embed-de/) — selbst verfasste deutsche
-  Handwerkspositionen und Artikel mit bewerteten Anfragen (Grad 2 = gleiche Leistung,
-  1 = verwandt), inkl. harter Negative und Dimensionsvarianten.
-- Generator: `demos/rag/embed-reference.lpr`, Aufruf `scripts/embed-reference.sh`
-  (braucht die gitignorierten `vendor/`-Artefakte). Er prüft den Vertrag (Tokenlimit,
-  Einheitsnorm, Dimension, bekannte IDs) und schreibt `reference/manifest.json`
-  (Vertrag, SHA-256 von Modell und Korpus, Statistik, Metriken, exakte Top-20 je Anfrage)
-  sowie `docs.f32`/`queries.f32` (float32 little-endian, Dateireihenfolge).
-- Die Referenz wird **eingecheckt**: Paritäts- und Qualitätstests der folgenden Schritte
-  laufen damit ohne lembed (Delphi, CI ohne `vendor/`).
-- Korpusumfang: **262 Dokumente** (221 Positionen, 41 Artikel; 61 mit Langtext), **58
-  Anfragen** (knapp, LV-Stil, umgangssprachlich), 164 Grad-2- und 104 Grad-1-Paare,
-  ~55 Konzepte über 10 Gewerke, 11 harte Negative ohne eigene Anfrage.
+- Corpus: [`tests/data/embed-de/`](../tests/data/embed-de/) — self-written German
+  trade items and articles with graded queries (grade 2 = same service,
+  1 = related), incl. hard negatives and dimension variants.
+- Generator: `demos/rag/embed-reference.lpr`, invocation `scripts/embed-reference.sh`
+  (needs the gitignored `vendor/` artifacts). It checks the contract (token limit,
+  unit norm, dimension, known IDs) and writes `reference/manifest.json`
+  (contract, SHA-256 of model and corpus, statistics, metrics, exact top 20 per query)
+  as well as `docs.f32`/`queries.f32` (float32 little-endian, file order).
+- The reference is **checked in**: parity and quality tests of the following steps
+  thus run without lembed (Delphi, CI without `vendor/`).
+- Corpus size: **262 documents** (221 items, 41 articles; 61 with long text), **58
+  queries** (terse, bill-of-quantities style, colloquial), 164 grade-2 and 104 grade-1 pairs,
+  ~55 concepts across 10 trades, 11 hard negatives without their own query.
 
-### Basis-Metriken des Orakels (lembed + bge-m3 q8, Stand 2026-10-13)
+### Baseline metrics of the oracle (lembed + bge-m3 q8, state 2026-10-13)
 
-| nDCG@10 | Recall@10 (Grad 2) | MRR (erstes Grad-2-Dokument, volle Rangliste) |
+| nDCG@10 | Recall@10 (grade 2) | MRR (first grade-2 document, full ranking) |
 |---|---|---|
-| **0,896** | **0,974** | **0,928** |
+| **0.896** | **0.974** | **0.928** |
 
-Das ist die Messlatte für Gate 4/5 (nativer Encoder: nDCG@10 höchstens 1 Prozentpunkt
-darunter) und das Referenz-Ranking für Gate 2 (nativer Store im exakten Modus: identische
-Top-20; Plätze, deren Referenz-Scores weniger als 1e-6 auseinanderliegen, gelten als
-Gleichstand und dürfen tauschen — die Referenz hat echte Nachbarabstände ab ~2e-7, und
-andere Rundungspfade (Delphi, FMA, SIMD/int8 in Stufe 2) dürfen dort nicht als Fehler
-zählen). Gleiche Scores ordnen Generator und Store in Dateireihenfolge (= rowid). Die schwächsten Anfragen sind die erwartbar schweren:
-umgangssprachliche Kundenmails („Bad soll neue Fliesen an der Wand bekommen") und Wand- vs.
-Bodenfliesen — der Korpus trennt also, ist nicht trivial.
+This is the yardstick for gate 4/5 (native encoder: nDCG@10 at most 1 percentage point
+below) and the reference ranking for gate 2 (native store in exact mode: identical
+top 20; places whose reference scores are less than 1e-6 apart count as a
+tie and may swap — the reference has real neighbor distances from ~2e-7, and
+other rounding paths (Delphi, FMA, SIMD/int8 in stage 2) must not count as an error there). Equal scores are ordered by generator and store in file order (= rowid).
+The weakest queries are the expectedly hard ones:
+colloquial customer emails ("Bad soll neue Fliesen an der Wand bekommen") and wall vs.
+floor tiles — so the corpus does discriminate, it is not trivial.
 
-## Plan mit Prüfpunkten
+## Plan with checkpoints
 
-| # | Schritt | Umfang | Freigabe nur wenn |
+| # | Step | Scope | Release only if |
 |---|---|---|---|
-| 1 ✓ | Referenzvertrag: Modell-Hash, Runtime-Version, Token-Flags, Kontextgrenze, Metrik, **deutscher Testkorpus** — **erledigt 2026-10-13**, siehe „Referenzvertrag v1" | 1–2 Tage | festgelegt und dokumentiert |
-| 2a ✓ | Nativer Store, exakte Suche: float32-BLOB je Vektorraum, Vertrag persistiert + erzwungen, Fachfilter (`IFilteredVectorStore.SearchWhere`, read-only SQL auf Fachtabellen derselben Datei, vor Top-k), mehrere Räume je Datei, Eingabeprüfung — **erledigt 2026-10-13** (`mormot.ai.vectorstore.native`, Tests `test.llm.vectorstore.native`) | – | **Parität: alle 58 Referenzanfragen liefern die Top-20 der Referenz (Score je Rang ± 1e-5, Dokument je Rang identisch außer bei Beinahe-Gleichstand < 1e-6)**; FTS5-Schlüsselabfragen (Hybridsuche) funktionieren; Atomarität, Fehlerfälle, Neustart, Raumtrennung getestet |
-| 2b ✓ | Nativer Store, schnell: 1-Bit-Index im RAM + exakte float32-Nachbewertung, Generationszähler, parallele Anfragen, Benchmark `demos/rag/vector-bench.lpr` — **erledigt 2026-10-13** | – | über den Index mit voller Nachbewertung **identisch** zur Referenz; Recall@10 mit nur 20 von 262 Kandidaten **0,929** (echte bge-m3-Vektoren); Gate 5 s. u. |
-| 2c | IVF-Partitionierung (nur bei Bedarf, s. Gate-5-Ergebnis) | ~1–2 Wochen | Recall@10 ≥ 0,95 gegen exakten Scan bei 2 Mio × 1024; Einfügen/Löschen ohne Neutraining korrekt |
-| 3 → 1b | GGUF-Reader + UGM-Tokenizer (jetzt Phase 1b in [native-inference.md](native-inference.md), nach FP32-Phase 1a) | ~1 Woche | identische Token-IDs zu lembed auf ≥ 1000 Unicode-Fällen (wörtliche Sondertokens getrennt gegen `parse_special = false`); beschädigte Dateien sicher abgelehnt |
-| 4 | Encoder: skalare Referenz, dann Blocking/SIMD | mehrere Wochen | Cosine ≥ 0,999 je Fall, korrekte Normen, Batch = Einzel; nDCG@10 höchstens 1 Prozentpunkt unter lembed |
-| 5 | Messung auf Zielhardware | – | ≥ 80 % lembed-Durchsatz, ≤ 125 % Peak-RSS; Store-p95 ≤ 100 ms bei **2 Mio × 1024**, k = 10, vier Clients; Recall@10 ≥ 0,95 gegen exakten Scan; Store-RAM im konfigurierten Budget (Richtwert 2–4 GiB, Consumer-Hardware mit 32/64 GB); Erstindizierungs-Durchsatz für 2 Mio Texte ermittelt — sonst optimieren oder D stoppen |
-| 6 | Integration: FPC 3.2.2/3.2.4 + Delphi 7 bis 13; Extension-Download beim Konsumenten je Provider trennen | 2–3 Tage | danach Default „native", lembed bleibt expliziter Fallback |
+| 1 ✓ | Reference contract: model hash, runtime version, token flags, context limit, metric, **German test corpus** — **done 2026-10-13**, see "Reference contract v1" | 1–2 days | fixed and documented |
+| 2a ✓ | Native store, exact search: float32 BLOB per vector space, contract persisted + enforced, domain filters (`IFilteredVectorStore.SearchWhere`, read-only SQL on domain tables of the same file, before top-k), several spaces per file, input check — **done 2026-10-13** (`mormot.ai.vectorstore.native`, tests `test.llm.vectorstore.native`) | – | **Parity: all 58 reference queries deliver the reference's top 20 (score per rank ± 1e-5, document per rank identical except for a near-tie < 1e-6)**; FTS5 key queries (hybrid search) work; atomicity, error cases, restart, space separation tested |
+| 2b ✓ | Native store, fast: 1-bit index in RAM + exact float32 rescoring, generation counter, parallel queries, benchmark `demos/rag/vector-bench.lpr` — **done 2026-10-13** | – | through the index with full rescoring **identical** to the reference; recall@10 with only 20 of 262 candidates **0.929** (real bge-m3 vectors); gate 5 see below |
+| 2c | IVF partitioning (only if needed, see gate 5 result) | ~1–2 weeks | recall@10 ≥ 0.95 against exact scan at 2 million × 1024; insert/delete correct without retraining |
+| 3 → 1b | GGUF reader + UGM tokenizer (now phase 1b in [native-inference.md](native-inference.md), after FP32 phase 1a) | ~1 week | identical token IDs to lembed on ≥ 1000 Unicode cases (literal special tokens separately against `parse_special = false`); damaged files safely rejected |
+| 4 | Encoder: scalar reference, then blocking/SIMD | several weeks | cosine ≥ 0.999 per case, correct norms, batch = single; nDCG@10 at most 1 percentage point below lembed |
+| 5 | Measurement on target hardware | – | ≥ 80 % of lembed throughput, ≤ 125 % peak RSS; store p95 ≤ 100 ms at **2 million × 1024**, k = 10, four clients; recall@10 ≥ 0.95 against exact scan; store RAM within the configured budget (guideline 2–4 GiB, consumer hardware with 32/64 GB); initial-indexing throughput for 2 million texts determined — otherwise optimize or stop D |
+| 6 | Integration: FPC 3.2.2/3.2.4 + Delphi 7 to 13; separate the extension download at the consumer per provider | 2–3 days | then default "native", lembed remains an explicit fallback |
 
-Die Gate-Zahlen sind **Vorschläge**, noch nicht abgestimmt.
+The gate figures are **proposals**, not yet agreed.
 
-### Gate-5-Messung des Stores (2026-10-13)
+### Gate 5 measurement of the store (2026-10-13)
 
-2 Mio synthetische 1024-dim-Vektoren (aus den echten bge-m3-Referenzvektoren gemischt
-+ Rauschen, normiert), Datei 9,2 GB, WAL, Snapdragon X unter WSL (aarch64 — **ohne**
-Hardware-Popcount in mORMot; x86_64 mit POPCNT ist noch nicht gemessen):
+2 million synthetic 1024-dim vectors (mixed from the real bge-m3 reference vectors
++ noise, normalized), file 9.2 GB, WAL, Snapdragon X under WSL (aarch64 — **without**
+hardware popcount in mORMot; x86_64 with POPCNT is not yet measured):
 
-| Kandidaten | Recall@10 vs. exakt | p95 1 Client | p95 4 Clients |
+| Candidates | Recall@10 vs. exact | p95 1 client | p95 4 clients |
 |---|---|---|---|
-| 1000 | 0,94 | 81 ms | 89 ms |
-| **2000 (Default)** | **0,97** | **88 ms** | **105 ms** |
-| 4000 | 0,99 | 118 ms | 166 ms |
+| 1000 | 0.94 | 81 ms | 89 ms |
+| **2000 (default)** | **0.97** | **88 ms** | **105 ms** |
+| 4000 | 0.99 | 118 ms | 166 ms |
 
-Methode: Recall über die ersten **10** Referenzanfragen (Auflösung 0,01); Latenz aus den
-58 Referenzanfragen je Client (1 Client: 58 Proben, 4 Clients: 232), Cache warm, gleiche
-Reihenfolge — die Werte schwanken zwischen Läufen um einige ms. Einfügen 7 473 Zeilen/s
-(2 Mio in 4,5 min), Index laden 2,8–11 s je nach Dateicache (244 MiB; `WarmUp` beim
-Serverstart aufrufen), exakter Scan zum Vergleich 5,4 s je Anfrage. Recall-Gate (≥ 0,95)
-erfüllt, Latenz-Gate (p95 ≤ 100 ms bei 4 Clients) um wenige ms verfehlt — der
-Hamming-Scan dominiert. Nächste Hebel, falls nötig: Scan einer Anfrage über mehrere Kerne, NEON-/POPCNT-
-Kernel, IVF (2c) zur Verkleinerung der gescannten Menge.
+Method: recall over the first **10** reference queries (resolution 0.01); latency from the
+58 reference queries per client (1 client: 58 samples, 4 clients: 232), cache warm, same
+order — the values fluctuate between runs by a few ms. Insert 7,473 rows/s
+(2 million in 4.5 min), index load 2.8–11 s depending on the file cache (244 MiB; call `WarmUp` at
+server start), exact scan for comparison 5.4 s per query. Recall gate (≥ 0.95)
+met, latency gate (p95 ≤ 100 ms at 4 clients) missed by a few ms — the
+Hamming scan dominates. Next levers, if needed: scan of one query across several cores, NEON/POPCNT
+kernel, IVF (2c) to shrink the scanned set.
 
-## Offene Fragen (vor dem Start zu klären)
+## Open questions (to be clarified before the start)
 
-- ~~Metrik~~ — **entschieden**: Cosinus = Skalarprodukt auf Einheitsvektoren (Ranking
-  identisch zu L2), siehe „Referenzvertrag v1".
-- ~~Mengengerüst~~ — **beantwortet** (bis 2 Mio Artikel, Positionen ~2,6 Mio in 10
-  Jahren, siehe „Mengengerüst"): Quantisierung in v1 (1-Bit-Index, 2b), IVF nur bei Bedarf (2c).
-- ~~Zielhardware~~ — **beantwortet**: Consumer-Klasse, 32/64 GB RAM; 1-Bit-Index im RAM als Default (2b).
-- ~~Was eingebettet wird~~ — **beantwortet**: Texte von Artikeln bzw. Positionen, getrennte
-  Stores, Zweck Analyse.
-- ~~Modell~~ — **beantwortet**: bge-m3 lokal + IONOS (BGE M3) als externer Anbieter;
-  ein kleineres Modell nur, falls der lokale Durchsatz nicht reicht.
-- ~~Fachfilter~~ — **beantwortet**, siehe „Anwendungsfall und Fachfilter".
-- ~~neural-api-Beitrag~~ — **erledigt**: Issue
-  [#225](https://github.com/joaopauloschuler/neural-api/issues/225) am 2026-10-14 ohne
-  Antwort als „not planned" geschlossen; eigene Engine ([native-inference.md](native-inference.md)).
-- Maximale Kontextlänge für Embeddings (512? 2048?) — bestimmt Speicherbedarf der
-  Attention.
-- ~~Option D oder direkt neural-api?~~ — **entschieden**: eigene Engine, Option D geht
-  als Phase 1 darin auf.
-- Wird der heutige `TVec0Store` nach Teil A gelöscht (Greenfield) oder als Fallback
-  behalten?
+- ~~Metric~~ — **decided**: cosine = dot product on unit vectors (ranking
+  identical to L2), see "Reference contract v1".
+- ~~Quantity structure~~ — **answered** (up to 2 million articles, items ~2.6 million in 10
+  years, see "Quantity structure"): quantization in v1 (1-bit index, 2b), IVF only if needed (2c).
+- ~~Target hardware~~ — **answered**: consumer class, 32/64 GB RAM; 1-bit index in RAM as default (2b).
+- ~~What is embedded~~ — **answered**: texts of articles or items, separate
+  stores, purpose analysis.
+- ~~Model~~ — **answered**: bge-m3 locally + IONOS (BGE M3) as external provider;
+  a smaller model only if local throughput is not enough.
+- ~~Domain filters~~ — **answered**, see "Use case and domain filters".
+- ~~neural-api contribution~~ — **done**: issue
+  [#225](https://github.com/joaopauloschuler/neural-api/issues/225) closed as "not planned" on 2026-10-14 without
+  a reply; own engine ([native-inference.md](native-inference.md)).
+- Maximum context length for embeddings (512? 2048?) — determines the memory needs of
+  the attention.
+- ~~Option D or directly neural-api?~~ — **decided**: own engine, option D is absorbed
+  as phase 1 in it.
+- Will today's `TVec0Store` be deleted after part A (greenfield) or kept
+  as a fallback?

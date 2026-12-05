@@ -1,32 +1,32 @@
 <#
-  Baut + laeuft die Testsuiten dieser Extension mit Delphi (dcc64, Win64).
-  Pendant zu scripts/run-fpc-tests.sh und scripts/run-fpc-llm-tests.sh.
+  Builds and runs the test suites of this extension with Delphi (dcc64, Win64).
+  Counterpart of scripts/run-fpc-tests.sh and scripts/run-fpc-llm-tests.sh.
 
-  FPC ist Referenz-Compiler. Die Extension baut mit Delphi 7 bis 13; dieses Skript
-  prueft das obere Ende, Delphi 13 (Compiler-Version 37.0). Das untere Ende, Delphi 7
-  (Win32), prueft run-delphi7-tests.ps1.
+  FPC is the reference compiler. The extension builds with Delphi 7 to 13; this
+  script checks the upper end, Delphi 13 (compiler version 37.0). The lower end,
+  Delphi 7 (Win32), is checked by run-delphi7-tests.ps1.
 
-  Beispiele:
-    .\scripts\run-delphi-tests.ps1                  # alle Suiten (MCP, LLM, Inferenz)
-    .\scripts\run-delphi-tests.ps1 -Suite mcp       # eine Suite
-    .\scripts\run-delphi-tests.ps1 -ShowAll         # voller Compiler- + Testlog
-    .\scripts\run-delphi-tests.ps1 -Dcc 'C:\...\dcc64.exe'   # expliziter Compiler, ohne Versionspruefung
+  Examples:
+    .\scripts\run-delphi-tests.ps1                  # all suites (MCP, LLM, inference)
+    .\scripts\run-delphi-tests.ps1 -Suite mcp       # one suite
+    .\scripts\run-delphi-tests.ps1 -ShowAll         # full compiler + test log
+    .\scripts\run-delphi-tests.ps1 -Dcc 'C:\...\dcc64.exe'   # explicit compiler, no version check
 
-  mORMot2: $env:MORMOT2_ROOT, sonst das Submodul-Layout des Konsumenten
-  (<konsument>\shared\delphi\libs\_git_Synopse2, drei Ebenen ueber diesem Repo).
-  Ausgabe: bin\delphi\ (gitignored). Die .lpr-Programme werden dort als .dpr
-  abgelegt - dcc akzeptiert nur eine .dpr als Projektdatei.
-  Auf ARM64-Windows laufen die x64-Testprogramme unter Emulation (Prism).
+  mORMot2: $env:MORMOT2_ROOT, otherwise the submodule layout of the consumer
+  (<consumer>\shared\delphi\libs\_git_Synopse2, three levels above this repo).
+  Output: bin\delphi\ (gitignored). The .lpr programs are placed there as .dpr
+  - dcc accepts only a .dpr as project file.
+  On ARM64 Windows the x64 test programs run under emulation (Prism).
 #>
 [CmdletBinding()]
 param(
   [ValidateSet('all', 'mcp', 'llm', 'infer')]
   [string]$Suite = 'all',
-  # Pfad zu dcc64.exe; gesetzt = ohne Versionspruefung (bewusste Gegenprobe)
+  # path to dcc64.exe; if set = without version check (deliberate counter-check)
   [string]$Dcc = $env:DCC64,
   [switch]$ShowAll,
-  # nur uebersetzen, nicht laufen lassen (z. B. um das Binary auf einem
-  # anderen Rechner zu testen; unter x64-Emulation dauert die Suite Stunden)
+  # compile only, do not run (e.g. to test the binary on another machine;
+  # under x64 emulation the suite takes hours)
   [switch]$BuildOnly
 )
 
@@ -36,23 +36,23 @@ $baseline = '37.0'   # Delphi 13
 $lai = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $mormot2 = if ($env:MORMOT2_ROOT) { $env:MORMOT2_ROOT } else { Join-Path $lai '..\..\..\shared\delphi\libs\_git_Synopse2' }
 if (-not (Test-Path (Join-Path $mormot2 'src\mormot.defines.inc'))) {
-  throw "mORMot2-Quellbaum nicht gefunden unter '$mormot2' - MORMOT2_ROOT setzen."
+  throw "mORMot2 source tree not found at '$mormot2' - set MORMOT2_ROOT."
 }
 $mormot2 = (Resolve-Path $mormot2).Path
 
-# --- Compiler: explizit (ohne Pruefung) oder das installierte Delphi 13 ---
+# --- Compiler: explicit (without check) or the installed Delphi 13 ---
 if ([string]::IsNullOrWhiteSpace($Dcc)) {
   $bds = if ($env:BDS) { $env:BDS } else { Join-Path ${env:ProgramFiles(x86)} "Embarcadero\Studio\$baseline" }
   $Dcc = Join-Path $bds 'bin\dcc64.exe'
   if (-not (Test-Path $Dcc)) {
-    throw "dcc64.exe nicht gefunden unter '$Dcc' - Delphi 13 installieren oder -Dcc angeben."
+    throw "dcc64.exe not found at '$Dcc' - install Delphi 13 or pass -Dcc."
   }
   $banner = (& $Dcc --version 2>&1 | Out-String).Trim()
   if ($banner -notmatch "version $([regex]::Escape($baseline))") {
-    throw "'$Dcc' ist nicht Delphi 13 (Compiler $baseline): $banner. Bewusst uebersteuern mit -Dcc."
+    throw "'$Dcc' is not Delphi 13 (compiler $baseline): $banner. Override deliberately with -Dcc."
   }
 } else {
-  if (-not (Test-Path $Dcc)) { throw "dcc64.exe nicht gefunden: '$Dcc'" }
+  if (-not (Test-Path $Dcc)) { throw "dcc64.exe not found: '$Dcc'" }
   $bds = Split-Path -Parent (Split-Path -Parent $Dcc)
 }
 $compilerVersion = if ((& $Dcc --version 2>&1 | Out-String) -match 'version (\d+\.\d+)') { $Matches[1] } else { '?' }
@@ -67,15 +67,15 @@ $out = Join-Path $lai 'bin\delphi'
 $dcu = Join-Path $out 'dcu'
 New-Item -ItemType Directory -Force -Path $dcu | Out-Null
 
-# vec0 selbst finden (wie run-fpc-llm-tests.sh): ohne SQLITE_EXT_DIR ueberspringt
-# sich der Vectorstore-Test stumm und sieht trotzdem wie ein Lauf aus
+# find vec0 ourselves (like run-fpc-llm-tests.sh): without SQLITE_EXT_DIR the
+# vectorstore test silently skips itself and still looks like a run
 $ext = Join-Path $lai 'vendor\sqlite-ext\x86_64-win64'
-# nur fuer diesen Lauf: am Ende wiederhergestellt, sonst erbt ein spaeterer Lauf
-# in derselben PowerShell (etwa der Win32-Lauf mit Delphi 7) die 64-Bit-vec0
+# for this run only: restored at the end, otherwise a later run in the same
+# PowerShell (e.g. the Win32 run with Delphi 7) inherits the 64-bit vec0
 $extDirBefore = $env:SQLITE_EXT_DIR
 if (-not $env:SQLITE_EXT_DIR -and (Test-Path $ext)) {
   $env:SQLITE_EXT_DIR = $ext
-  Write-Host ">>> SQLITE_EXT_DIR=$ext (vec0 gefunden)"
+  Write-Host ">>> SQLITE_EXT_DIR=$ext (vec0 found)"
 }
 
 $suites = if ($Suite -eq 'all') { @('mcp', 'llm', 'infer') } else { @($Suite) }
@@ -88,9 +88,9 @@ foreach ($s in $suites) {
   Copy-Item (Join-Path $lai "tests\$prog.lpr") $dpr -Force
 
   Write-Host ">>> $prog (x86_64-win64, Delphi $compilerVersion)"
-  # -B: immer alles neu uebersetzen - dieselbe Lehre wie in run-fpc-tests.sh: ein
-  # Gate, das einen veralteten Kompilat-Cache testet, belegt Fixes, die nicht drin
-  # sind. -GD: Map-Datei, damit mORMot Exception-Adressen auf Unit/Zeile aufloest.
+  # -B: always recompile everything - same lesson as in run-fpc-tests.sh: a
+  # gate that tests a stale compiled-unit cache proves fixes that are not in
+  # there. -GD: map file, so that mORMot resolves exception addresses to unit/line.
   & $Dcc -B -Q -GD "-U$($units -join ';')" "-I$($inc -join ';')" "-R$src" `
     "-O$(Join-Path $mormot2 'static\delphi')" '-NSSystem;Winapi;System.Win;Data;Data.Win;Xml' `
     "-NU$dcu" "-E$out" $dpr *> $buildLog
@@ -99,15 +99,15 @@ foreach ($s in $suites) {
   if ($ShowAll) {
     Get-Content $buildLog
   } else {
-    # Meldungen sind lokalisiert (englisch/deutsch). Fehler immer zeigen, Warnungen
-    # nur aus den eigenen Quellen - die aus mORMot2 selbst sind nicht unsere.
+    # Messages are localized (English/German). Always show errors, warnings
+    # only from our own sources - those from mORMot2 itself are not ours.
     Select-String -Path $buildLog -Pattern '(Error|Fatal|Fehler|Schwerwiegend):' | ForEach-Object Line
     Select-String -Path $buildLog -Pattern '(Warning|Warnung):' |
       Where-Object { $_.Line -notmatch '\\mormot\.(core|net|db|orm|rest|crypt|lib|soa|app|misc|script|tools)\.' } |
       ForEach-Object Line
   }
   if ($rc -ne 0) {
-    Write-Host "FAIL(compile): $prog (rc=$rc) - Details: $buildLog" -ForegroundColor Red
+    Write-Host "FAIL(compile): $prog (rc=$rc) - details: $buildLog" -ForegroundColor Red
     Get-Content $buildLog -Tail 15
     $failed++
     continue
@@ -118,7 +118,7 @@ foreach ($s in $suites) {
     continue
   }
 
-  # mORMot-TSynTests: ohne Parameter -> Run; ExitCode spiegelt fehlgeschlagene Assertions
+  # mORMot TSynTests: without parameters -> Run; exit code reflects failed assertions
   $runOut = & (Join-Path $out "$prog.exe") 2>&1
   $runRc = $LASTEXITCODE
   $runOut | Set-Content -Path $testLog -Encoding utf8
@@ -127,7 +127,7 @@ foreach ($s in $suites) {
   if (($runRc -eq 0) -and $summary) {
     Write-Host "PASS: $prog - $($summary.Line.Trim()) (Log: $testLog)"
   } else {
-    Write-Host "FAIL: $prog (rc=$runRc) - Voller Log: $testLog" -ForegroundColor Red
+    Write-Host "FAIL: $prog (rc=$runRc) - full log: $testLog" -ForegroundColor Red
     $runOut | Select-String -Pattern '(^!|FAILED|Exception)' | Select-Object -First 30 | ForEach-Object Line
     $failed++
   }

@@ -1,27 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Baut + laeuft die mORMot-Testsuite des LLM-Clients (mormot.ai.llm.*) unter
-# Linux/FPC, i. d. R. ueber WSL. Modelliert nach run-fpc-tests.sh (gleiche
-# mORMot-Pfad-/Static-Verdrahtung); Runner ist mORMot-TSynTests (llm.tests.lpr).
+# Builds + runs the mORMot test suite of the LLM client (mormot.ai.llm.*) under
+# Linux/FPC, usually via WSL. Modeled after run-fpc-tests.sh (same
+# mORMot path/static wiring); the runner is mORMot TSynTests (llm.tests.lpr).
 #
-#   run-fpc-llm-tests.sh            # bauen + ausfuehren
-#   VERBOSE=1 run-fpc-llm-tests.sh  # vollen Compiler-/Testlog zeigen
+#   run-fpc-llm-tests.sh            # build + run
+#   VERBOSE=1 run-fpc-llm-tests.sh  # show the full compiler/test log
 #
-# Logs: bin/fpc/llm.tests.buildlog (Compiler)
-#       bin/fpc/llm.tests.log      (Testlauf)
-# ExitCode <> 0 bei Compile- oder Testfehlern.
+# Logs: bin/fpc/llm.tests.buildlog (compiler)
+#       bin/fpc/llm.tests.log      (test run)
+# Exit code <> 0 on compile or test failures.
 
-# Wurzel dieser Extension (scripts/..) - unabhaengig vom Einbindungsort.
+# Root of this extension (scripts/..) - independent of where it is embedded.
 LAI="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Compiler fest auf die Baseline (setzt $FPC/$FPC_VERSION, Override: FPC=<compiler>).
+# Compiler pinned to the baseline (sets $FPC/$FPC_VERSION, override: FPC=<compiler>).
 source "$LAI/scripts/fpc-env.sh"
-# Konsumenten-Repo: im Submodul-Fall liegt die Extension unter
-# <konsument>/shared/delphi/landrixai, also drei Ebenen ueber LAI. Nur noch
-# fuer den mORMot2-Default unten relevant.
+# Consumer repo: in the submodule case the extension lives under
+# <consumer>/shared/delphi/landrixai, i.e. three levels above LAI. Only still
+# relevant for the mORMot2 default below.
 ROOT="$(cd "$LAI/../../.." && pwd)"
-# mORMot2-Quellbaum: per MORMOT2_ROOT frei setzbar (Standalone-Klon dieser
-# Extension); ohne Override gilt der Submodul-Pfad im Konsumenten-Repo.
+# mORMot2 source tree: freely settable via MORMOT2_ROOT (standalone clone of this
+# extension); without an override the submodule path in the consumer repo applies.
 MORMOT2="${MORMOT2_ROOT:-$ROOT/shared/delphi/libs/_git_Synopse2}"
 SRC="$MORMOT2/src"
 STATIC="$MORMOT2/static"
@@ -32,14 +32,14 @@ UNIT_OUT="$OUT/lib/$FPC_VERSION"
 TARGET="${TARGET:-linux}"
 ARCH="${ARCH:-$("$FPC" -iTP)}"
 
-# vec0 selbst finden. Die Extension liegt (gitignored) im Repo, aber der
-# Vectorstore-Test ueberspringt sich stumm ohne SQLITE_EXT_DIR - und meldet
-# dabei "1 assertion passed", sieht also aus wie ein Lauf. Dieselbe Klasse wie
-# der fehlende Rebuild: ein Gate, das weniger prueft als es koennte, und das
-# nicht sagt. Ein explizit gesetztes SQLITE_EXT_DIR gewinnt weiterhin.
+# Find vec0 ourselves. The extension lives (gitignored) in the repo, but the
+# vectorstore test silently skips itself without SQLITE_EXT_DIR - and reports
+# "1 assertion passed" while doing so, i.e. it looks like a run. Same class as
+# the missing rebuild: a gate that checks less than it could, and does not say
+# so. An explicitly set SQLITE_EXT_DIR still wins.
 if [ -z "${SQLITE_EXT_DIR:-}" ] && [ -d "$LAI/vendor/sqlite-ext/$ARCH-$TARGET" ]; then
   export SQLITE_EXT_DIR="$LAI/vendor/sqlite-ext/$ARCH-$TARGET"
-  echo ">>> SQLITE_EXT_DIR=$SQLITE_EXT_DIR (vec0 gefunden)"
+  echo ">>> SQLITE_EXT_DIR=$SQLITE_EXT_DIR (vec0 found)"
 fi
 
 UNITS="$SRC/app;$SRC/core;$SRC/crypt;$SRC/db;$SRC/lib;$SRC/net;$SRC/orm;$SRC/rest;$SRC/soa;$SRC/script;$SRC/misc;$SRC/tools/mget"
@@ -51,14 +51,14 @@ TESTLOG="$OUT/$PROG.log"
 
 mkdir -p "$UNIT_OUT"
 
-# Die eigenen Units IMMER neu uebersetzen. FPC erkennt eine geaenderte .pas
-# neben einer bestehenden .ppu in $UNIT_OUT hier nicht zuverlaessig: eine
-# Aenderung an src/mormot.ai.mcp.pas lief nachweislich gegen den alten Binary
-# durch (der Test blieb gruen, obwohl der Fix ausgebaut war), erst eine
-# Aenderung unter tests/ loeste den Rebuild aus. Ein Gate, das Quellaenderungen
-# ignoriert, ist schlimmer als gar keins - es belegt Fixes, die nicht drin sind.
-# Nur die eigenen Units wegwerfen: der mORMot2-Cache bleibt stehen, sonst
-# kostet jeder Lauf Minuten statt Sekunden.
+# ALWAYS recompile our own units. FPC does not reliably detect a changed .pas
+# next to an existing .ppu in $UNIT_OUT here: a change to src/mormot.ai.mcp.pas
+# demonstrably ran through against the old binary (the test stayed green although
+# the fix was removed), only a change under tests/ triggered the rebuild. A gate
+# that ignores source changes is worse than none at all - it proves fixes that
+# are not in there.
+# Discard only our own units: the mORMot2 cache stays, otherwise every run
+# costs minutes instead of seconds.
 rm -f "$UNIT_OUT"/mormot.ai.*.ppu "$UNIT_OUT"/mormot.ai.*.o
 rm -f "$UNIT_OUT"/test.*.ppu "$UNIT_OUT"/test.*.o
 
@@ -83,7 +83,7 @@ else
 fi
 
 if [ $rc -ne 0 ]; then
-  echo "FAIL(compile): $PROG (rc=$rc) - Details: $BUILDLOG" >&2
+  echo "FAIL(compile): $PROG (rc=$rc) - details: $BUILDLOG" >&2
   tail -25 "$BUILDLOG" >&2
   exit $rc
 fi
@@ -104,6 +104,6 @@ if [ "$run_rc" -eq 0 ] && grep -qiE 'Failed +0|0 +failed|Assertion' "$TESTLOG"; 
   exit 0
 fi
 
-echo "FAIL: $PROG (run_rc=$run_rc). (Voller Log: $TESTLOG)" >&2
+echo "FAIL: $PROG (run_rc=$run_rc). (full log: $TESTLOG)" >&2
 tail -40 "$TESTLOG" >&2 || true
 exit 1

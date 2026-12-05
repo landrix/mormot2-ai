@@ -77,8 +77,8 @@ never a build input.
 
 ## Native inference engine: templates (code ported into src/infer/)
 
-  Allowed templates and their licences: docs/native-inference.md, "Vorlagen und
-  Lizenzen". For every port add an entry (Project / URL / Commit / Date / License /
+  Allowed templates and their licences: docs/native-inference.md, "Templates and
+  licences". For every port add an entry (Project / URL / Commit / Date / License /
   Files here that derive from it) and name project + commit in the header of each
   derived unit. Apache-2.0 sources (transformers, tokenizers) and the SentencePiece
   sources are looked up only, never ported - no entry here.

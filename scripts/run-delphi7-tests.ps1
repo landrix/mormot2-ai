@@ -1,27 +1,27 @@
 <#
-  Baut + laeuft die Testsuiten dieser Extension mit Delphi 7 (dcc32, Win32).
-  Pendant zu run-delphi-tests.ps1 (Delphi 13, Win64).
+  Builds and runs the test suites of this extension with Delphi 7 (dcc32, Win32).
+  Counterpart of run-delphi-tests.ps1 (Delphi 13, Win64).
 
-  Delphi 7 ist die aelteste Delphi-Version, die mORMot2 unterstuetzt. Die Extension
-  baut dort ohne Generics: Registries ueber TSynDictionary, typisierte Tools ueber
-  TMcpRecordTool (TMcpToolBase<T> gibt es nur mit HASGENERICS). Der Lauf hier
-  belegt das zur Laufzeit, nicht nur beim Uebersetzen - RTTI aus
-  Rtti.RegisterFromText, AnsiString-Text-I/O und Win32 verhalten sich anders.
+  Delphi 7 is the oldest Delphi version that mORMot2 supports. The extension
+  builds there without generics: registries via TSynDictionary, typed tools via
+  TMcpRecordTool (TMcpToolBase<T> exists only with HASGENERICS). The run here
+  proves that at run time, not only at compile time - RTTI from
+  Rtti.RegisterFromText, AnsiString text I/O and Win32 behave differently.
 
-  Beispiele:
-    .\scripts\run-delphi7-tests.ps1                 # alle Suiten (MCP, LLM, Inferenz)
-    .\scripts\run-delphi7-tests.ps1 -Suite mcp      # eine Suite
-    .\scripts\run-delphi7-tests.ps1 -ShowAll        # voller Compiler- + Testlog
+  Examples:
+    .\scripts\run-delphi7-tests.ps1                 # all suites (MCP, LLM, inference)
+    .\scripts\run-delphi7-tests.ps1 -Suite mcp      # one suite
+    .\scripts\run-delphi7-tests.ps1 -ShowAll        # full compiler + test log
     .\scripts\run-delphi7-tests.ps1 -Delphi7 'C:\Borland\Delphi7' -FastMM4 'C:\lib\FastMM4'
 
-  Delphi 7: -Delphi7 / $env:DELPHI7 (Installationsordner mit Bin\DCC32.EXE und
-  Lib). Die installierte Bin\dcc32.cfg wird nicht gebraucht: alle Pfade kommen
-  von hier (sie zeigt oft auf einen alten Installationsort).
-  FastMM4: -FastMM4 / $env:FASTMM4 (Ordner mit FastMM4.pas, FastMM4Messages.pas,
-  FastMM4Options.inc). mORMot2 bindet den Speichermanager unter Delphi 7 ueber
-  mormot.uses.inc ein; er ist eine eigene Bibliothek und liegt nicht im Repo.
-  mORMot2: $env:MORMOT2_ROOT, sonst das Submodul-Layout des Konsumenten.
-  Ausgabe: bin\delphi7\ (gitignored).
+  Delphi 7: -Delphi7 / $env:DELPHI7 (installation folder with Bin\DCC32.EXE and
+  Lib). The installed Bin\dcc32.cfg is not needed: all paths come from here
+  (it often points to an old installation location).
+  FastMM4: -FastMM4 / $env:FASTMM4 (folder with FastMM4.pas, FastMM4Messages.pas,
+  FastMM4Options.inc). Under Delphi 7, mORMot2 pulls in the memory manager via
+  mormot.uses.inc; it is a separate library and is not part of this repo.
+  mORMot2: $env:MORMOT2_ROOT, otherwise the submodule layout of the consumer.
+  Output: bin\delphi7\ (gitignored).
 #>
 [CmdletBinding()]
 param(
@@ -30,8 +30,8 @@ param(
   [string]$Delphi7 = $env:DELPHI7,
   [string]$FastMM4 = $env:FASTMM4,
   [switch]$ShowAll,
-  # nur uebersetzen, nicht laufen lassen (z. B. um das Binary auf einem
-  # anderen Rechner zu testen; unter x64-Emulation dauert die Suite Stunden)
+  # compile only, do not run (e.g. to test the binary on another machine;
+  # under x64 emulation the suite takes hours)
   [switch]$BuildOnly
 )
 
@@ -40,27 +40,27 @@ $ErrorActionPreference = 'Stop'
 $lai = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $mormot2 = if ($env:MORMOT2_ROOT) { $env:MORMOT2_ROOT } else { Join-Path $lai '..\..\..\shared\delphi\libs\_git_Synopse2' }
 if (-not (Test-Path (Join-Path $mormot2 'src\mormot.defines.inc'))) {
-  throw "mORMot2-Quellbaum nicht gefunden unter '$mormot2' - MORMOT2_ROOT setzen."
+  throw "mORMot2 source tree not found at '$mormot2' - set MORMOT2_ROOT."
 }
 $mormot2 = (Resolve-Path $mormot2).Path
 
 if ([string]::IsNullOrWhiteSpace($Delphi7)) {
-  # Ablageort auf dem Entwicklungsrechner; anderswo -Delphi7 oder DELPHI7 setzen
+  # location on the development machine; elsewhere set -Delphi7 or DELPHI7
   $Delphi7 = Join-Path $lai '..\..\..\..\Borland\Delphi7'
 }
 $Dcc = Join-Path $Delphi7 'Bin\DCC32.EXE'
 if (-not (Test-Path $Dcc)) {
-  throw "DCC32.EXE nicht gefunden unter '$Dcc' - -Delphi7 oder DELPHI7 setzen."
+  throw "DCC32.EXE not found at '$Dcc' - set -Delphi7 or DELPHI7."
 }
 $Delphi7 = (Resolve-Path $Delphi7).Path
 $banner = (& $Dcc 2>&1 | Select-Object -First 1 | Out-String).Trim()
 if ($banner -notmatch 'Version 15\.0') {
-  throw "'$Dcc' ist nicht Delphi 7 (Compiler 15.0): $banner"
+  throw "'$Dcc' is not Delphi 7 (compiler 15.0): $banner"
 }
 
 if ([string]::IsNullOrWhiteSpace($FastMM4) -or
     -not (Test-Path (Join-Path $FastMM4 'FastMM4.pas'))) {
-  throw "FastMM4.pas nicht gefunden ('$FastMM4') - -FastMM4 oder FASTMM4 setzen."
+  throw "FastMM4.pas not found ('$FastMM4') - set -FastMM4 or FASTMM4."
 }
 $FastMM4 = (Resolve-Path $FastMM4).Path
 
@@ -74,21 +74,21 @@ $out = Join-Path $lai 'bin\delphi7'
 $dcu = Join-Path $out 'dcu'
 New-Item -ItemType Directory -Force -Path $dcu | Out-Null
 
-# vec0 gibt es nur als 64-Bit-Bibliothek: ein Win32-Prozess kann sie nicht laden.
-# Ein (geerbtes) SQLITE_EXT_DIR gilt hier nur, wenn es auf ein i386-win32-Bundle
-# zeigt; sonst ueberspringt sich der vec0-Test, und das wird gemeldet.
+# vec0 exists only as a 64-bit library: a Win32 process cannot load it.
+# An (inherited) SQLITE_EXT_DIR only counts here if it points to an i386-win32
+# bundle; otherwise the vec0 test skips itself, and that is reported.
 $extDirBefore = $env:SQLITE_EXT_DIR
 if ($env:SQLITE_EXT_DIR -and ($env:SQLITE_EXT_DIR -notmatch 'i386-win32')) {
-  Write-Host ">>> SQLITE_EXT_DIR=$($env:SQLITE_EXT_DIR) ist kein Win32-Bundle - fuer diesen Lauf ignoriert"
+  Write-Host ">>> SQLITE_EXT_DIR=$($env:SQLITE_EXT_DIR) is not a Win32 bundle - ignored for this run"
   $env:SQLITE_EXT_DIR = $null
 }
 $ext = Join-Path $lai 'vendor\sqlite-ext\i386-win32'
 if (-not $env:SQLITE_EXT_DIR -and (Test-Path $ext)) {
   $env:SQLITE_EXT_DIR = $ext
-  Write-Host ">>> SQLITE_EXT_DIR=$ext (vec0 gefunden)"
+  Write-Host ">>> SQLITE_EXT_DIR=$ext (vec0 found)"
 }
 if (-not $env:SQLITE_EXT_DIR) {
-  Write-Host '>>> kein Win32-vec0: der vec0-Test der LLM-Suite wird uebersprungen'
+  Write-Host '>>> no Win32 vec0: the vec0 test of the LLM suite is skipped'
 }
 
 $suites = if ($Suite -eq 'all') { @('mcp', 'llm', 'infer') } else { @($Suite) }
@@ -99,14 +99,14 @@ foreach ($s in $suites) {
   $buildLog = Join-Path $out "$prog.buildlog"
   $testLog = Join-Path $out "$prog.log"
   Copy-Item (Join-Path $lai "tests\$prog.lpr") $dpr -Force
-  # ein altes Programm darf nie fuer einen neuen Build laufen: beide moeglichen
-  # Namen (Delphi 7 kuerzt "mcp.tests" auf mcp.exe) vorher entfernen
+  # an old program must never run for a new build: remove both possible
+  # names beforehand (Delphi 7 shortens "mcp.tests" to mcp.exe)
   Remove-Item (Join-Path $out "$s.exe"), (Join-Path $out "$prog.exe") -ErrorAction SilentlyContinue
 
   Write-Host ">>> $prog (i386-win32, Delphi 7)"
-  # -B: immer alles neu uebersetzen (siehe run-delphi-tests.ps1). -N: Unit-Ausgabe
-  # (Delphi 7 kennt -NU noch nicht). -GD: Map-Datei fuer mORMots Stacktraces.
-  # dcc32 liest Pfade mit Leerzeichen nur in Anfuehrungszeichen.
+  # -B: always recompile everything (see run-delphi-tests.ps1). -N: unit output
+  # (Delphi 7 does not know -NU yet). -GD: map file for mORMot stack traces.
+  # dcc32 reads paths with spaces only in quotes.
   & $Dcc -B -Q -GD "-U$($units -join ';')" "-I$($inc -join ';')" "-R$($units -join ';')" `
     "-O$(Join-Path $mormot2 'static\delphi')" "-N$dcu" "-E$out" $dpr *> $buildLog
   $rc = $LASTEXITCODE
@@ -120,7 +120,7 @@ foreach ($s in $suites) {
       ForEach-Object Line
   }
   if ($rc -ne 0) {
-    Write-Host "FAIL(compile): $prog (rc=$rc) - Details: $buildLog" -ForegroundColor Red
+    Write-Host "FAIL(compile): $prog (rc=$rc) - details: $buildLog" -ForegroundColor Red
     Get-Content $buildLog -Tail 15
     $failed++
     continue
@@ -131,7 +131,7 @@ foreach ($s in $suites) {
     continue
   }
 
-  # Delphi 7 kennt keine Punkte im Programmnamen: aus "mcp.tests" wird mcp.exe
+  # Delphi 7 does not allow dots in the program name: "mcp.tests" becomes mcp.exe
   $exe = Join-Path $out "$s.exe"
   if (-not (Test-Path $exe)) { $exe = Join-Path $out "$prog.exe" }
   $runOut = & $exe 2>&1
@@ -142,7 +142,7 @@ foreach ($s in $suites) {
   if (($runRc -eq 0) -and $summary) {
     Write-Host "PASS: $prog - $($summary.Line.Trim()) (Log: $testLog)"
   } else {
-    Write-Host "FAIL: $prog (rc=$runRc) - Voller Log: $testLog" -ForegroundColor Red
+    Write-Host "FAIL: $prog (rc=$runRc) - full log: $testLog" -ForegroundColor Red
     $runOut | Select-String -Pattern '(^!|FAILED|Exception)' | Select-Object -First 30 | ForEach-Object Line
     $failed++
   }
