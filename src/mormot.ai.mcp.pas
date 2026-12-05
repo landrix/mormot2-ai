@@ -1681,6 +1681,10 @@ function McpHeaderValue(const aHeaders, aName: RawUtf8): RawUtf8;
 // - on failure aDoc is cleared, so a caller ignoring the result sees no object
 // - every entry point taking a client body uses it (ParseRequest, the header
 //   check, the HTTP transport), so all of them share one notion of "valid"
+// - custom variants are never tried (dvoJsonParseDoNotTryCustomVariants is
+//   always added): wire JSON stays JSON - with mORMot's BSON unit linked, an
+//   object like {"$oid":"..."} would otherwise become a BSON value and stop
+//   being an object, e.g. a valid tools/call `arguments`
 function McpInitJsonComplete(var aDoc: TDocVariantData; const aJson: RawUtf8;
   aOptions: TDocVariantOptions): boolean;
 
@@ -3016,10 +3020,11 @@ begin
   // squarely on the isError side, because that is the half a model can
   // 'use to self-correct and retry with adjusted parameters'
   // (docs/specs/mcp-2026-07-28/server/tools.mdx:760-783). A -32602 would be
-  // the protocol half - reserved there for an unknown tool or a malformed
-  // CallToolRequest envelope, and `arguments` is untyped in that envelope
-  // (schema.mdx CallToolRequestParams), so a mismatch against the TOOL's own
-  // inputSchema is not an envelope violation. Same shape as the rag tool's
+  // the protocol half - reserved there for an unknown tool or a request that
+  // does not satisfy the CallToolRequest schema, where `arguments` is only
+  // typed as an object (schema.mdx CallToolRequestParams; a non-object is
+  // refused with -32602 in ExecuteToolCall), so a mismatch against the TOOL's
+  // own inputSchema is not an envelope violation. Same shape as the rag tool's
   // empty-query refusal.
   // The buffer is zeroed (InitZero) and finalized below whatever happens: the
   // parser may have filled managed fields (strings, dynamic arrays) before it
@@ -4480,6 +4485,36 @@ begin
   result := variant(doc);
 end;
 
+const
+  MCP_MSG_ARGUMENTS_NOT_OBJECT =
+    'Invalid params for tools/call: ''arguments'' must be an object';
+
+// the `arguments` member of tools/call params: optional, but an object when
+// present ({[key: string]: unknown} in schema.mdx CallToolRequestParams)
+// - the key is matched case-sensitively, as JSON keys are: "Arguments" is
+//   another member, and a case-insensitive lookup could pick it first and let
+//   a malformed `arguments` through (or refuse a valid one)
+// - returns false if the member is present and not an object, which does not
+//   satisfy the CallToolRequest schema (-32602, not a tool error); aArgs is
+//   Null when the member is absent
+// - Preflight, ExecuteToolCall and McpValidateParamHeaders all read it here,
+//   so the header check, a streaming hook and the tool see the same value
+function McpToolCallArguments(aParams: PDocVariantData;
+  out aArgs: variant): boolean;
+var
+  idx: PtrInt;
+begin
+  result := true;
+  aArgs := Null;
+  if aParams = nil then
+    exit;
+  idx := aParams^.GetValueIndex('arguments', 9, {casesensitive=}true);
+  if idx < 0 then
+    exit;
+  aArgs := aParams^.Values[idx];
+  result := _Safe(aArgs)^.IsObject;
+end;
+
 function TMcpServer.ExecuteToolCall(const aParams: variant;
   const aContext: TMcpCallContext): variant;
 var
@@ -4498,7 +4533,12 @@ begin
   if not doc^.GetAsRawUtf8('name', toolName) then
     raise EMcpInvalidParams.CreateU('Missing tool name in tools/call');
 
-  args := doc^.GetValueOrDefault('arguments', Null);
+  // Preflight refuses a non-object `arguments` already; checked again here
+  // for a notification, which Preflight lets through. It used to reach the
+  // tool, which read a scalar as '{}' and ran a tool without required
+  // parameters as if no arguments had been sent.
+  if not McpToolCallArguments(doc, args) then
+    raise EMcpInvalidParams.CreateU(MCP_MSG_ARGUMENTS_NOT_OBJECT);
 
   fSafe.Lock;
   try
@@ -4673,6 +4713,7 @@ function TMcpServer.Preflight(const aRequestJson: RawUtf8;
   out aErrorJson: RawUtf8; out aHttpStatus: integer): boolean;
 var
   metaError: TMcpError;
+  args: variant;
 begin
   result := false;
   aErrorJson := '';
@@ -4737,6 +4778,19 @@ begin
     aErrorJson := fProcessor.CreateError(aRequestId, JSONRPC_METHOD_NOT_FOUND,
       'Method not found: ' + aMethod);
     aHttpStatus := HTTP_MCP_NOT_FOUND;
+    exit;
+  end;
+
+  // A tools/call whose `arguments` is not an object breaks the CallToolRequest
+  // schema: refused here, before any dispatch, so a streaming hook never
+  // handles it either. -32602 is an application outcome with no status of its
+  // own (McpHttpStatus), hence 200.
+  if (McpMethodFromName(aMethod) = mcpToolsCall) and
+     not McpToolCallArguments(_Safe(aParams), args) then
+  begin
+    aErrorJson := fProcessor.CreateError(aRequestId, JSONRPC_INVALID_PARAMS,
+      MCP_MSG_ARGUMENTS_NOT_OBJECT);
+    aHttpStatus := HTTP_MCP_SUCCESS;
     exit;
   end;
 
@@ -5178,7 +5232,7 @@ var
   i, k, idx: PtrInt;
   headerValue, bodyValue: RawUtf8;
   hasBodyValue: boolean;
-  value: variant;
+  value, argsValue: variant;
   headerNum, bodyNum: Int64;
 begin
   result := true;
@@ -5191,8 +5245,11 @@ begin
   mirrored := aServer.ToolHeaderParams(params^.U['name']);
   if mirrored = nil then
     exit;
-  if not params^.GetAsDocVariant('arguments', args) or
-     not args^.IsObject then
+  // the same exact-case member the tool receives (McpToolCallArguments)
+  if McpToolCallArguments(params, argsValue) and
+     not VarIsEmptyOrNull(argsValue) then
+    args := _Safe(argsValue)
+  else
     args := nil;
   for i := 0 to high(mirrored) do
   begin
@@ -5204,6 +5261,9 @@ begin
     begin
       if node = nil then
         break;
+      // case-insensitive on purpose, unlike `arguments` itself: the record
+      // loader of a typed tool takes "A" for the schema property "a", so the
+      // header must be compared with the value the tool will read
       idx := node^.GetValueIndex(mirrored[i].Path[k]);
       if idx < 0 then
       begin
@@ -5292,6 +5352,7 @@ var
   endOfJson: AnsiChar;
 begin
   result := false;
+  include(aOptions, dvoJsonParseDoNotTryCustomVariants);
   if HasNonJsonControlChar(aJson) then
     // callers typically pass a never-initialized local record: give it a
     // defined state before Clear below reads VType (as InitJson would have)

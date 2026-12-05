@@ -366,7 +366,7 @@ begin
     
   Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders +
     'Access-Control-Allow-Origin: ' + fCorsOrigins + #13#10 +
-    'Access-Control-Allow-Methods: POST, GET, OPTIONS' + #13#10 +
+    'Access-Control-Allow-Methods: POST, OPTIONS' + #13#10 +
     // Authorization must be allowed or a browser client's preflight fails and
     // the authenticated POST never leaves the page; WWW-Authenticate must be
     // exposed or its JavaScript cannot read the challenge that tells it where
@@ -407,18 +407,16 @@ begin
     exit;
   end;
 
-  // Handle GET for server info
-  if Ctxt.Method = 'GET' then
-  begin
-    result := Ctxt.SetOutJson('{"status":"active","protocol":"MCP"}');
-    exit;
-  end;
-
-  // Handle POST for JSON-RPC
+  // Only POST is an MCP endpoint method: GET and DELETE answer 405, as the
+  // spec asks of a server without the session-era verbs
+  // (docs/specs/mcp-2026-07-28/basic/transports/streamable-http.mdx) - the
+  // same answer as TMcpStreamableHttpTransport, and no unauthenticated GET
+  // that tells a scanner an MCP endpoint lives here. A 405 names the methods
+  // that are allowed (RFC 9110 section 15.5.6).
   if Ctxt.Method <> 'POST' then
   begin
-    Ctxt.SetOutJson('{"error":"Only POST method supported"}');
-    result := HTTP_BADREQUEST;
+    Ctxt.AddOutHeader(['Allow: POST, OPTIONS']);
+    result := HTTP_NOTALLOWED;
     exit;
   end;
 
@@ -801,9 +799,11 @@ begin
   // --- Only POST is an MCP endpoint method now ---
   // GET (standalone notification stream) and DELETE (session teardown) were
   // removed together with protocol sessions; the spec prescribes 405 for both
-  // so an older client can tell "gone" from "never existed".
+  // so an older client can tell "gone" from "never existed". A 405 names the
+  // methods that are allowed (RFC 9110 section 15.5.6).
   if Ctxt.Method <> 'POST' then
   begin
+    Ctxt.AddOutHeader(['Allow: POST, OPTIONS']);
     result := HTTP_NOTALLOWED;
     exit;
   end;
@@ -962,7 +962,9 @@ function TMcpStreamableHttpTransport.OnMethodNotAllowed(
   Ctxt: THttpServerRequestAbstract): cardinal;
 begin
   // GET and DELETE were the session-era verbs (standalone SSE stream / session
-  // teardown). Both are gone; the spec asks for a plain 405 in this revision.
+  // teardown). Both are gone; the spec asks for a plain 405 in this revision,
+  // and RFC 9110 section 15.5.6 for the Allow header that goes with it.
+  Ctxt.AddOutHeader(['Allow: POST, OPTIONS']);
   result := HTTP_NOTALLOWED;
 end;
 

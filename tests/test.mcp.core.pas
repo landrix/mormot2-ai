@@ -3759,7 +3759,7 @@ var
       '"arguments":%}}', [id, args]));
   end;
 
-  // why ist ein string, kein RawUtf8: Check nimmt unter Delphi einen string (sonst W1057)
+  // why is a string, not RawUtf8: under Delphi Check takes a string (otherwise W1057)
   procedure Refused(id: integer; const args, field: RawUtf8; const why: string);
   begin
     response := Call(id, args);
@@ -3869,6 +3869,36 @@ begin
     // ... but 2.5 is not
     response := ExecRawArgs(server, 21, 'calc', '{"A":2.5,"B":3}');
     Check(PosEx('a (expected an integer)', response) > 0, '2.5 is refused');
+
+    // `arguments` that is not an object breaks the CallToolRequest schema:
+    // -32602, and the tool does not run - 'edge' has no required parameter,
+    // so a scalar read as '{}' used to run it
+    response := ExecRawArgs(server, 30, 'edge', '"x"');
+    Check(PosEx('-32602', response) > 0, 'a string as arguments is -32602');
+    Check(PosEx('must be an object', response) > 0, '... saying why');
+    Check(PosEx('mode=', response) = 0, '... and the tool did not run');
+    response := ExecRawArgs(server, 31, 'edge', '5');
+    Check(PosEx('-32602', response) > 0, 'a number as arguments is -32602');
+    response := ExecRawArgs(server, 32, 'edge', '[]');
+    Check(PosEx('-32602', response) > 0, 'an array as arguments is -32602');
+    response := ExecRawArgs(server, 33, 'edge', 'null');
+    Check(PosEx('-32602', response) > 0, 'null as arguments is -32602');
+    response := ExecRawArgs(server, 34, 'edge', '{}');
+    Check(PosEx('-32602', response) = 0, 'an empty object is arguments');
+    Check(PosEx('mode=', response) > 0, '... and runs the tool');
+    // the key is `arguments` exactly: a case-variant key before it must not
+    // be taken for it - whichever comes first (Codex)
+    response := Exec(server, '{"jsonrpc":"2.0","id":36,"method":"tools/call",' +
+      '"params":{"name":"edge","Arguments":{},"arguments":5}}');
+    Check(PosEx('-32602', response) > 0, 'a case-variant object does not hide arguments 5');
+    response := Exec(server, '{"jsonrpc":"2.0","id":37,"method":"tools/call",' +
+      '"params":{"name":"edge","Arguments":5,"arguments":{}}}');
+    Check(PosEx('-32602', response) = 0, 'a case-variant scalar does not refuse arguments {}');
+    Check(PosEx('mode=', response) > 0, '... and the tool runs');
+    // a missing required argument stays a TOOL error (isError), not -32602
+    response := ExecRawArgs(server, 35, 'calc', '{"A":1}');
+    Check(PosEx('"isError":true', response) > 0, 'a missing argument is isError');
+    Check(PosEx('-32602', response) = 0, '... not a protocol error');
 
     // the loader takes EVERY case-variant key, so the check must see every one
     response := Call(3, 'calc', '{"A":1,"a":"x","B":1}');

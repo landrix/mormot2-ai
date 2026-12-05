@@ -47,6 +47,7 @@ type
 implementation
 
 uses
+  mormot.core.data,
   mormot.core.text,
   mormot.core.json;
 
@@ -105,9 +106,12 @@ begin
       result := FormatUtf8('{"error":"invalid tool arguments JSON: %"}', [aArgumentsJson]);
       exit;
     end;
-    // _JsonFastFloat: this goes on to a real MCP server, which validates
-    // against the tool's schema - a float arriving as a string fails that
-    args := _JsonFastFloat(aArgumentsJson);
+    // JSON_FAST_FLOAT: this goes on to a real MCP server, which validates
+    // against the tool's schema - a float arriving as a string fails that.
+    // No custom variants, as the server parses wire JSON: with mORMot's BSON
+    // unit linked, {"$date":...} would otherwise reach the tool as a string.
+    args := _Json(aArgumentsJson,
+      JSON_FAST_FLOAT + [dvoJsonParseDoNotTryCustomVariants]);
   end
   else
     args := _Obj([]);

@@ -26,8 +26,8 @@ Model Context Protocol — specification
   MIT to Apache-2.0 (new specification contributions are Apache-2.0, older
   contributions without relicensing consent remain MIT). The upstream license
   text is kept alongside the copy as docs/specs/mcp-2026-07-28/LICENSE.
-  Copied unmodified from commit 3f6e5e17e2a83b47dfb37b20d159e0e27efa316c
-  (2026-09-22; first copy db4bfcff, 2026-07-28). https://modelcontextprotocol.io
+  Copied unmodified from commit e1effa02221f6406a7ae04940df16801c9e16351
+  (2026-12-03; earlier copies 3f6e5e17, 2026-09-22, and db4bfcff, 2026-07-28). https://modelcontextprotocol.io
   https://github.com/modelcontextprotocol/modelcontextprotocol
 
 Vulkan-Headers  (Khronos Group)  (FOLLOWED: the compute subset of vulkan_core.h)

@@ -374,6 +374,23 @@ Schritt, falls einheitliches Verhalten gebraucht wird: die FPU-Maske der Worker 
 aufrufenden Threads festlegen (beide Einheiten) oder vor dem Rechnen auf nicht endliche Werte
 prüfen und einen klaren Fehler melden.
 
+## B29 — Gespiegelte MCP-Header: zwei Randfälle (aufgenommen 2026-12-05, Codex-Review Runde 3 zur Spec-Aktualisierung)
+
+`McpValidateParamHeaders` vergleicht `Mcp-Param-*`-Header mit den Werten im Rumpf. Zwei Funde
+blieben offen:
+- **Schreibweise der Pfadschritte:** `arguments` selbst wird seit 2026-12-05 exakt gesucht
+  (`McpToolCallArguments`), die Schritte darunter bewusst nicht. Der Record-Lader eines
+  typisierten Tools nimmt `"A"` für die Schema-Eigenschaft `a` (der Test
+  `ToolArgumentsAreTypeChecked` hält das fest); eine exakte Suche brach vier bestehende Tests.
+  Folge: Bei `{"Region":"west","region":"east"}` prüft der Header gegen den ersten Treffer,
+  während der Lader beide Schlüssel liest. Sauber wäre, doppelte Schlüssel ohne Rücksicht auf
+  die Schreibweise schon im Lader abzulehnen und dann im Header-Abgleich dieselbe Regel zu nutzen.
+- **Leerer Header gegen fehlenden Header:** `Mcp-Param-Who:` ohne Wert gilt bei fehlendem
+  Argument als nicht gesendet und geht durch; bei `"Who":""` wird derselbe Header als fehlend
+  abgelehnt. Nächster Schritt: Anwesenheit des Headers getrennt vom Wert erfassen
+  (`McpHeaderValue` liefert nur den Wert) und gegen die Spec (`basic/transports/streamable-http.mdx`,
+  Abschnitt zu `Mcp-Param`) prüfen, was ein leerer Wert bedeutet.
+
 ## Weitere Punkte nur bei Bedarf
 
 - **GELU (erf) von BGE-M3 (aus Punkt 11):** Das Fast-Backend rechnet die erf-GELU des

@@ -722,9 +722,14 @@ begin
     server.Start;
     port := StartHttpTransport(server, transport);
     client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
+    // only POST is an endpoint method: GET and DELETE get 405, as on the
+    // Streamable HTTP transport - GET used to answer 200 with a status object
     status := client.Request('/mcp', 'DELETE', HTTP_KEEPALIVE_MS, JSON_CONTENT_TYPE_HEADER);
-    CheckEqual(status, HTTP_BADREQUEST);
-    Check(PosEx('Only POST method supported', client.Content) > 0);
+    CheckEqual(status, HTTP_NOTALLOWED, 'DELETE answers 405');
+    status := client.Request('/mcp', 'GET', HTTP_KEEPALIVE_MS, '');
+    CheckEqual(status, HTTP_NOTALLOWED, 'GET answers 405');
+    Check(PosEx('Allow: POST, OPTIONS', client.Headers) > 0, 'a 405 names the allowed methods');
+    Check(PosEx('active', client.Content) = 0, 'GET tells nothing about the server');
   finally
     client.Free;
     if transport <> nil then
@@ -1514,9 +1519,11 @@ begin
     status := client.Get(transport.Endpoint, HTTP_KEEPALIVE_MS,
       'Accept: text/event-stream');
     CheckEqual(status, HTTP_NOTALLOWED, 'GET should return 405');
+    Check(PosEx('Allow: POST, OPTIONS', client.Headers) > 0, 'a 405 names the allowed methods');
     status := client.Request(transport.Endpoint, 'DELETE', HTTP_KEEPALIVE_MS,
       'Accept: text/event-stream');
     CheckEqual(status, HTTP_NOTALLOWED, 'DELETE should return 405');
+    Check(PosEx('Allow: POST, OPTIONS', client.Headers) > 0, 'the routed 405 names them too');
   finally
     client.Free;
     if transport <> nil then
@@ -2097,6 +2104,19 @@ begin
     Check(PosEx('hook-state', client.Content) > 0, 'and its requestState');
     Check(PosEx('"ttlMs"', client.Content) = 0,
       'an interim result carries no caching hints, whoever produced it');
+
+    // 5. A tools/call whose `arguments` is not an object is refused before
+    // the hook (-32602): the hook would otherwise answer a call the
+    // CallToolRequest schema rejects (Codex)
+    transport.OnStreamCall := probe.Bare;
+    probe.Called := false;
+    status := McpPost(client, transport.Endpoint,
+      '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":' +
+      '{"name":"whatever","arguments":5}}');
+    Check(not probe.Called, 'the hook does not run on non-object arguments');
+    Check(PosEx('-32602', client.Content) > 0, '... the call is -32602');
+    Check(PosEx('from-hook', client.Content) = 0, '... not the hook answer');
+    CheckEqual(status, HTTP_SUCCESS, '... an application error, 200');
 
     // and the server is still alive afterwards
     transport.OnStreamCall := nil;

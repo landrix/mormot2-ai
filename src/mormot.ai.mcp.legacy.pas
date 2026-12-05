@@ -20,6 +20,7 @@ interface
 
 uses
   mormot.core.base,
+  mormot.core.data,
   mormot.core.variants,
   mormot.ai.mcp;
 
@@ -311,8 +312,11 @@ begin
     // the modern core requires, from what "initialize" declared. Rewritten on a
     // float-safe copy - JSON_FAST would turn an argument like 0.12345678 into
     // the string "0.12345678" (the core parses with _JsonFastFloat for the same
-    // reason).
-    if not doc.InitJson(aRequest, JSON_FAST_FLOAT) then
+    // reason), and without custom variants, as McpInitJsonComplete parses:
+    // with mORMot's BSON unit linked, an argument object like {"$date":...}
+    // would otherwise come back as a date string and stop being an object.
+    if not doc.InitJson(aRequest,
+         JSON_FAST_FLOAT + [dvoJsonParseDoNotTryCustomVariants]) then
       exit;
     metaAdd := _ObjFast([
       MCP_META_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION,
