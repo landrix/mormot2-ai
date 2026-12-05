@@ -23,6 +23,7 @@ interface
 uses
   classes,
   sysutils,
+  math, // GetExceptionMask, SetExceptionMask
   mormot.core.base,
   mormot.core.os,
   mormot.core.unicode,
@@ -101,6 +102,12 @@ type
     // (rows or slices over the pool), the reference against the definition;
     // with a vector exponential the fast SwiGlu within tolerance
     procedure DecoderNormAndSwiGlu;
+    /// GeluTanhGlu and the masked softmax of the encoder attention (backlog
+    // B21): exact = the reference bit for bit; with a vector exponential the
+    // fast backend within tolerance of the definition - the tails of the
+    // GELU (large |g| with a large up, NaN), masked columns and a row
+    // without a kept column exactly 0
+    procedure GeluGluAndMaskedSoftmax;
     /// the vector exponential (InferExpSumF32, InferSwiGluF32): ulps against
     // System.Exp over [-87, 0], the flush below -87, NaN and +-Inf, every tail
     // length, nothing written past the end; SwiGLU without overflow; the
@@ -2060,6 +2067,259 @@ end;
 function IsNanBits(const aValue: single): boolean;
 begin
   result := (SingleBits(aValue) and $7fffffff) > $7f800000;
+end;
+
+type
+  /// the FPU state around a block that must not trap: the mask of the RTL,
+  // and under FPC on x86_64 the x87 control word and the whole MXCSR, since
+  // SetExceptionMask sets both units from one mask there and leaves the
+  // sticky flags of the MXCSR
+  TFpuMaskAll = record
+    Mask: TFPUExceptionMask;
+    {$ifdef FPC}{$ifdef CPUX64}
+    Cw: word;
+    Mxcsr: dword;
+    {$endif}{$endif}
+  end;
+
+/// mask every FPU exception in both units (the RTL Exp runs on the x87 on
+// Linux x86_64 under FPC, SetFpuFlags masks only the SSE unit there);
+// read the mask first, as SetExceptionMask returns the new one on some RTLs
+procedure FpuMaskAll(out aSaved: TFpuMaskAll);
+begin
+  aSaved.Mask := GetExceptionMask;
+  {$ifdef FPC}{$ifdef CPUX64}
+  aSaved.Cw := Get8087CW;
+  aSaved.Mxcsr := GetMXCSR;
+  {$endif}{$endif}
+  SetExceptionMask([exInvalidOp, exDenormalized, exZeroDivide, exOverflow,
+    exUnderflow, exPrecision]);
+end;
+
+procedure FpuRestore(const aSaved: TFpuMaskAll);
+begin
+  SetExceptionMask(aSaved.Mask);
+  {$ifdef FPC}{$ifdef CPUX64}
+  Set8087CW(aSaved.Cw);
+  SetMXCSR(aSaved.Mxcsr and not $3f); // without the sticky flags
+  {$endif}{$endif}
+end;
+
+procedure TTestInferFast.GeluGluAndMaskedSoftmax;
+const
+  GLUS: array[0..5] of integer = (1, 255, 257, 2047, 3000, 200 * 3072);
+  SEQS: array[0..4] of integer = (1, 2, 9, 40, 300);
+  // the tails: saturation, the flush of the exponential, overflow of g^3;
+  // -7.12 and -7.05: exp(2t) just below and just above 2^-53, where the
+  // reference rounds 1 + tanh(t) to 0 and where it does not
+  EDGE: array[0..14] of single = (-1e20, -1e5, -40, -10, -8, -7.12, -7.05, -5,
+    -0.001, 0, 1e-30, 3, 10, 1e5, 1e20);
+var
+  i, j, r, n, seq, heads, hd: PtrInt;
+  g1, g2, g3, u, want, q, k, v, s, y1, y2: TSingleDynArray;
+  keep: TIntegerDynArray;
+  a, t: double;
+  b: single;
+  cmp: TInferCompare;
+  ok: boolean;
+  fpu: TFpuMaskAll;
+  before: TFPUExceptionMask;
+begin
+  for i := 0 to high(GLUS) do
+  begin
+    n := GLUS[i];
+    Fill(g1, n, 1500 + i, 8);
+    Fill(u, n, 1600 + i, 2);
+    if n > 100 then
+      for j := 0 to high(EDGE) do
+      begin
+        g1[j * 7] := EDGE[j];
+        // a large up shows any error of the small gelu of a negative g
+        if EDGE[j] < 0 then
+          u[j * 7] := 1e30;
+      end;
+    g2 := copy(g1);
+    g3 := copy(g1);
+    SetLength(want, n);
+    for r := 0 to n - 1 do
+    begin
+      // 0.5 a (1 + tanh t) as gelu_tanh in double, rounded to a single (the
+      // arithmetic of the reference): 1 + tanh t is exactly 0 once tanh t
+      // rounds to -1
+      a := g1[r];
+      t := 0.7978845608028654 * (a + 0.044715 * a * a * a);
+      if t > 20 then
+        t := 1
+      else if t < -20 then
+        t := -1
+      else
+        t := 1 - 2 / (Exp(2 * t) + 1);
+      b := 0.5 * a * (1 + t);
+      want[r] := b * u[r];
+    end;
+    fRef.GeluTanhGlu(pointer(g1), pointer(u), n);
+    fFast.GeluTanhGlu(pointer(g2), pointer(u), n);
+    fExact.GeluTanhGlu(pointer(g3), pointer(u), n);
+    CheckUtf8(SameBits(pointer(g1), pointer(g3), n), 'exact gelu glu of %', [n]);
+    cmp := InferCompare(pointer(g1), pointer(want), n, 1e-6, 1e-6);
+    CheckUtf8(InferCompareOk(cmp), 'gelu glu by definition, %: %',
+      [n, InferCompareText(cmp)]);
+    if InferHasVecExp then
+    begin
+      cmp := InferCompare(pointer(g2), pointer(want), n, 1e-6, 1e-6);
+      CheckUtf8(InferCompareOk(cmp), 'fast gelu glu of %: %',
+        [n, InferCompareText(cmp)]);
+    end
+    else
+      CheckUtf8(SameBits(pointer(g1), pointer(g2), n), 'gelu glu of %', [n]);
+  end;
+  // NaN stays NaN on every path - 513 elements: on this thread (below two
+  // items of the pool), the last in a partial chunk; with the FPU exceptions
+  // masked: unmasked, as on the workers of some platforms, an invalid
+  // operation may raise instead (backlog B28) - in both units: the NaN takes
+  // the path of the reference, whose RTL Exp uses the x87 on Linux x86_64
+  // under FPC, so
+  // masking only the SSE unit (SetFpuFlags) is not enough there
+  SetLength(g1, 513);
+  SetLength(u, 513);
+  for j := 0 to high(g1) do
+  begin
+    g1[j] := j / 50 - 5;
+    u[j] := 1;
+  end;
+  PCardinal(@g1[5])^ := $7fc00000;
+  PCardinal(@g1[512])^ := $7fc00000;
+  g2 := copy(g1);
+  g3 := copy(g1);
+  before := GetExceptionMask;
+  FpuMaskAll(fpu);
+  try
+    fFast.GeluTanhGlu(pointer(g2), pointer(u), length(g2));
+    fRef.GeluTanhGlu(pointer(g3), pointer(u), length(g3));
+  finally
+    FpuRestore(fpu);
+  end;
+  Check(IsNanBits(g2[5]) and IsNanBits(g2[512]), 'fast gelu glu keeps NaN');
+  Check(IsNanBits(g3[5]) and IsNanBits(g3[512]), 'gelu glu keeps NaN');
+  Check(not IsNanBits(g2[6]) and not IsNanBits(g2[511]),
+    'fast gelu glu: NaN only where it was');
+  // the whole negative side amplified: up = 1e8 shows the relative error of
+  // the small gelu where t is far below 0 (about 2 |t| ulp before the
+  // correction of the rounded exponent), around the switch to the
+  // reference at t = -9 too
+  SetLength(g1, 2001);
+  SetLength(u, 2001);
+  SetLength(want, 2001);
+  for j := 0 to high(g1) do
+  begin
+    g1[j] := -6 + j * 0.003; // t from about -12.5 to 0
+    u[j] := 1e8;
+  end;
+  g1[0] := -4.884; // t about -8.05
+  g2 := copy(g1);
+  fRef.GeluTanhGlu(pointer(g1), pointer(u), length(g1));
+  fFast.GeluTanhGlu(pointer(g2), pointer(u), length(g2));
+  cmp := InferCompare(pointer(g2), pointer(g1), length(g1), 1e-6, 1e-6);
+  CheckUtf8(InferCompareOk(cmp), 'fast gelu glu amplified: %',
+    [InferCompareText(cmp)]);
+  // a NaN score in a kept column: the row is NaN, a masked column still 0
+  // (the reference; the fast attention rows normalize the same way) - with
+  // the FPU exceptions masked, as above
+  FpuMaskAll(fpu);
+  try
+    SetLength(s, 300);
+    SetLength(keep, 300);
+    for j := 0 to high(s) do
+    begin
+      s[j] := j / 100;
+      keep[j] := ord(j mod 3 <> 0);
+    end;
+    PCardinal(@s[7])^ := $7fc00000;
+    y1 := copy(s);
+    fRef.SoftmaxMasked(pointer(y1), 1, length(y1), pointer(keep));
+    y2 := copy(s);
+    fFast.SoftmaxMasked(pointer(y2), 1, length(y2), pointer(keep));
+    ok := true;
+    for j := 0 to high(s) do
+      if keep[j] = 0 then
+        ok := ok and (PCardinal(@y1[j])^ = 0) and (PCardinal(@y2[j])^ = 0)
+      else
+        ok := ok and IsNanBits(y1[j]) and IsNanBits(y2[j]);
+    Check(ok, 'a NaN score: masked columns stay 0, kept ones NaN');
+    // the float lanes themselves (the fast attention reaches them only through
+    // its own scratch): a NaN in a kept column leaves the masked ones 0, a NaN
+    // in a masked column is never read
+    if InferHasVecExp then
+    begin
+      y2 := copy(s);
+      SoftmaxMaskedF32(pointer(y2), length(y2), pointer(keep));
+      ok := true;
+      for j := 0 to high(s) do
+        if keep[j] = 0 then
+          ok := ok and (PCardinal(@y2[j])^ = 0)
+        else
+          ok := ok and IsNanBits(y2[j]);
+      Check(ok, 'float lanes, a NaN kept score: masked columns stay 0, ' +
+        'kept ones NaN');
+      y1 := copy(s);
+      y1[7] := 0.07; // 7 is kept: finite again
+      PCardinal(@y1[9])^ := $7fc00000; // 9 is masked
+      y2 := copy(y1);
+      fRef.SoftmaxMasked(pointer(y1), 1, length(y1), pointer(keep));
+      SoftmaxMaskedF32(pointer(y2), length(y2), pointer(keep));
+      ok := true;
+      for j := 0 to high(s) do
+        if keep[j] = 0 then
+          ok := ok and (PCardinal(@y2[j])^ = 0)
+        else
+          ok := ok and not IsNanBits(y2[j]) and
+            (Abs(y2[j] - y1[j]) <= 1e-5 * y1[j] + 1e-12);
+      Check(ok, 'float lanes, a NaN masked score: never read');
+    end;
+  finally
+    FpuRestore(fpu);
+  end;
+  Check(GetExceptionMask = before, 'the FPU mask of the caller restored');
+  // the masked softmax of the encoder attention: kept runs, holes, a padded
+  // tail, a single kept key and none - the rows the fast attention computes
+  heads := 2;
+  hd := 64;
+  for i := 0 to high(SEQS) do
+    for r := 0 to 4 do
+      begin
+        seq := SEQS[i];
+        Fill(q, seq * heads * hd, seq + 700 + r, 1);
+        Fill(k, seq * heads * hd, seq + 800 + r, 1);
+        Fill(v, seq * heads * hd, seq + 900 + r, 2);
+        SetLength(keep, seq);
+        for j := 0 to seq - 1 do
+          case r of
+            0: keep[j] := 1;
+            1: keep[j] := ord(j mod 5 <> 3); // holes
+            2: keep[j] := ord(j < (seq + 1) div 2); // a padded tail
+            3: keep[j] := ord(j = seq - 1); // one key, the last
+          else
+            keep[j] := 0; // none: every output 0
+          end;
+        SetLength(s, seq * seq);
+        SetLength(y1, seq * heads * hd);
+        SetLength(y2, seq * heads * hd);
+        fRef.Attention(pointer(q), pointer(k), pointer(v), seq, heads, hd,
+          pointer(keep), pointer(s), pointer(y1));
+        fFast.Attention(pointer(q), pointer(k), pointer(v), seq, heads, hd,
+          pointer(keep), pointer(s), pointer(y2));
+        cmp := InferCompare(pointer(y2), pointer(y1), length(y1), 1e-5, 1e-6);
+        CheckUtf8(InferCompareOk(cmp), 'masked attention %/%: %',
+          [seq, r, InferCompareText(cmp)]);
+        if r = 4 then
+        begin
+          ok := true;
+          for j := 0 to high(y2) do
+            if PCardinal(@y2[j])^ <> 0 then
+              ok := false;
+          CheckUtf8(ok, 'no kept key: all 0, %', [seq]);
+        end;
+      end;
 end;
 
 procedure TTestInferFast.VecExpKernels;

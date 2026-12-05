@@ -111,6 +111,13 @@ function InferDotQ6K(w: PInferBlockQ6_K; x: PInferBlockQ8_K; aBlocks: PtrInt): d
 // value - exact, so every Q8_0 kernel computes the Q4_0 x Q8_0 dot product
 procedure InferQ4ToQ8(aSrc: PInferBlockQ4_0; aBlocks: PtrInt; aDst: PInferBlockQ8_0);
 
+/// the softmax of one row of aCols scores over the columns aKeep keeps (all
+// when nil) in float lanes, as the fast attention computes it (backlog B21):
+// the maximum of the kept scores taken out, InferExpSumF32 over every run of
+// kept columns, the others exactly 0 - as TInferCpuBackend.SoftmaxMasked, a
+// row without a kept column all 0; InferHasVecExp must be true
+procedure SoftmaxMaskedF32(x: PSingleArray; aCols: PtrInt; aKeep: PIntegerArray);
+
 /// aBlocks Q5_0 blocks as Q8_0 blocks: the same scale, q - 16 as the signed
 // value - exact, so every Q8_0 kernel computes the Q5_0 x Q8_0 dot product
 procedure InferQ5ToQ8(aSrc: PInferBlockQ5_0; aBlocks: PtrInt; aDst: PInferBlockQ8_0);
@@ -249,7 +256,7 @@ type
     fEps: double;
     fCols: PtrInt;
     fAlpha, fLimit: single; // of the running SwiGlu
-    fVecSwiGlu: boolean; // the running SwiGlu in float lanes (InferSwiGluF32)
+    fVecSwiGlu: boolean; // the running SwiGlu / GeluTanhGlu in float lanes
     fCausal: TInferCausalJob;
     fDelta: TInferDeltaJob;
     // the decode path of CausalAttention: the scores of every row and head
@@ -1278,6 +1285,118 @@ begin
 end;
 
 const
+  /// the singles of the stack chunk of GeluTanhGluF32
+  VEC_CHUNK = 256;
+
+/// gate[i] := gelu_tanh(gate[i]) * up[i] with the exponential in float lanes
+// (backlog B21): gelu_tanh(g) = 0.5 g (1 + tanh(t)) = g sigmoid(2t), t =
+// sqrt(2/pi) (g + 0.044715 g^3) in double; the sigmoid from InferExpSumF32's
+// exponential of a = -2|t| - an argument <= 0, so no overflow and no
+// cancellation: 1 / (1 + e) for t >= 0, e / (1 + e) below
+// - a rounded to a float loses up to half an ulp of |a|, and for t < 0 the
+//   result is about e, so its relative error would grow with |t|: the rest
+//   r = a - float(a) corrects e to first order, e + e r, and leaves the
+//   error of the exponential itself; the rest of the sigmoid in float, whose
+//   few roundings stay below that
+// - below t = -9 the arithmetic of the reference, whose 1 + tanh(t) in double
+//   cancels there (an error of a few ulp of 1, large relative to the small
+//   result, and 0 from exp(2t) <= 2^-53 on), so the tail matches it; few elements, and the float lanes exist only on x86_64 and
+//   aarch64, where double is binary64
+// - InferHasVecExp must be true
+procedure GeluTanhGluF32(gate, up: PSingleArray; aCount: PtrInt);
+var
+  e, r: array[0..VEC_CHUNK - 1] of single;
+  t: array[0..VEC_CHUNK - 1] of double;
+  i, n, done: PtrInt;
+  b, es: single;
+  gd, td, a: double;
+begin
+  done := 0;
+  while done < aCount do
+  begin
+    n := MinPtrInt(VEC_CHUNK, aCount - done);
+    for i := 0 to n - 1 do
+    begin
+      gd := gate^[done + i];
+      td := 0.7978845608028654 * (gd + 0.044715 * gd * gd * gd);
+      t[i] := td;
+      a := -2 * Abs(td);
+      if a < -200 then
+        a := -200; // exp is 0 in a float long before, and a stays a float
+      e[i] := a;
+      r[i] := a - e[i];
+    end;
+    InferExpSumF32(@e, @e, n, 0);
+    for i := 0 to n - 1 do
+    begin
+      td := t[i];
+      if td >= -9 then
+      begin
+        es := e[i] + e[i] * r[i];
+        if td >= 0 then
+          b := gate^[done + i] / (1 + es)
+        else
+          b := gate^[done + i] * (es / (1 + es));
+      end
+      else
+      begin
+        gd := gate^[done + i];
+        if td < -20 then
+          td := -1
+        else
+          td := 1 - 2 / (Exp(2 * td) + 1);
+        b := 0.5 * gd * (1 + td);
+      end;
+      gate^[done + i] := b * up^[done + i];
+    end;
+    inc(done, n);
+  end;
+end;
+
+procedure SoftmaxMaskedF32(x: PSingleArray; aCols: PtrInt; aKeep: PIntegerArray);
+var
+  c, first: PtrInt;
+  m: single;
+  sum: double;
+  any: boolean;
+begin
+  any := false;
+  m := 0;
+  for c := 0 to aCols - 1 do
+    if (aKeep = nil) or (aKeep^[c] <> 0) then
+      if not any or (x^[c] > m) then
+      begin
+        m := x^[c];
+        any := true;
+      end;
+  if not any then
+  begin
+    FillCharFast(x^, aCols * SizeOf(single), 0);
+    exit;
+  end;
+  sum := 0;
+  c := 0;
+  while c < aCols do
+    if (aKeep = nil) or (aKeep^[c] <> 0) then
+    begin
+      first := c;
+      repeat
+        inc(c);
+      until (c = aCols) or ((aKeep <> nil) and (aKeep^[c] = 0));
+      sum := sum + InferExpSumF32(@x^[first], @x^[first], c - first, m);
+    end
+    else
+    begin
+      x^[c] := 0;
+      inc(c);
+    end;
+  sum := 1 / sum;
+  for c := 0 to aCols - 1 do
+    if (aKeep = nil) or (aKeep^[c] <> 0) then
+      x^[c] := x^[c] * sum;
+end;
+
+const
   /// the singles of the stack chunk the half keys or values are widened into
   // outside the prefill (16 KB: in L1) - CausalRows and the decode items; a
   // larger head takes a buffer of one row from the heap
@@ -1892,8 +2011,11 @@ begin
       else
         xr^[c] := 0;
     sum := 1 / sum;
+    // the kept columns only: a masked one stays exactly 0, also when a NaN
+    // score made the sum NaN
     for c := 0 to aCols - 1 do
-      xr^[c] := xr^[c] * sum;
+      if (aKeep = nil) or (aKeep^[c] <> 0) then
+        xr^[c] := xr^[c] * sum;
   end;
 end;
 
@@ -2774,7 +2896,10 @@ begin
       fHeadDim, s);
     for j := 0 to fSeq - 1 do
       s^[j] := s^[j] * scale;
-    SoftmaxMasked(s, 1, fSeq, fKeep);
+    if InferHasVecExp then
+      SoftmaxMaskedF32(s, fSeq, fKeep) // backlog B21
+    else
+      SoftmaxMasked(s, 1, fSeq, fKeep);
     yr := @fY^[i * fWidth + off];
     FillCharFast(yr^, fHeadDim * SizeOf(single), 0);
     InferAxpyRowsF32(pointer(s), @fV^[off], fWidth * SizeOf(single), fSeq,
@@ -3553,23 +3678,35 @@ procedure TInferCpuFastBackend.GeluGluRange(aItem: integer);
 var
   first: PtrInt;
 begin
-  // the reference arithmetic on a slice: bit-identical
+  // a slice: element-wise, so any split gives the same bits
   first := PtrInt(aItem) * SWIGLU_ITEM;
-  inherited GeluTanhGlu(@fX^[first], @fY^[first],
-    MinPtrInt(SWIGLU_ITEM, fRows - first));
+  if fVecSwiGlu then
+    GeluTanhGluF32(@fX^[first], @fY^[first], MinPtrInt(SWIGLU_ITEM, fRows - first))
+  else
+    inherited GeluTanhGlu(@fX^[first], @fY^[first],
+      MinPtrInt(SWIGLU_ITEM, fRows - first));
 end;
 
 procedure TInferCpuFastBackend.GeluTanhGlu(gate, up: PSingleArray; aCount: PtrInt);
+var
+  vec: boolean;
 begin
+  // not Exact and a vector exponential (backlog B21): the sigmoid in float
+  // lanes, else the reference arithmetic (bit-identical)
+  vec := not fExact and InferHasVecExp;
   if (aCount < 2 * SWIGLU_ITEM) or not fBusy.TryLock then
   begin
-    inherited GeluTanhGlu(gate, up, aCount);
+    if vec then
+      GeluTanhGluF32(gate, up, aCount)
+    else
+      inherited GeluTanhGlu(gate, up, aCount);
     exit;
   end;
   try
     fX := gate;
     fY := up;
     fRows := aCount;
+    fVecSwiGlu := vec;
     RunParallel(GeluGluRange, (aCount + SWIGLU_ITEM - 1) div SWIGLU_ITEM);
   finally
     fBusy.UnLock;

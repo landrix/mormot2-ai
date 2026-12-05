@@ -107,7 +107,7 @@ API mit:
 |---|---|---|
 | Chat + Streaming | ✓ | Phase 2: Tokens gehen direkt aus der Dekodier-Schleife an den Streaming-Callback |
 | Tool-Calls (Agent-Loop, MCP-Tools) | ✓ | Phase 2. Was die Engine dafür leisten muss:<br>• das Tool-Schema ins Chat-Template legen<br>• die Tool-Call-Ausgabe des Modells (bei Qwen3 JSON in `<tool_call>`) in `TLlmToolCall` übersetzen<br>Der Agent-Loop bleibt gleich. |
-| Structured Output | ✓ (`response_format`) | erst Prompt + Validierung. **Garantiert** nur mit eingeschränktem Dekodieren (JSON-Schema → Grammatik → Maske über die Logits), eigener Schritt nach Phase 2. |
+| Structured Output | ✓ (`response_format`) | Punkt 10 (2026-12-05): `json_object` und `json_schema` (Teilmenge, alles andere abgelehnt) durch eingeschränktes Dekodieren garantiert - JSON-Schema → Grammatik → Maske über die Logits, greedy und gesampelt, Qwen3-Familie, gpt-oss, Gemma 4; nicht zusammen mit Tools (Backlog B27). |
 | Vision | ✓ | nicht geplant (bräuchte einen Bild-Encoder, etwa Qwen-VL) |
 | Embeddings für RAG | ✓ (`TProviderEmbedder`) | Phase 1 (`TNativeEmbedder`) |
 
@@ -1857,6 +1857,147 @@ Gegenproben von 8b schlug `Gemma4MatchesCpu` dort für jeden Mutanten fehl.
   umgesetzt Q8_0 wieder mit 14 von 16, Sonderwerte im Rundungstest, die Puffer im
   geschützten Block.
 - *Läufe:* RTX (i9-14900K, RTX 5090, Windows x64) FPC und Delphi 13 je 0 / 22.580, Delphi 7 0 / 10.168 (NVIDIA rundet `packHalf2x16` in allen 2009 Fällen zur nächsten geraden Zahl); Mac M5 Pro Vulkan 0 / 2.956; Snapdragon X Vulkan 0 / 3.019 - die erste ganz grüne Vulkan-Suite auf der Adreno.
+
+**Punkt 11: Rest von B21, vektorisiertes Exp für GELU-tanh und SoftmaxMasked (2026-12-05).**
+Anlass: Abschluss Inferenz, Punkt 11. Der Fast-Backend rechnete GELU-tanh (Gemma 4) noch
+skalar in double.
+
+- *GELU:* `GeluTanhGluF32` rechnet t = sqrt(2/pi) (g + 0,044715 g^3) in double, das Argument
+  a = -2|t| (nie positiv, kein Überlauf, keine Auslöschung) als float mit dem Rest
+  r = a - float(a) und e = exp(a) in den float-Lanes von `InferExpSumF32`; e + e r korrigiert
+  den Rundungsfehler von a in erster Ordnung, der Rest des Sigmoids in float:
+  g / (1 + e) für t >= 0, g e / (1 + e) darunter. Unter t = -9 die Rechnung der Referenz
+  (dort löscht 1 + tanh(t) in double aus: ein Fehler von wenigen ulp von 1, groß gegen das
+  kleine Ergebnis, ab exp(2t) <= 2^-53 genau 0).
+- *Genauigkeit:* Ein Test mit up = 1e8 über t von etwa -12,5 bis 0 (2001 Werte) verlangt
+  1e-6 relativ plus 1e-6 absolut zur Referenz in double; eine erste Fassung mit t in float lag bei t = -7 ein
+  Vielfaches darüber (Codex, Runde 3, mit einem Orakel in binary64 bestätigt). NaN, +-Inf und
+  1e20 wie die Referenz.
+- *SoftmaxMasked:* `SoftmaxMaskedF32` (jetzt im Interface, für direkte Tests) normiert nur die
+  behaltenen Spalten; ein NaN in einer maskierten Spalte färbt die Summe nicht mehr.
+- *Messung* (Gemma 4 E2B Q4_0, 1000 Tokens Prefill, 64 Decode, drei Runden, RTX WSL,
+  FPC 3.2.2): Prefill 1790-1828 ms → 1584-1612 ms (GELU-Anteil 17 % → 6,5 %), Decode
+  53,0-53,4 → 50,2-50,7 ms/Token. Die erste float-Fassung war schneller (1550-1565 ms), aber
+  zu ungenau; mit t in double und dem ganzen Sigmoid in double 1661-1683 ms.
+- *Gegenproben:* ohne die Korrektur e r und mit der Referenz-Schwelle weit unten - beide vom
+  verstärkten Test gefangen.
+- *NaN und die Worker-Threads:* Auf Linux aarch64 und macOS laufen die Worker von FPC mit
+  unmaskierten FPU-Ausnahmen; ein NaN- oder -Inf-Gate löst dort eine Ausnahme aus. Das tat
+  der Kernel von HEAD genauso (Sonde). Die NaN-Tests rechnen deshalb auf dem Test-Thread
+  mit maskierten FPU-Ausnahmen: 513 Elemente über `fFast.GeluTanhGlu` auf jedem Ziel, im
+  maskierten Softmax jede behaltene Spalte NaN, jede maskierte genau 0. Die Maske gilt für
+  beide Einheiten (`Math.SetExceptionMask`): Unter Linux x86_64 nimmt ein NaN den Weg über
+  das `Exp` der RTL, das dort auf der x87-Einheit rechnet, und `SetFpuFlags` maskiert auf 64 Bit
+  nur SSE - der Lauf auf der RTX-WSL fiel daran mit einer FPU-Ausnahme durch (Sonde: beide
+  Kernel lösen nur mit der SSE-Maske aus, mit beiden Masken nicht). Die alte Maske liest der
+  Test vor dem Setzen (`GetExceptionMask`), unter FPC 3.2.4 aarch64 gibt `SetExceptionMask`
+  nicht die vorherige zurück (Codex Runde 11; die Prüfung „the FPU mask of the caller restored“
+  fing die Gegenprobe dort), und unter FPC x86_64 stellt er x87-Steuerwort und MXCSR einzeln
+  wieder her (MXCSR ohne die Sticky-Flags). Das Verhalten der Worker
+  und des aufrufenden Threads ist Backlog B28.
+- *Gemma 4 26B-A4B:* Der Volllauf auf der RTX fiel in `Gemma4Checkpoints` durch, beim
+  26B-MoE (case 0 max 15,2 statt <= 12, case 2 Zustände 0,947 statt >= 0,975 und Greedy
+  verlässt die Referenz, wo sie 1,1 sicher war). Eingegrenzt mit vier Builds: das neue
+  Softmax allein ist bitgleich mit HEAD, das neue GELU allein zeigt die Abweichung. Eine
+  dritte, gleich genaue Rechnung (die Formel der Referenz mit float-Variablen)
+  scheitert ebenso (case 0 max 14,2, case 1 6,5), in case 2 liegt sie besser als HEAD.
+  Das neue GELU liegt auf 2000 Stichproben bei max 2,1e-7 relativ zu double, ohne
+  merklichen Bias (Sonde). Mit den Routen der
+  Referenz stimmen alle drei überein (Zustände >= 0,9955, Logits >= 0,9989, max <= 3,97).
+  Ursache ist also das Routing des 26B: Rundungen wenige ulp auseinander kippen andere
+  Experten. Die alten Schwellen waren auf die eine Rechnung von HEAD geeicht. Neu für den
+  freien Lauf des 26B: Zustände >= 0,93 (case 0: 0,9), max 8 (case 0: 20), Greedy darf
+  abweichen, wo die Referenz < 1,5 sicher war. Im Gegenzug ist die Prüfung mit den Routen
+  der Referenz enger: Zustände >= 0,993 statt 0,985, Logits >= 0,998 statt 0,995, neu
+  max <= 6.
+- *Läufe:* Fast auf Snapdragon X 0 / 2.738, dessen WSL 0 / 2.740, Mac M5 Pro Fast 0 / 2.738 und Qwen3 0 / 4.064, RTX Windows siehe Punkt 10 (Gemma 4 26B-A4B mit den neuen Schwellen grün unter FPC und Delphi 13), RTX WSL siehe Punkt 10; nach dem Fix der FPU-Maske Fast erneut auf RTX Windows FPC 0 / 2.730, Delphi 13 0 / 2.730, Delphi 7 0 / 2.200, auf Snapdragon X 0 / 2.741, dessen WSL 0 / 2.741 und dem Mac 0 / 2.739.
+
+**Punkt 10: gebundene JSON-Antworten im nativen Client (2026-12-05).** Anlass: Abschluss
+Inferenz, Punkt 10 (Konzept in zwei Fassungen mit zwei Codex-Runden). `ResponseFormat` war
+im nativen Client bisher abgelehnt; jetzt bindet er die Antwort an `json_object` oder ein
+`json_schema`, greedy und gesampelt, mit und ohne Thinking, für die Qwen3-Familie
+(Qwen2.5/3/3.5/3.8), gpt-oss (Harmony) und Gemma 4.
+
+- *Grammatik* (neue Unit `mormot.ai.infer.grammar`): `TInferJsonGrammar` übersetzt eine
+  Teilmenge von JSON Schema - `type` (auch als Liste), `properties`, `required`,
+  `additionalProperties` (false, true oder ein Schema), `items`, skalare `enum`/`const`,
+  `anyOf`, lokale `$ref` auf `#/$defs/...` und `#/definitions/...`, Annotationen wie
+  `title`, `description`, `default`, `examples` werden übergangen, `$schema` an der Wurzel
+  nur mit einem bekannten Dialekt - in Knoten. Jedes andere
+  Schlüsselwort (`pattern`, `format`, `minLength`, `minimum`, `maxItems`, `oneOf`,
+  `allOf`, `patternProperties`, entfernte `$ref` ...) wird vor dem ersten Token abgelehnt,
+  nie übergangen. Ebenso abgelehnt: ein Name zweimal in einem Objekt, Namen oder Strings
+  ohne gültiges UTF-8, ein leerer Name, das Escape von U+0000, Surrogate außerhalb eines
+  Paars, Zahlen mit Bruch, Exponent oder jenseits von 2^53 als Literal, und jeder Text, der
+  kein strikter JSON-Wert ist (siehe Review Runde 4). `TInferJsonMatcher` prüft Byte für
+  Byte, ob der Content ein Präfix eines Werts des Schemas bleibt (Undo-Log: `Mark`,
+  `Rollback`, `Commit`); Leerraum bis `INFER_JSON_WS_MAX` je Lücke, Ziffern bis
+  `INFER_JSON_DIGITS_MAX` je Teil, damit jede Maske endlich bleibt.
+- *Strikter Parser-Modus:* Mit `ResponseFormat` läuft der Ausgabe-Parser der Familie strikt.
+  Content entsteht nur aus Text-Ids im Content-Zustand, und genau deren Bytes sieht der
+  Matcher; Stop nur, wenn der Matcher einen vollständigen Wert hat (auch im Reasoning);
+  Steuer-Ids, die die Familie nicht ausdrücklich erlaubt, sind verboten; Reasoning nur vor
+  dem ersten Content-Byte; Rückfallpfade, die sonst Text in den Content schreiben, werden
+  verworfen. Harmony: nur `analysis` und `final`, Content nur der Körper von `final`.
+  Gemma 4: der Kanal-Kopf nur als `thought`. Tools zusammen mit `ResponseFormat` werden
+  abgelehnt (Backlog B27).
+- *Schritt:* `TNativeConstrainedStep.Choose` nimmt die Argmax, wenn sie endlich und erlaubt
+  ist (Greedy-Abkürzung); sonst setzt es jedes verbotene oder nicht endliche Logit auf
+  -Inf, lässt den Sampler wählen und prüft die Wahl. `Advance` füttert die Bytes eines
+  Content-Tokens in den Matcher. Text-Ids, deren Bytes in einem freien String nichts
+  ändern können, werden dort ohne Matcher durchgelassen.
+- *Format lesen:* `NativeResponseSchema` liest `type`, `json_schema` und `schema` aus dem Text,
+  wie er geschrieben ist (`LlmJsonMember`, Namen dekodiert und genau verglichen, jeder Name
+  höchstens einmal, nichts nach dem Objekt); `OpenAIJsonSchemaFormat` behält den
+  Schema-Text, wie er geschrieben ist, und setzt im strikten Modus nur das oberste
+  `additionalProperties`. Beide verlangen einen strikten JSON-Wert (`LlmJsonIsOneValue`).
+- *Messung* (`demos/infer/json-bench`, Marie-Curie-Frage, vier Felder, 3 Läufe, warm, Ende zu
+  Ende, ms je Token, frei → gebunden):
+
+  | Modell / Gerät | greedy | gesampelt |
+  |---|---|---|
+  | Qwen3-0.6B CUDA | 1,77 → 2,41 | 5,90 → 9,70 |
+  | Gemma 4 E2B CUDA | 13,28 → 15,50 | 24,17 → 30,77 |
+  | gpt-oss-20b CUDA | 7,49 → 7,78 | 14,18 → 15,93 |
+  | Qwen3-0.6B Vulkan (RTX) | 2,84 → 3,21 | 8,03 → 11,09 |
+  | Gemma 4 E2B Vulkan (RTX) | 14,80 → 16,53 | 25,20 → 31,38 |
+  | gpt-oss-20b Vulkan (RTX) | 7,54 → 8,05 | 15,16 → 16,47 |
+  | Qwen3-0.6B CPU (i9) | 22,09 → 30,45 | 35,22 → 38,42 |
+  | Qwen3-0.6B CPU (Snapdragon X) | 13,51 → 15,38 | 17,95 → 20,80 |
+  | Qwen3-0.6B Vulkan (M5 Pro) | 4,31 → 4,84 | 5,45 → 10,04 |
+  | Qwen3-0.6B CPU (M5 Pro) | 6,10 → 6,58 | 6,75 → 11,14 |
+
+  Jede gebundene Antwort, die stoppte, war ein Wert des Schemas; frei hielt sich Qwen3 nicht
+  an die Feldnamen (`birth_year` statt `born`). gpt-oss gesampelt: 2 von 3 stoppten, einer
+  lief in die 160 Tokens. Greedy braucht nur an 4 von 41 Schritten eine volle Maske (`` ``` ``,
+  `birth`, `_year`, `' "'`); eine volle Maske kostet rund 20 ms auf dem Snapdragon X und
+  rund 55 ms auf dem i9 (Backlog B27: Präfixbaum).
+- *Tests:* `TTestInferGrammar` (Objekte, Literale, `anyOf`, `$ref`, Strings und Grenzen, Matcher
+  mit Rollback an jeder Stelle, Zufallswege über das echte Qwen3-Vokabular, Abgelehntes),
+  strikte Modi in `test.infer.qwen35chat`, `test.infer.harmony`, `test.infer.gemma4`,
+  `ChatPrompt` in `test.infer.llm` (Format lesen, Builder, `LlmJsonIsOneValue`).
+- *Gegenproben:* 42 Mutationen (M1-M42) in Grammatik, Schritt, Parsern, Format-Lesen,
+  Builder, Validator und Kerneln, alle gefangen (zwei erst nach schärferen Testfällen:
+  `[1.,2]` direkt am Validator, weil der Dokument-Parser `[1.]` ohnehin ablehnt).
+- *Reviews:* Konzept Codex in zwei Runden. Code Codex und ein Claude-Finder in fünf Runden:
+  u. a. die Ablehnung statt des Übergehens unbekannter Schlüsselwörter, Namen genau
+  vergleichen, das Format als Text statt neu geschrieben, Escapes und Surrogate, UTF-8 der
+  Namen, ein leerer Name; Runde 4 (beide): der Strict-Scanner aus mORMot ließ Werte ohne
+  Komma durch, `{"enum":[true false]}` wurde als `[true,"alse"]` gelesen - jetzt eigener
+  Validator nach RFC 8259 (`LlmJsonStrictEnd`, Leerraum nur Space/TAB/LF/CR, Zahlen nach der
+  RFC, Tiefe bis 256), geprüft vor jedem Trimmen; json-bench zählt die Felder im Rohtext und
+  prüft `born` am Zahl-Token. Runde 5 (Codex): ungültiges UTF-8 in Strings des Builders
+  (jetzt striktes UTF-8 in `LlmJsonStringEnd`), ein Schema durch `OpenAIJsonSchemaFormat`
+  kostete zwei Ebenen der Tiefe (Format-Tiefe 258 = 256 + zwei Hüllen), `~2` in einem
+  `$ref` band an eine Definition (Token jetzt in einem Durchgang dekodiert, jedes andere
+  `~` abgelehnt), der strikte Builder verlor Leerraum nach dem ersetzten Wert, json-bench
+  lehnte `1e999` ab. Runde 6 (Codex und Claude-Finder): Delphi-13-Bytes in Literalen
+  (Testdaten jetzt aus Bytes gebaut), `LlmJsonMember` brach an einem nicht dekodierbaren
+  Namen ab (jetzt übergangen). Runden 7 bis 10 ohne Befund im Code; Runde 8 verlangte
+  schärfere NaN-Tests (siehe Punkt 11) und führte zu Backlog B28; Runde 10 (Codex und
+  Claude-Finder) zu den Schwellen des 26B: auch `Gemma4GgufCheckpoints` angepasst,
+  der Greedy-Abstand 1,5 bleibt bewusst für alle Fälle (das Kippen hängt nicht am Fall).
+- *Läufe:* RTX Windows FPC und Delphi 13 die infer-Suite je 0 / 26.719 außer dem 26B-GGUF unter den alten Schwellen, mit den neuen `Gemma4GgufCheckpoints` 0 / 3.122 und `Gemma4Checkpoints` 0 / 3.588 (beide Compiler), Delphi 7 0 / 11.229; llm-Suite FPC 0 / 1.534, Delphi 13 0 / 1.537, Delphi 7 0 / 1.535; mcp-Suite FPC 0 / 1.438, Delphi 13 0 / 1.438, Delphi 7 0 / 1.434. RTX WSL (x86_64, FPC 3.2.2) infer-Suite 0 / 13.989 (nach dem Fix der FPU-Maske im NaN-Test, siehe Punkt 11), llm-Suite 0 / 1.540, mcp-Suite 0 / 1.438. Snapdragon X (FPC 3.3.1) und dessen WSL (FPC 3.2.4): Grammar 0 / 372, LlmNative 0 / 356, Qwen35Chat 0 / 214, Harmony 0 / 178, Gemma4 0 / 260. Mac M5 Pro: Grammar, LlmNative, Qwen35Chat, Harmony, Gemma4 und Vulkan 0 / 3.158 grün, json-bench Qwen3-0.6B Vulkan greedy 4,31 → 4,84, gesampelt 5,45 → 10,04 ms je Token, CPU 6,10 → 6,58 und 6,75 → 11,14.
 
 **Punkt 6: Telemetrie, Energie je Phase in `llm-bench`, GPU-Temperatur im Governor
 (Backlog B12, 2026-12-04).** Anlass: Abschluss Inferenz, Punkt 6 (Konzept mit drei

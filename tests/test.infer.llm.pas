@@ -22,11 +22,14 @@ uses
   mormot.core.variants,
   mormot.core.json,
   mormot.core.perf,
+  mormot.core.rtti,
   mormot.core.test,
   mormot.ai.llm.types,
   mormot.ai.llm,
   mormot.ai.agent,
   mormot.ai.llm.native,
+  mormot.ai.llm.structured,
+  mormot.ai.infer.grammar,
   mormot.ai.infer.tensor,
   mormot.ai.infer.unicode,
   mormot.ai.infer.tokenizer.bpe,
@@ -106,6 +109,10 @@ type
     /// D1b: Qwen2.5-0.5B-Instruct behind the client - its own template (the
     // prompt tokens of the reference), a plain answer, a tool call parsed
     procedure Qwen25ChatClient;
+    /// point 10: answers bound to a JSON schema - greedy, streamed, sampled,
+    // after reasoning, json_object, ChatStructured; a schema outside the subset
+    // refused
+    procedure Qwen3StructuredOutput;
   end;
 
 
@@ -575,6 +582,38 @@ begin
   Check(not ParseQwen3ToolCall('[1]', name, args), 'array');
 end;
 
+/// true when NativeResponseSchema raises ELlmClient on aFormat
+/// raw bytes as RawUtf8 - a #$c3 literal is a UTF-16 character on Unicode
+// Delphi, and the bytes it stands for would differ there
+function JsonBytes(const aBytes: array of byte): RawUtf8;
+begin
+  FastSetString(result, @aBytes[0], length(aBytes));
+end;
+
+function ResponseSchemaRaises(const aFormat: RawUtf8): boolean;
+var
+  schema: RawUtf8;
+begin
+  result := false;
+  try
+    NativeResponseSchema(aFormat, schema);
+  except
+    on ELlmClient do
+      result := true;
+  end;
+end;
+
+function BuilderRaises(const aSchema: RawUtf8; aStrict: boolean): boolean;
+begin
+  result := false;
+  try
+    OpenAIJsonSchemaFormat('p', aSchema, aStrict);
+  except
+    on ELlmClient do
+      result := true;
+  end;
+end;
+
 procedure TTestInferLlmNative.ChatPrompt;
 var
   req: TLlmChatRequest;
@@ -582,6 +621,7 @@ var
   ids, expected: TIntegerDynArray;
   images: TLlmImageDynArray;
   raised: boolean;
+  schema, deep: RawUtf8;
 
   function Refused: boolean;
   begin
@@ -621,8 +661,147 @@ begin
   Check(Refused, 'enable_thinking no boolean');
   req.Extra := _JsonFast('{"other":1}');
   Check(NativeEnableThinking(req, true), 'other Extra keys ignored');
+  // a JSON ResponseFormat binds the answer (TNativeLlmClient.Generate): the
+  // prompt stays the same; refused here: an unknown type, no object, JSON
+  // beside tools
   req.ResponseFormat := '{"type":"json_object"}';
-  Check(Refused, 'ResponseFormat refused');
+  ids := NativeChatPrompt(fTemplate, req, true);
+  Check(ids <> nil, 'json_object: the same prompt');
+  req.ResponseFormat := '{"type":"text"}';
+  Check(not Refused, 'text');
+  req.ResponseFormat := '{"type":"xml"}';
+  Check(Refused, 'an unknown type');
+  req.ResponseFormat := '[1]';
+  Check(Refused, 'no object');
+  req.ResponseFormat := '{"type":"json_object"}';
+  SetLength(req.Tools, 1);
+  req.Tools[0].Name := 'f';
+  req.Tools[0].ParametersJson := '{"type":"object"}';
+  Check(Refused, 'JSON beside tools');
+  req.Tools := nil;
+  Check(NativeResponseSchema('{"type":"json_object"}', schema) and
+    (schema = 'object'), 'NativeResponseSchema: json_object');
+  Check(NativeResponseSchema('{"type":"json_schema","json_schema":{"name":"x"}}',
+    schema) and (schema = 'any'), 'NativeResponseSchema: no schema');
+  Check(NativeResponseSchema('{"type":"json_schema","json_schema":{"schema":' +
+    '{"type":"integer","enum":[1,2]}}}', schema) and
+    (schema = '{"type":"integer","enum":[1,2]}'), 'NativeResponseSchema: the schema');
+  Check(NativeResponseSchema('{"type":"json_schema","json_schema":{"schema":' +
+    '{"const":1.00000000000000001}}}', schema) and
+    (schema = '{"const":1.00000000000000001}'), 'NativeResponseSchema: the text as written');
+  Check(not NativeResponseSchema('', schema) and (schema = ''),
+    'NativeResponseSchema: none');
+  Check(not NativeResponseSchema('{"type":"text"}', schema),
+    'NativeResponseSchema: text');
+  // the names read decoded, the values as written, each name once
+  Check(NativeResponseSchema('{"type":"json_schema","json_schema":{"sch' +
+    #92'u0065ma":{"const":2}}}', schema) and (schema = '{"const":2}'),
+    'NativeResponseSchema: an escaped name');
+  Check(ResponseSchemaRaises('{"type":"json_schema","json_schema":{"schema":' +
+    '{"const":1},"schema":{"const":2}}}'), 'NativeResponseSchema: schema twice');
+  Check(ResponseSchemaRaises('{"type":"json_schema","json_schema":{"schema":' +
+    '{"const":1}},"json_schema":{"schema":{"const":2}}}'),
+    'NativeResponseSchema: json_schema twice');
+  Check(ResponseSchemaRaises('{"type":"json_schema","type":"text"}'),
+    'NativeResponseSchema: type twice');
+  Check(ResponseSchemaRaises('{"type":"json_schema","json_schema":1}'),
+    'NativeResponseSchema: json_schema no object');
+  Check(ResponseSchemaRaises('{"type":1}'), 'NativeResponseSchema: type no string');
+  Check(ResponseSchemaRaises('{"type":"text"} x'),
+    'NativeResponseSchema: text after the object');
+  Check(ResponseSchemaRaises('{"type":"text"}'#0'x'),
+    'NativeResponseSchema: text after a #0');
+  // whitespace before the colon: the name is still found
+  Check(NativeResponseSchema('{"json_schema" : {"schema"'#9': {"const":2}},' +
+    ' "type" :"json_schema"}', schema) and (schema = '{"const":2}'),
+    'NativeResponseSchema: space before the colon');
+  Check(ResponseSchemaRaises('{"type" :"json_schema","type":"text"}'),
+    'NativeResponseSchema: type twice, one with a space');
+  Check(NativeResponseSchema(OpenAIJsonSchemaFormat('p',
+    '{"additionalProperties" : true}', true), schema) and
+    (schema = '{"additionalProperties" : false}'),
+    'builder: strict replaces a member written with a space');
+  raised := false;
+  try
+    OpenAIJsonSchemaFormat('p', '{}},"x":{');
+  except
+    on ELlmClient do
+      raised := true;
+  end;
+  Check(raised, 'builder: no schema that ends the request early');
+  // checked before anything is trimmed, and strict JSON
+  Check(BuilderRaises('{}'#0, false), 'builder: a #0 after the schema');
+  Check(BuilderRaises(' ', false), 'builder: only whitespace');
+  Check(BuilderRaises('{}'#1, false), 'builder: a control byte after it');
+  Check(BuilderRaises('{"enum":[1 2]}', false), 'builder: items without a comma');
+  Check(BuilderRaises('{"additionalProperties":true,' +
+    '"additionalProperties":true}', true), 'builder: strict, the member twice');
+  Check(not BuilderRaises('{"additionalProperties":true,' +
+    '"additionalProperties":true}', false), 'builder: not strict, kept');
+  Check(ResponseSchemaRaises('{"type":"json_schema" "json_schema":{}}'),
+    'NativeResponseSchema: members without a comma');
+  Check(ResponseSchemaRaises('{"type":"json_schema","json_schema":{"schema":' +
+    '{"enum":[true false]}}}'), 'NativeResponseSchema: items without a comma');
+  Check(LlmJsonIsOneValue(#9' [1, {"a":-0.5e3}] '#13#10) and
+    LlmJsonIsOneValue('"x"') and not LlmJsonIsOneValue('') and
+    not LlmJsonIsOneValue('1 2') and not LlmJsonIsOneValue('[1,]') and
+    not LlmJsonIsOneValue('1'#0) and not LlmJsonIsOneValue('{"a":1,}') and
+    not LlmJsonIsOneValue('[1]'#12) and not LlmJsonIsOneValue('"a'#10'"') and
+    not LlmJsonIsOneValue('[1.,2]') and not LlmJsonIsOneValue('[1e,2]') and
+    not LlmJsonIsOneValue('[01]') and not LlmJsonIsOneValue('[-]'),
+    'LlmJsonIsOneValue: strict');
+  // strings in strict UTF-8
+  Check(LlmJsonIsOneValue('"' + JsonBytes([$c3, $a4, $e2, $82, $ac, $f0, $9f, $98, $80]) + '"') and
+    LlmJsonIsOneValue('"' + JsonBytes([$ed, $9f, $bf, $f4, $8f, $bf, $bf]) + '"') and
+    not LlmJsonIsOneValue('"a' + JsonBytes([$80]) + 'b"') and
+    not LlmJsonIsOneValue('"' + JsonBytes([$c0, $80]) + '"') and
+    not LlmJsonIsOneValue('"' + JsonBytes([$e0, $9f, $bf]) + '"') and
+    not LlmJsonIsOneValue('"' + JsonBytes([$ed, $a0, $80]) + '"') and
+    not LlmJsonIsOneValue('"' + JsonBytes([$f0, $8f, $bf, $bf]) + '"') and
+    not LlmJsonIsOneValue('"' + JsonBytes([$f4, $90, $80, $80]) + '"') and
+    not LlmJsonIsOneValue('"' + JsonBytes([$f5, $80, $80, $80]) + '"') and
+    not LlmJsonIsOneValue('"' + JsonBytes([$c3]) + '"') and
+    not LlmJsonIsOneValue('"' + JsonBytes([$e2, $82]) + '"') and
+    not LlmJsonIsOneValue('"' + JsonBytes([$e2, $82, $41]) + '"'),
+    'LlmJsonIsOneValue: strict UTF-8');
+  Check(BuilderRaises('{"description":"a' + JsonBytes([$80]) + 'b"}', false),
+    'builder: no valid UTF-8');
+  // the whitespace after a replaced value stays
+  Check(NativeResponseSchema(OpenAIJsonSchemaFormat('p',
+    '{"additionalProperties":true  ,"title":"x"}', true), schema) and
+    (schema = '{"additionalProperties":false  ,"title":"x"}'),
+    'builder: strict keeps the whitespace');
+  // a name the document parser does not decode matches none: the walk goes on
+  Check(NativeResponseSchema(OpenAIJsonSchemaFormat('p',
+    '{"\ud800":1,"type":"object"}', true), schema) and
+    (schema = '{"additionalProperties":false,"\ud800":1,"type":"object"}'),
+    'builder: strict past a name with a lone surrogate');
+  // a schema at the depth limit, wrapped by the builder: two levels more
+  deep := '{"examples":' + RawUtf8OfChar('[', LLM_JSON_MAX_DEPTH - 1) +
+    RawUtf8OfChar(']', LLM_JSON_MAX_DEPTH - 1) + '}';
+  Check(LlmJsonIsOneValue(deep) and
+    not LlmJsonIsOneValue('[' + deep + ']'), 'the depth limit');
+  Check(NativeResponseSchema(OpenAIJsonSchemaFormat('p', deep), schema) and
+    (schema = deep), 'the depth limit inside a format');
+  Check(ResponseSchemaRaises('{"type":"Text"}'),
+    'NativeResponseSchema: the type compared exactly');
+  // an explicit null is no missing schema: the grammar refuses it
+  Check(NativeResponseSchema('{"type":"json_schema","json_schema":{"schema":' +
+    'null}}', schema) and (schema = 'null'), 'NativeResponseSchema: null');
+  // the builder keeps the schema text and sets only the one member
+  Check(NativeResponseSchema(OpenAIJsonSchemaFormat('p',
+    '{"const":1.00000000000000001}'), schema) and
+    (schema = '{"const":1.00000000000000001}'), 'builder: the text as written');
+  Check(NativeResponseSchema(OpenAIJsonSchemaFormat('p',
+    '{"type":"object","additionalProperties":true}', true), schema) and
+    (schema = '{"type":"object","additionalProperties":false}'),
+    'builder: strict replaces additionalProperties');
+  Check(NativeResponseSchema(OpenAIJsonSchemaFormat('p', ' { } ', true),
+    schema) and (schema = '{"additionalProperties":false }'),
+    'builder: strict adds it to an empty object');
+  Check(NativeResponseSchema(OpenAIJsonSchemaFormat('p', '{"type":"object"}',
+    true), schema) and (schema = '{"additionalProperties":false,"type":"object"}'),
+    'builder: strict adds it first');
   req.ResponseFormat := '';
   SetLength(images, 1); // no [] literal: Delphi 7 has no dynamic array constants
   images[0] := LlmImageUrl('http://x/y.png');
@@ -1856,6 +2035,163 @@ begin
   finally
     ref.Free;
   end;
+end;
+
+
+type
+  TNativePerson = packed record
+    name: RawUtf8;
+    born: integer;
+  end;
+
+/// true when aJson is a whole JSON value of aSchema (a fresh matcher)
+function MatchesSchema(const aSchema, aJson: RawUtf8): boolean;
+var
+  g: TInferJsonGrammar;
+  m: TInferJsonMatcher;
+begin
+  g := TInferJsonGrammar.Create(aSchema);
+  m := TInferJsonMatcher.Create(g);
+  try
+    result := m.FeedBytes(pointer(aJson), length(aJson)) and m.Accepting;
+  finally
+    m.Free;
+    g.Free;
+  end;
+end;
+
+/// true when aJson is the start of a JSON value of aSchema
+function SchemaPrefix(const aSchema, aJson: RawUtf8): boolean;
+var
+  g: TInferJsonGrammar;
+  m: TInferJsonMatcher;
+begin
+  g := TInferJsonGrammar.Create(aSchema);
+  m := TInferJsonMatcher.Create(g);
+  try
+    result := m.FeedBytes(pointer(aJson), length(aJson));
+  finally
+    m.Free;
+    g.Free;
+  end;
+end;
+
+procedure TTestInferLlmNative.Qwen3StructuredOutput;
+const
+  SCHEMA = '{"type":"object","properties":{"name":{"type":"string"},' +
+    '"born":{"type":"integer"},"field":{"enum":["physics","chemistry",' +
+    '"both"]}},"required":["name","born","field"],' +
+    '"additionalProperties":false}';
+var
+  dir: TFileName;
+  client: TNativeLlmClient;
+  llm: ILlmClient;
+  req: TLlmChatRequest;
+  r, plain: TLlmChatResponse;
+  msgs: TLlmMessageDynArray;
+  log: TDeltaLog;
+  person: TNativePerson;
+  timer: TPrecisionTimer;
+  us: Int64;
+  seed: integer;
+  ok: boolean;
+begin
+  dir := RealModel;
+  if dir = '' then
+    exit;
+  client := TNativeLlmClient.Create(dir, '', nil, idtF32);
+  llm := client;
+  SetLength(msgs, 1);
+  msgs[0] := LlmMessage(lrUser, 'Marie Curie was born in 1867 in Warsaw and ' +
+    'won Nobel prizes in physics and chemistry. Give her name, birth year ' +
+    'and field as JSON.');
+  req := LlmChatRequest('', msgs);
+  req.Temperature := 0;
+  req.MaxTokens := 80;
+  req.Extra := _ObjFast(['chat_template_kwargs', _ObjFast(['enable_thinking', false])]);
+  // the same request without a format: the speed of the free answer
+  timer.Start;
+  plain := llm.ChatComplete(req);
+  us := timer.StopInMicroSec;
+  AddConsole(FormatString('free answer: % tokens in % us (% us/token)',
+    [plain.Usage.CompletionTokens, us, us div plain.Usage.CompletionTokens]));
+  // greedy, bound to the schema
+  req.ResponseFormat := '{"type":"json_schema","json_schema":{"name":"p",' +
+    '"strict":true,"schema":' + SCHEMA + '}}';
+  timer.Start;
+  r := llm.ChatComplete(req);
+  us := timer.StopInMicroSec;
+  AddConsole(FormatString('json_schema: "%" - % tokens in % us (% us/token)',
+    [r.Content, r.Usage.CompletionTokens, us, us div r.Usage.CompletionTokens]));
+  Check(MatchesSchema(SCHEMA, r.Content), 'greedy: a value of the schema');
+  Check(r.FinishReason = lfrStop, 'greedy: stop');
+  Check(r.ToolCalls = nil, 'greedy: no call');
+  Check(PosEx('1867', r.Content) > 0, 'greedy: the year');
+  // the stream gives out the same content
+  log := TDeltaLog.Create;
+  try
+    llm.ChatStream(req, log.OnDelta);
+    CheckEqual(log.Content, r.Content, 'stream: the same content');
+    CheckEqual(log.Finish, 'stop', 'stream: stop');
+    CheckEqual(log.Invalid, 0, 'stream: valid UTF-8');
+  finally
+    log.Free;
+  end;
+  // sampled: hot, every draw a value of the schema
+  req.Temperature := 1.3;
+  ok := true;
+  for seed := 1 to 3 do
+  begin
+    req.Extra := _ObjFast(['chat_template_kwargs',
+      _ObjFast(['enable_thinking', false]), 'seed', seed]);
+    r := llm.ChatComplete(req);
+    if (r.FinishReason = lfrStop) and not MatchesSchema(SCHEMA, r.Content) then
+      ok := false;
+    if (r.FinishReason = lfrLength) and not SchemaPrefix(SCHEMA, r.Content) then
+      ok := false;
+    AddConsole(FormatString('sampled %: "%" (finish %)', [seed, r.Content,
+      ord(r.FinishReason)]));
+  end;
+  Check(ok, 'sampled: values of the schema');
+  // thinking on: the reasoning first, then the JSON
+  req.Temperature := 0;
+  req.MaxTokens := 600;
+  req.Extra := _ObjFast(['chat_template_kwargs', _ObjFast(['enable_thinking', true])]);
+  r := llm.ChatComplete(req);
+  AddConsole(FormatString('thinking: % reasoning bytes, "%" (finish %)',
+    [length(r.Reasoning), r.Content, ord(r.FinishReason)]));
+  if r.FinishReason = lfrStop then
+    Check(MatchesSchema(SCHEMA, r.Content), 'thinking: a value of the schema')
+  else
+    Check(SchemaPrefix(SCHEMA, r.Content), 'thinking: cut, a prefix');
+  // json_object: any object
+  req.MaxTokens := 80;
+  req.Extra := _ObjFast(['chat_template_kwargs', _ObjFast(['enable_thinking', false])]);
+  req.ResponseFormat := '{"type":"json_object"}';
+  r := llm.ChatComplete(req);
+  AddConsole(FormatString('json_object: "%"', [r.Content]));
+  Check(MatchesSchema('object', r.Content) or
+    ((r.FinishReason = lfrLength) and SchemaPrefix('object', r.Content)),
+    'json_object: an object');
+  // ChatStructured: the schema of a record, the record filled
+  if not RecordHasFields(TypeInfo(TNativePerson)) then
+    Rtti.RegisterFromText(TypeInfo(TNativePerson), 'name:RawUtf8 born:integer');
+  req.ResponseFormat := '';
+  Check(ChatStructured(llm, req, TypeInfo(TNativePerson), person, 'person', true),
+    'ChatStructured: filled');
+  CheckEqual(person.born, 1867, 'ChatStructured: the year');
+  Check(PosEx('Curie', person.name) > 0, 'ChatStructured: the name');
+  // refused before any token: a schema outside the subset, a format beside tools
+  req.ResponseFormat := '{"type":"json_schema","json_schema":{"schema":' +
+    '{"type":"string","pattern":"^a"}}}';
+  ok := false;
+  try
+    llm.ChatComplete(req);
+  except
+    on ELlmClient do
+      ok := true;
+  end;
+  Check(ok, 'a pattern refused');
 end;
 
 

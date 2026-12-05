@@ -53,6 +53,9 @@ type
     function Decode(const aIds: array of integer): RawUtf8; virtual; abstract;
     /// highest id + 1
     function VocabSize: integer; virtual; abstract;
+    /// the ids of the added (control and user-defined) tokens - none by
+    // default; constrained decoding never takes them as text
+    function AddedIds: TIntegerDynArray; virtual;
   end;
 
   /// a tokenizer class, as a decoder family registers it
@@ -71,6 +74,11 @@ end;
 constructor TInferTokenizer.CreateFromGguf(aGguf: TGgufFile);
 begin
   inherited Create;
+end;
+
+function TInferTokenizer.AddedIds: TIntegerDynArray;
+begin
+  result := nil;
 end;
 
 end.

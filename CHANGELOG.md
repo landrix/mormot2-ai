@@ -9,6 +9,37 @@ RTX 5090 unless stated otherwise.
 
 ## 2026-12
 
+- **2026-12-05 - Point 11 (rest of B21): float-lane exp for GELU-tanh and the masked
+  softmax.** `GeluTanhGluF32` keeps t in double, takes a = -2|t| as float with its rest r,
+  e = exp(a) from the float lanes of `InferExpSumF32`, corrects e + e r and finishes the
+  sigmoid in float; below t = -9 the reference arithmetic. `SoftmaxMaskedF32` normalizes
+  only the kept columns, masked columns are exactly 0. Gemma 4 E2B Q4_0 on the RTX WSL
+  (1000 tokens prefill, 64 decode): prefill 1790-1828 -> 1584-1612 ms (GELU share 17 % ->
+  6.5 %), decode 53.0-53.4 -> 50.2-50.7 ms/token. Accuracy test 1e-6 relative plus 1e-6 absolute to
+  the double reference over t from about -12.5 to 0; NaN tests run on the test thread with masked FPU
+  exceptions (the FPC workers on Linux aarch64 and macOS run unmasked, backlog B28).
+  Gemma 4 26B-A4B: its free run spreads with any rounding a few ulp apart (expert routing
+  near ties; a build with the reference formula in single variables spreads as well), so
+  the free-run thresholds of `Gemma4Checkpoints` and `Gemma4GgufCheckpoints` are widened
+  for that model and the check with the reference's routes is tightened (states 0.993,
+  logits 0.998, new max error 6). Runs: RTX Windows Fast FPC and Delphi 13 0 / 2730, Delphi 7 0 / 2200, the 26B checkpoints with the new thresholds green under FPC and Delphi 13; RTX WSL infer 0 / 13989 (after the NaN tests mask the x87 too, `Math.SetExceptionMask`: on Linux x86_64 the NaN takes the RTL `Exp` on the x87, backlog B28), Snapdragon X and its WSL 0 / 2741, Mac M5 Pro 0 / 2739.
+
+- **2026-12-05 - Point 10: JSON-constrained answers in the native client.** New unit
+  `mormot.ai.infer.grammar`: `TInferJsonGrammar` compiles a subset of JSON Schema (`type`,
+  `properties`, `required`, `additionalProperties`, `items`, scalar `enum`/`const`, `anyOf`,
+  local `$ref` into `$defs`/`definitions`, annotations such as `title` and `description`
+  skipped, a root `$schema` of a known dialect; every other keyword is refused before the first token), `TInferJsonMatcher`
+  checks byte by byte with an undo log. `ResponseFormat` (`json_object`, `json_schema`) now
+  works in `TNativeLlmClient` for the Qwen3 family, gpt-oss (Harmony) and Gemma 4, greedy
+  and sampled, with and without thinking: the output parsers run in a strict mode (content
+  only from text ids in the content state, stop only on a complete value, tools together
+  with a response format refused, backlog B27). Strict JSON validator after RFC 8259 in
+  `mormot.ai.llm.types` (`LlmJsonStrictEnd`, `LlmJsonIsOneValue`, depth 256, format depth
+  258). `demos/infer/json-bench`: every bound answer that stopped was a value of the schema;
+  greedy Qwen3-0.6B CUDA 1.77 -> 2.41 ms/token, full masks on 4 of 41 steps. 42
+  counterproofs caught; Codex review concept two rounds, code ten rounds with a Claude
+  finder. Runs: RTX Windows infer FPC and Delphi 13 0 / 26719 apart from the 26B GGUF under the old thresholds (green with the new ones), Delphi 7 0 / 11229, llm and mcp suites green on all three compilers; RTX WSL infer, llm and mcp green; Snapdragon X, its WSL and the Mac M5 Pro green.
+
 - **2026-12-04 - Point 6 (B12 core): telemetry, energy per phase in `llm-bench`, GPU
   temperature in the governor.** New unit `mormot.ai.telemetry`: `TTelemetry` reads CPU
   busy (Windows and macOS from the system times, Linux from `/proc/stat`), on Linux cpufreq

@@ -1,7 +1,7 @@
 # Backlog — native Inferenz und Umfeld
 
 Offene Themen, jedes so beschrieben, dass ein Agent ohne Vorwissen aus dieser Session
-loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-11-23.
+loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-05.
 
 Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md); die
 ausführlichen Berichte in [`native-inference.md`](native-inference.md). Ein erledigter Eintrag
@@ -52,18 +52,6 @@ Prefill 8.000 Tokens auf der CPU 80 s (Attention 89 %); GPUs bei rund 60 % der B
   ab 8.000 Schlüsseln auf dem i9 (Leserate fällt auf rund 40 GB/s; große Seiten oder ein
   Cache-Layout je KV-Kopf), `fBusy`: ein zweiter gleichzeitiger Kontext rechnet die Attention
   seriell (für das Gateway relevant).
-
-## B21 — Rest: vektorisiertes Exp für GELU und `SoftmaxMasked` (aufgenommen 2026-11-17)
-
-SiLU/SwiGLU und die Attention-Softmax rechnen seit 2026-11-23 mit dem vektorisierten Exp
-(`CHANGELOG.md`, Bericht „Langer Kontext 2b“ in `native-inference.md`). Offen:
-
-- GELU-tanh (Gemma) und `SoftmaxMasked` (Encoder-Attention, Logits) rechnen weiter über
-  `System.Exp` - nur nach Messung umstellen (dieselben Kernel, Toleranztests wie bei SwiGLU).
-- Das Tempo unter Linux x86_64 (dort kostete `System.Exp` im SysV-Lauf rund 32 ns je Element)
-  ist noch nicht gemessen: beim nächsten Linux-Lauf `llm-bench` alt gegen neu mitnehmen.
-
----
 
 ## B4 — Weitere Modelle: Phase D (Plan 2026-10-17)
 
@@ -308,8 +296,89 @@ Tencents AngelSpec).
   mit Review. Bezug zum Gateway: spekulatives Decoding und Batching mehrerer Anfragen konkurrieren
   um dieselbe freie Rechenleistung.
 
+## B26 — Merkposten: Qwen 4 und OCRia-nano-1 (aufgenommen 2026-12-04)
+
+Kein Auftrag, nur vorgemerkt (Nutzerhinweis 2026-12-04). Die Angaben stammen aus einer
+Ankündigung und Pressetexten, nicht aus `config.json` oder Lizenzdatei, und sind vor jeder
+Entscheidung zu prüfen.
+
+- *Qwen 4 (Alibaba):* angekündigt als MoE mit 35B gesamt / 3,8B aktiv, für lokale Agentik,
+  laut Hersteller auf Augenhöhe mit Qwen3.8-Flash-Next (125B) bei Code, Tool-Use und
+  Videoverständnis. Eine Websuche fand am 2026-12-04 kein Hugging-Face-Repo mit genau dieser
+  Größe. Qwen3.8-Flash-Next galt als Vorschau der Qwen-4-Architektur und steht unter einer
+  eigenen Community-Lizenz, Qwen3.5/3.6-35B-A3B dagegen unter Apache 2.0. Lizenz und Aufbau sind
+  also offen. Ist es eine Weiterentwicklung von Qwen3.5/3.8 (Gated DeltaNet + MoE, D3/D7),
+  reicht vielleicht wenig neuer Code.
+- *OCRia-nano-1 (LlamaIndex):* kein Sprachmodell, sondern eine Pipeline aus mehreren kleinen
+  Modellen (Text, Tabellenstruktur, Layout; zusammen rund 8M Parameter, von OCRia-1 mit 4B
+  destilliert) für Dokumente auf der CPU. Gewichte unter einer geänderten Open-RAIL-M-Lizenz,
+  laut Pressetexten mit Pflicht zur kommerziellen Lizenz ab einer Umsatzgrenze. Bezug zu
+  Landrix: Belege und Scans (E-Rechnung, Lieferscheine). Für die Engine wären das neue
+  Bausteine (Bildeingang, Erkenner, Layout), also ein eigenes Thema außerhalb von Phase D.
+- *Nächster Schritt, falls es aufgegriffen wird:* für Qwen 4 die gepinnte `config.json` und die
+  Lizenz holen, mit dem Stand von D7 vergleichen und Deutsch/Tool-Calling gegen Qwen3.8-27B
+  testen. Für OCRia-nano-1 erst die Lizenzdatei lesen, dann an echten Belegen messen, ob es
+  den Bedarf deckt. Danach entscheiden, ob nativ oder als externer Dienst.
+
+## B27 — Gebundene JSON-Antworten, Fassung 2 (aufgenommen 2026-12-05, aus Punkt 10)
+
+Punkt 10 bindet die Antwort des nativen Clients an `json_object` oder ein `json_schema`
+(Bericht „Punkt 10“ in `native-inference.md`, `CHANGELOG.md`). Bewusst offen gelassen:
+
+- *Tempo der Maske:* Eine volle Maske lässt jedes Token des Vokabulars durch den Matcher laufen
+  (Mark, Bytes, Rollback). Gemessen mit `demos/infer/json-bench` an Qwen3-0.6B (151.936 Ids):
+  an Struktur-Stellen rund 20 ms je Maske auf dem Snapdragon X, rund 55 ms auf dem i9 (FPC
+  3.2.2, Win64); im freien String greift die Abkürzung für string-sichere Tokens. Greedy maskiert
+  nur, wenn die Argmax nicht passt (4 von 41 Schritten bei der Marie-Curie-Frage), Sampling in
+  jedem Schritt. Hebel: ein Präfixbaum über die Token-Bytes (gemeinsame Anfänge einmal durch den
+  Matcher) oder ein Cache der Maske je Matcher-Zustand an Struktur-Stellen. Erst angehen, wenn
+  die Maske im Gateway messbar zählt (auf der GPU +3 bis +36 % je Token).
+- *Tools und `ResponseFormat` zusammen:* heute abgelehnt. Bräuchte die Argumente eines
+  Tool-Aufrufs nach dem Tool-Schema gebunden und die Rückfallpfade der Tool-Blöcke im strikten
+  Modus.
+- *Weitere Schlüsselwörter:* `minLength`/`maxLength`, `minimum`/`maximum`,
+  `minItems`/`maxItems`, ein Teil von `pattern`, `oneOf` - heute vor dem ersten Token
+  abgelehnt, nie übergangen.
+- *Schema-Text auf dem HTTP-Weg (Codex-Review Runde 3):* `OpenAIJsonSchemaFormat` und der native
+  Client nehmen den Schema-Text, wie er geschrieben ist; `OpenAIChatRequestJson` liest
+  `ResponseFormat` und die Tool-Schemas für den Request aber ein und schreibt sie neu, eine Zahl
+  wie `1.00000000000000001` ist als double `1`. Ob der neu geschriebene Text in jedem Fall
+  dasselbe meint (Zahlen, Text, den der Parser nicht liest), ist nicht geprüft; älterer Code,
+  nicht Teil von Punkt 10 (Claude-Finder und Codex, Runde 4). Falls nötig: den mit
+  `LlmJsonIsOneValue` geprüften Rohtext in den Request-Body einsetzen statt ihn neu zu
+  schreiben, mit Test auf die Schreibweise im Body.
+- *Große Zahlen in Annotationen (Codex-Review Runde 4):* Das Schema wird nach der strikten
+  Syntaxprüfung als Dokument mit doubles gelesen; eine Zahl außerhalb des double-Bereichs, etwa
+  `"default":1e999`, lässt diese Lesung scheitern, und das Schema wird abgelehnt, obwohl der
+  Compiler `default` übergehen würde. Abgelehnt, nie falsch gebunden. Hebel: Annotationen als
+  Rohtext überspringen, bevor Zahlen gelesen werden.
+- *Reihenfolge der Properties:* erzeugt wird in Schema-Reihenfolge; ein Modell, das die Felder
+  anders ordnen will, wird umgelenkt (gültig, aber eine Einschränkung der Ausgabe).
+- *Nächster Schritt, falls es aufgegriffen wird:* `json-bench` mit einem längeren Schema und
+  dem Gateway-Prompt messen; dann Konzept mit Review für den Präfixbaum.
+
+## B28 — NaN und Unendlich auf den Worker-Threads (aufgenommen 2026-12-05, aus Punkt 11)
+
+Beim Plattformlauf von Punkt 11 lieferte `TInferCpuFastBackend.GeluTanhGlu` mit einem NaN- oder
+-Inf-Gate auf den Worker-Threads unter Linux aarch64 (FPC 3.2.4) eine `EInvalidOp` und auf dem
+Mac eine Zugriffsverletzung statt NaN, unter Windows NaN; eine Probe zeigte dasselbe mit dem Kern
+vor Punkt 11 (Claude-Finder Runde 8). Ein NaN in den Aktivierungen heißt ohnehin, dass das Modell
+kaputt ist; die Antwort ist dann eine Ausnahme oder NaN, je nach Plattform. Der Test prüft die
+NaN-Weitergabe deshalb am Kern selbst mit maskierten FPU-Ausnahmen (`test.infer.fast`,
+`GeluGluAndMaskedSoftmax`). Unter Linux x86_64 (FPC 3.2.2) löste derselbe Test auch auf dem
+aufrufenden Thread aus, solange er nur die SSE-Maske setzte (`SetFpuFlags`): ein NaN nimmt im
+GELU-Kern und im maskierten Softmax der Referenz den Weg über das `Exp` der RTL, und das rechnet
+dort auf der x87-Einheit, deren Steuerwort ($1372) ungültige Operationen nicht maskiert (Sonde
+auf der RTX-WSL). Der Test maskiert deshalb beide Einheiten (`Math.SetExceptionMask`). Nächster
+Schritt, falls einheitliches Verhalten gebraucht wird: die FPU-Maske der Worker und des
+aufrufenden Threads festlegen (beide Einheiten) oder vor dem Rechnen auf nicht endliche Werte
+prüfen und einen klaren Fehler melden.
+
 ## Weitere Punkte nur bei Bedarf
 
+- **GELU (erf) von BGE-M3 (aus Punkt 11):** Das Fast-Backend rechnet die erf-GELU des
+  Encoders weiter skalar; bei 40 Texten auf der RTX-WSL 392 ms von 2,68 s. Vektorisieren nur bei
+  Bedarf, mit denselben Toleranztests wie GELU-tanh.
 - **Metal-Backend (aus B8):** Unter MoltenVK ist die GPU des M2 Pro bei 200 Tokens im Prefill
   und Decode schneller als die CPU, die Kernel waren der Engpass, nicht MoltenVK. Ein natives
   Metal-Backend nur, wenn MoltenVK selbst bremst (Roadmap „Apple-GPU" in

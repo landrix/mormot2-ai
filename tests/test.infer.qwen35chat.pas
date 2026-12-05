@@ -43,10 +43,13 @@ uses
   mormot.ai.infer.tokenizer,
   mormot.ai.infer.tokenizer.bpe,
   mormot.ai.infer.chat,
+  mormot.ai.infer.sampler,
+  mormot.ai.infer.grammar,
   mormot.ai.infer.model.qwen35,
   test.infer.ref,
   test.infer.bpe,
   test.infer.gemma4,
+  test.infer.grammar,
   test.infer.llm;
 
 type
@@ -82,6 +85,9 @@ type
     procedure Qwen35CallRoundTrip;
     /// TQwen35OutputParser: reasoning after the prompt, calls, stops, cuts
     procedure Qwen35Parser;
+    /// the strict mode of TQwen3OutputParser and TQwen35OutputParser: an
+    // answer bound to a JSON schema (no model needed)
+    procedure Qwen35StrictJson;
     /// the registered family, the thinking of a request
     procedure Qwen35RequestOptions;
     /// Qwen3.5-0.8B behind ILlmClient: an answer, a tool call and its result
@@ -888,6 +894,149 @@ begin
     finally
       p.Free;
     end;
+  finally
+    tok.Free;
+  end;
+end;
+
+procedure TTestInferQwen35Chat.Qwen35StrictJson;
+const
+  SCHEMA = '{"type":"object","properties":{"a":{"type":"integer"},' +
+    '"s":{"type":"string"}},"required":["a"],"additionalProperties":false}';
+var
+  tok: TBpeTokenizer;
+  none, think, tail: TIntegerDynArray;
+  tokens: TInferJsonTokens;
+  parser: TNativeOutputParser;
+  step: TNativeConstrainedStep;
+  sampler: TInferSampler;
+  sampling: TInferSampling;
+  logits: TSingleDynArray;
+  brace, good, other: integer;
+  r: TLlmChatResponse;
+  stopped: integer;
+  why: RawUtf8;
+  k: PtrInt;
+
+  function At(aClass: TNativeOutputParserClass; const aPrompt: TIntegerDynArray;
+    const aGood, aBad: RawUtf8): boolean;
+  begin
+    // aGood taken, then the first id of aBad refused
+    result := StrictRefusedAt(aClass, tok, aPrompt, SCHEMA, aGood + aBad, r) =
+      length(StrictIds(tok, aGood));
+  end;
+
+begin
+  tok := TinyQwen35Tokenizer;
+  try
+    none := nil;
+    think := StrictIds(tok, '<|im_start|>assistant'#10'<think>'#10);
+    // Qwen3: an answer, reasoning before it
+    CheckEqual(StrictRefusedAt(TQwen3OutputParser, tok, none, SCHEMA,
+      '{"a":1}<|im_end|>', r), -1, 'qwen3: JSON');
+    CheckEqual(r.Content, '{"a":1}', 'qwen3: content');
+    Check(r.FinishReason = lfrStop, 'qwen3: stop');
+    CheckEqual(StrictRefusedAt(TQwen3OutputParser, tok, none, SCHEMA,
+      '<think>x y</think>{"a":12,"s":"t"}<|endoftext|>', r), -1,
+      'qwen3: reasoning, then JSON');
+    CheckEqual(r.Content, '{"a":12,"s":"t"}', 'qwen3: content after reasoning');
+    CheckEqual(r.Reasoning, 'x y', 'qwen3: the reasoning');
+    // refused: text, an early stop, a call, reasoning after the JSON
+    Check(At(TQwen3OutputParser, none, '', 'x'), 'qwen3: no text');
+    Check(At(TQwen3OutputParser, none, '', '<|im_end|>'), 'qwen3: no empty answer');
+    Check(At(TQwen3OutputParser, none, '{"a":1', '<|im_end|>'), 'qwen3: not complete');
+    Check(At(TQwen3OutputParser, none, '', '<tool_call>'), 'qwen3: no call');
+    Check(At(TQwen3OutputParser, none, '{', '<think>'), 'qwen3: no reasoning inside');
+    Check(At(TQwen3OutputParser, none, '{"a":1}', ' '), 'qwen3: nothing after');
+    Check(At(TQwen3OutputParser, none, '<think>abc', '<|im_end|>'),
+      'qwen3: no stop in the reasoning');
+    Check(At(TQwen3OutputParser, none, '<think>abc', '</tool_call>'),
+      'qwen3: no other control in the reasoning');
+    Check(At(TQwen3OutputParser, none, '{"a":1}', '<think>'),
+      'qwen3: no reasoning after');
+    // Qwen3.5: the prompt opens the reasoning
+    CheckEqual(StrictRefusedAt(TQwen35OutputParser, tok, think, SCHEMA,
+      'Denke.</think>'#10#10'{"a":-3}<|im_end|>', r), -1, 'qwen3.5: after the prompt');
+    CheckEqual(r.Content, '{"a":-3}', 'qwen3.5: content');
+    CheckEqual(r.Reasoning, 'Denke.', 'qwen3.5: reasoning');
+    Check(At(TQwen35OutputParser, think, 'abc', '<|im_end|>'),
+      'qwen3.5: no stop in the reasoning');
+    // a cut answer: a prefix, finish reason length
+    CheckEqual(StrictRefusedAt(TQwen35OutputParser, tok, think, SCHEMA,
+      '</think>{"a":4', r), -1, 'qwen3.5: cut');
+    CheckEqual(r.Content, '{"a":4', 'qwen3.5: the prefix');
+    Check(r.FinishReason = lfrLength, 'qwen3.5: length');
+    // cut inside a character: dropped, not written as U+FFFD
+    // (the id of the byte: the encoder would turn a lone byte into U+FFFD)
+    SetLength(tail, 1);
+    tail[0] := -1;
+    for k := 0 to tok.VocabSize - 1 do
+      if tok.TokenBytes(k) = Q35Raw([$c3]) then
+        tail[0] := k;
+    Check(tail[0] >= 0, 'the byte C3 is a token');
+    CheckEqual(StrictRefusedAt(TQwen3OutputParser, tok, none, SCHEMA,
+      '{"a":1,"s":"', r, tail), -1, 'qwen3: cut character');
+    CheckEqual(r.Content, '{"a":1,"s":"', 'qwen3: the cut character dropped');
+    // cut inside a tool call or the reasoning: no fallback content
+    CheckEqual(StrictRefusedAt(TQwen35OutputParser, tok, think, SCHEMA,
+      'abc', r), -1, 'qwen3.5: cut reasoning');
+    CheckEqual(r.Content, '', 'qwen3.5: cut reasoning, no content');
+    // an allowed +Inf logit is never drawn: the finite allowed one is
+    tokens := TInferJsonTokens.Create(tok, tok.VocabSize);
+    parser := TQwen3OutputParser.Create(tok);
+    step := nil;
+    sampler := nil;
+    try
+      step := TNativeConstrainedStep.Create(parser,
+        TInferJsonGrammar.Create(SCHEMA), tokens);
+      FillCharFast(sampling, SizeOf(sampling), 0);
+      sampling.Temperature := 1;
+      sampling.TopP := 1;
+      sampler := TInferSampler.Create(sampling);
+      parser.Prompt(none);
+      SetLength(logits, tokens.Count);
+      for k := 0 to high(logits) do
+        PCardinal(@logits[k])^ := $ff800000;
+      // after the brace: a second token allowed beside the quote
+      brace := StrictIds(tok, '{')[0];
+      step.Refresh;
+      step.Advance(brace);
+      Check(not parser.Push(brace), 'the brace');
+      step.Refresh;
+      good := StrictIds(tok, '"')[0];
+      other := -1;
+      for k := 0 to high(logits) do
+        if (k <> good) and step.Allowed(k) then
+        begin
+          other := k;
+          break;
+        end;
+      Check((other >= 0) and step.Allowed(good), 'two tokens allowed');
+      logits[good] := 1;
+      PCardinal(@logits[other])^ := $7f800000;
+      CheckEqual(step.Choose(sampler, pointer(logits), length(logits)), good,
+        'an allowed +Inf is never drawn');
+    finally
+      sampler.Free;
+      step.Free;
+      parser.Free;
+      tokens.Free;
+    end;
+    // random walks: every answer that stops matches the schema
+    for k := 0 to 1 do
+    begin
+      why := StrictWalks(TQwen3OutputParser, tok, none, SCHEMA, 40, stopped, k = 1);
+      CheckEqual(why, '', 'qwen3 walks');
+      Check(stopped > 0, 'qwen3: some walks stop');
+      why := StrictWalks(TQwen35OutputParser, tok, think, SCHEMA, 40, stopped, k = 1);
+      CheckEqual(why, '', 'qwen3.5 walks');
+      Check(stopped > 0, 'qwen3.5: some walks stop');
+    end;
+    why := StrictWalks(TQwen2OutputParser, tok, none, 'any', 40, stopped);
+    CheckEqual(why, '', 'qwen2.5 walks');
+    why := StrictWalks(TQwen38OutputParser, tok, think, SCHEMA, 40, stopped);
+    CheckEqual(why, '', 'qwen3.8 walks');
+    Check(stopped > 0, 'qwen3.8: some walks stop');
   finally
     tok.Free;
   end;

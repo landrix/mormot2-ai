@@ -27,6 +27,7 @@ uses
   classes,
   mormot.core.base,
   mormot.core.text,
+  mormot.core.unicode,
   mormot.core.buffers,
   mormot.core.variants,
   mormot.core.json,
@@ -109,6 +110,20 @@ function ParseOpenAIEmbeddings(const aJson: RawUtf8): TLlmEmbeddingDynArray;
 // - redirects are not followed (THttpClientSocket.RedirectMax stays 0)
 function LlmPostOnce(aSock: THttpClientSocket; const aPath, aHeaders,
   aBody: RawUtf8; aOut: TStream): integer;
+
+/// the member aName of the JSON object at aJson, its value as written
+// - the names are compared decoded and exactly (no case folding): a name
+//   written with escapes is found as the one it means
+// - returns how many members carry the name (the caller decides about a name
+//   given twice) and the text of the first one's value in aValue..aValueEnd
+//   (with the whitespace after it),
+//   -1 when aJson holds no JSON object (the text after it is not looked at)
+// - the value is left as written: a number read into a double may change
+//   (1.00000000000000001 is 1 as a double)
+// - check the text with LlmJsonIsOneValue first: the walk itself is not
+//   strict about what lies between the members
+function LlmJsonMember(aJson: PUtf8Char; const aName: RawUtf8;
+  out aValue, aValueEnd: PUtf8Char): integer;
 
 
 type
@@ -393,6 +408,73 @@ function LlmPostOnce(aSock: THttpClientSocket; const aPath, aHeaders,
 begin
   result := aSock.Request(aPath, 'POST', 0, aHeaders, aBody, 'application/json',
     {AsRetry=}true, nil, aOut);
+end;
+
+function LlmJsonMember(aJson: PUtf8Char; const aName: RawUtf8;
+  out aValue, aValueEnd: PUtf8Char): integer;
+var
+  p, e: PUtf8Char;
+  name: RawUtf8;
+  v: variant;
+  n: integer;
+  skip: boolean;
+begin
+  result := -1;
+  aValue := nil;
+  aValueEnd := nil;
+  if aJson = nil then
+    exit;
+  p := GotoNextNotSpace(aJson);
+  if p^ <> '{' then
+    exit;
+  n := 0;
+  p := GotoNextNotSpace(p + 1);
+  if p^ <> '}' then
+    repeat
+      if p^ <> '"' then
+        exit;
+      e := LlmJsonStringEnd(p); // the name, without the whitespace after it
+      if e = nil then
+        exit;
+      FastSetString(name, p, e - p);
+      skip := false;
+      if PosExChar('\', name) = 0 then
+        name := copy(name, 2, length(name) - 2)
+      else
+      begin
+        // decoded by the document parser, only to be compared; a name it
+        // does not decode matches none, the walk goes on
+        v := _JsonFast('[' + name + ']');
+        if (_Safe(v)^.Count <> 1) or not VarIsString(_Safe(v)^.Values[0]) then
+          skip := true
+        else
+          name := VariantToUtf8(_Safe(v)^.Values[0]);
+      end;
+      p := GotoNextNotSpace(e);
+      if p^ <> ':' then
+        exit;
+      p := GotoNextNotSpace(p + 1);
+      e := LlmJsonStrictEnd(p, LLM_JSON_FORMAT_DEPTH);
+      if e = nil then
+        exit;
+      if not skip and (name = aName) then
+      begin
+        if n = 0 then
+        begin
+          aValue := p;
+          aValueEnd := e;
+        end;
+        inc(n);
+      end;
+      p := GotoNextNotSpace(e);
+      if p^ = ',' then
+        p := GotoNextNotSpace(p + 1)
+      else if p^ = '}' then
+        break
+      else
+        exit;
+    until false;
+  result := n;
 end;
 
 function TLlmClient.Config: TLlmProviderConfig;

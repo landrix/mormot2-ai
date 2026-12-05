@@ -43,6 +43,7 @@ uses
   mormot.ai.infer.loader.gguf,
   test.infer.ref,
   test.infer.bpe,
+  test.infer.grammar,
   test.infer.llm;
 
 type
@@ -85,6 +86,9 @@ type
     procedure HarmonyTemplateRules;
     /// THarmonyOutputParser: channels, calls, recipients, cuts, the stream
     procedure HarmonyParser;
+    /// the strict mode of THarmonyOutputParser: the header of the final
+    // message, its body bound to a JSON schema (no model needed)
+    procedure HarmonyStrictJson;
     /// NativeTemplateOptions and the family of gpt-oss
     procedure HarmonyRequestOptions;
     /// NativeDecode draws only ids of the tokenizer (a padded embedding)
@@ -1041,6 +1045,84 @@ begin
   except
     on ELlmClient do
       result := true;
+  end;
+end;
+
+procedure TTestInferHarmony.HarmonyStrictJson;
+const
+  SCHEMA = '{"type":"object","properties":{"a":{"type":"integer"}},' +
+    '"required":["a"]}';
+  F = '<|channel|>final<|message|>';
+  A = '<|channel|>analysis<|message|>';
+var
+  tok: TBpeTokenizer;
+  prompt: TIntegerDynArray;
+  r: TLlmChatResponse;
+  stopped: integer;
+  k: PtrInt;
+
+  function At(const aGood, aBad: RawUtf8): boolean;
+  begin
+    result := StrictRefusedAt(THarmonyOutputParser, tok, prompt, SCHEMA,
+      aGood + aBad, r) = length(StrictIds(tok, aGood));
+  end;
+
+begin
+  tok := TinyHarmonyTokenizer;
+  try
+    // the generation prompt ends with <|start|>assistant
+    prompt := StrictIds(tok, '<|start|>user<|message|>Hi<|end|><|start|>assistant');
+    CheckEqual(StrictRefusedAt(THarmonyOutputParser, tok, prompt, SCHEMA,
+      F + '{"a":1}<|return|>', r), -1, 'final');
+    CheckEqual(r.Content, '{"a":1}', 'final: content');
+    Check(r.FinishReason = lfrStop, 'final: stop');
+    CheckEqual(StrictRefusedAt(THarmonyOutputParser, tok, prompt, SCHEMA,
+      A + 'Denke.<|end|><|start|>assistant' + F + '{ "a" : 2 }<|endoftext|>', r),
+      -1, 'analysis, then final');
+    CheckEqual(r.Content, '{ "a" : 2 }', 'analysis: content');
+    CheckEqual(r.Reasoning, 'Denke.', 'analysis: reasoning');
+    // the header: <|channel|> first, then final or analysis, then <|message|>
+    Check(At('', 'x'), 'no text before the channel');
+    Check(At('', 'assistant'), 'no role at the start');
+    Check(At('', '<|message|>'), 'no message without a channel');
+    Check(At('<|channel|>', 'commentary'), 'no commentary');
+    Check(At('<|channel|>fin', '<|message|>'), 'a whole channel name');
+    Check(At('<|channel|>final', '<|constrain|>'), 'no constrain');
+    Check(At('<|channel|>final', ' to=functions.f'), 'no recipient');
+    // the final body: JSON only, a stop once it is complete
+    Check(At(F, 'x'), 'final: no text');
+    Check(At(F + '{"a":1', '<|return|>'), 'final: not complete');
+    Check(At(F + '{"a":1}', '<|call|>'), 'final: no call');
+    Check(At(F + '{"a":1}', '<|end|>'), 'final: no end');
+    Check(At(F + '{"a":1}', ' '), 'final: nothing after');
+    // the analysis body: free, but no stop; between the messages: <|start|>
+    Check(At(A + 'abc', '<|return|>'), 'analysis: no stop');
+    Check(At(A + 'abc', '<|call|>'), 'analysis: no call');
+    Check(At(A + 'abc<|end|>', 'x'), 'no text between messages');
+    Check(At(A + 'abc<|end|>', '<|return|>'), 'no stop between messages');
+    Check(At(A + 'abc<|end|><|start|>', 'user'), 'only assistant');
+    Check(At(A + 'abc<|end|><|start|>assistant', '<|message|>'),
+      'a channel again');
+    // a cut final body: the prefix, finish reason length
+    CheckEqual(StrictRefusedAt(THarmonyOutputParser, tok, prompt, SCHEMA,
+      F + '{"a":', r), -1, 'cut');
+    CheckEqual(r.Content, '{"a":', 'cut: the prefix');
+    Check(r.FinishReason = lfrLength, 'cut: length');
+    // cut in a header: the header text is no content
+    CheckEqual(StrictRefusedAt(THarmonyOutputParser, tok, prompt, SCHEMA,
+      '<|channel|>fin', r), -1, 'cut header');
+    CheckEqual(r.Content, '', 'cut header: no content');
+    CheckEqual(StrictRefusedAt(THarmonyOutputParser, tok, prompt, SCHEMA,
+      A + 'abc<|end|><|start|>assist', r), -1, 'cut second header');
+    CheckEqual(r.Content, '', 'cut second header: no content');
+    for k := 0 to 1 do
+    begin
+      CheckEqual(StrictWalks(THarmonyOutputParser, tok, prompt, SCHEMA, 40,
+        stopped, k = 1), '', 'walks');
+      Check(stopped > 0, 'some walks stop');
+    end;
+  finally
+    tok.Free;
   end;
 end;
 

@@ -111,6 +111,7 @@ type
     /// the bytes of one token: U+2581 as a space, <0xNN> as its byte (part of
     // a UTF-8 sequence only), '' for an id inside the vocabulary without token
     function TokenBytes(aId: integer): RawByteString; override;
+    function AddedIds: TIntegerDynArray; override;
     /// the concatenated bytes of the ids - valid UTF-8 only when no multi-byte
     // character is cut at the ends of the list
     function Decode(const aIds: array of integer): RawUtf8; override;
@@ -626,6 +627,11 @@ begin
       exit;
     end;
   result := -1;
+end;
+
+function TSpBpeTokenizer.AddedIds: TIntegerDynArray;
+begin
+  result := copy(fAddedId);
 end;
 
 function TSpBpeTokenizer.TokenBytes(aId: integer): RawByteString;

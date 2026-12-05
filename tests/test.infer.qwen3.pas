@@ -29,6 +29,7 @@ uses
   mormot.ai.infer.loader.gguf,
   mormot.ai.infer.backend,
   mormot.ai.infer.backend.cpu,
+  mormot.ai.infer.kernels,
   mormot.ai.infer.decoder,
   mormot.ai.infer.model.qwen3,
   mormot.ai.infer.model.gptoss,
@@ -55,7 +56,7 @@ type
     // 1 sure)
     procedure CheckLastRows(aModel: TDecoderModel; aRef: TInferRefSet;
       const aLabel: RawUtf8; aStateCos, aCos, aMaxAbs: double; aCases: PtrInt = 4;
-      aFirst: PtrInt = 0);
+      aFirst: PtrInt = 0; aSure: double = 1);
     /// TOnQwen3State: copy every state, the model reuses its buffers
     procedure KeepState(const aName: RawUtf8; aValues: PSingleArray;
       aRows, aCols: PtrInt);
@@ -4755,7 +4756,9 @@ begin
     finally
       ref.Free;
     end;
-    // GeluTanhGlu: the fast backend in parallel slices = the reference
+    // GeluTanhGlu: the fast backend in parallel slices = the reference, bit
+    // for bit - or within 1e-6 where its float lanes compute it (backlog B21,
+    // test.infer.fast checks them closer)
     SetLength(g1, 5000);
     SetLength(u1, 5000);
     for i := 0 to high(g1) do
@@ -4766,8 +4769,12 @@ begin
     g2 := copy(g1);
     fCpu.GeluTanhGlu(pointer(g1), pointer(u1), length(g1));
     fFast.GeluTanhGlu(pointer(g2), pointer(u1), length(g2));
-    Check(CompareMem(pointer(g1), pointer(g2), length(g1) * SizeOf(single)),
-      'GeluTanhGlu on all cores');
+    if InferHasVecExp then
+      Check(InferCompareOk(InferCompare(pointer(g2), pointer(g1), length(g1),
+        1e-6, 1e-6)), 'GeluTanhGlu on all cores')
+    else
+      Check(CompareMem(pointer(g1), pointer(g2), length(g1) * SizeOf(single)),
+        'GeluTanhGlu on all cores');
     one := 1;
     up := 1;
     fCpu.GeluTanhGlu(@one, @up, 1);
@@ -4827,12 +4834,16 @@ const
   // E2B / E4B: the layers on the cache of an earlier one
   SHAREDKV: array[0..4] of integer = (0, 0, 0, 20, 18);
   // the thresholds of cases 1-3, then those of case 0 (raw text)
-  STATECOS: array[0..4] of double = (0.975, 0.995, 0.98, 0.997, 0.995);
+  // 26B-A4B: the spread of its own routing (see below), the arithmetic itself
+  // is held tight by Gemma4RoutesReplayed
+  STATECOS: array[0..4] of double = (0.93, 0.995, 0.98, 0.997, 0.995);
   LOGITCOS: array[0..4] of double = (0.99, 0.998, 0.995, 0.9995, 0.998);
-  MAXABS: array[0..4] of double = (5.5, 2.5, 2.5, 2.5, 2.5);
-  STATECOS0: array[0..4] of double = (0.92, 0.995, 0.98, 0.997, 0.995);
+  MAXABS: array[0..4] of double = (8, 2.5, 2.5, 2.5, 2.5);
+  STATECOS0: array[0..4] of double = (0.9, 0.995, 0.98, 0.997, 0.995);
   LOGITCOS0: array[0..4] of double = (0.99, 0.998, 0.985, 0.9995, 0.998);
-  MAXABS0: array[0..4] of double = (12, 2.5, 5, 2.5, 2.5);
+  MAXABS0: array[0..4] of double = (20, 2.5, 5, 2.5, 2.5);
+  // how sure the reference may be where greedy leaves it
+  SURE: array[0..4] of double = (1.5, 1, 1, 1, 1);
 var
   dir, refdir: TFileName;
   ref: TInferRefSet;
@@ -4890,13 +4901,22 @@ begin
       // states 0.933 from layer 24 on and max 10.5 - the choice among 128
       // experts tipped where the router is close (Gemma4RoutesReplayed shows
       // it); greedy as the reference where it was sure
+      // measured 2026-12-05 (FPC, RTX computer), 26B-A4B with three GELU
+      // arithmetics (double as the reference unit, the same formula with single
+      // variables, the float lanes of backlog B21 - 2.1e-7 relative at most against double on 2000 sampled
+      // gates): case 0 max 10.1 / 14.2 / 15.2 and states down to 0.923,
+      // cases 1-3 states down to 0.947, max up to 6.5, greedy leaving the
+      // reference where it was 1.11 sure - a rounding a few ulp apart tips
+      // other routes, in any case, so one margin for all; with the reference's
+      // routes all three agree (states >= 0.9955, logits >= 0.9989, max <=
+      // 3.97)
       // measured 2026-12-03 (FPC, RTX computer): E2B states (and the
       // per-layer inputs) >= 0.9987, logits >= 0.99990 and max 1.39; E4B
       // states >= 0.9975, logits >= 0.99943 and max 1.15 - no case apart
       CheckLastRows(model, ref, FormatUtf8('% Q8_0', [FOLDERS[f]]), STATECOS0[f],
-        LOGITCOS0[f], MAXABS0[f], 1);
+        LOGITCOS0[f], MAXABS0[f], 1, 0, SURE[f]);
       CheckLastRows(model, ref, FormatUtf8('% Q8_0', [FOLDERS[f]]), STATECOS[f],
-        LOGITCOS[f], MAXABS[f], 4, 1);
+        LOGITCOS[f], MAXABS[f], 4, 1, SURE[f]);
       if f = 0 then
         Gemma4RoutesReplayed(model, ref);
       if f = 3 then
@@ -4995,11 +5015,16 @@ begin
       CheckUtf8(cmp.NonFinite = 0, 'case % logits finite', [k]);
       CheckEqual(tape.Routes, layers * n, 'every route replayed');
       // measured 2026-11-12: states >= 0.995 in every case with the reference's
-      // routes - case 0 included, which falls to 0.933 with its own
-      CheckUtf8(worst >= 0.985, 'case %: states cosine % with the routes of the ' +
+      // routes - case 0 included, which falls to 0.933 with its own; 2026-12-05
+      // with three GELU arithmetics (Gemma4Checkpoints): states >= 0.9955,
+      // logits >= 0.9989, max <= 3.97 - this is the tight check of the
+      // arithmetic, the free run spreads with the routing
+      CheckUtf8(worst >= 0.993, 'case %: states cosine % with the routes of the ' +
         'reference', [k, worst]);
-      CheckUtf8(cmp.Cosine >= 0.995, 'case %: logits cosine % with the routes of ' +
+      CheckUtf8(cmp.Cosine >= 0.998, 'case %: logits cosine % with the routes of ' +
         'the reference', [k, cmp.Cosine]);
+      CheckUtf8(cmp.MaxAbs <= 6, 'case %: logits max error % with the routes of ' +
+        'the reference', [k, cmp.MaxAbs]);
     finally
       tape.Free;
     end;
@@ -6096,13 +6121,16 @@ const
   // the states to 0.946 (measured 2026-11-12; the folder 0.988); checked so
   // only where every other weight was shown byte-equal to the folder's;
   // E2B / E4B (8c) as their folders: measured 2026-12-03 (RTX) states
-  // 0.9986 / 0.9978, logits 0.99989 / 0.99943, max 1.44 / 1.43
-  STATECOS: array[0..4] of double = (0.975, 0.995, 0.98, 0.997, 0.995);
+  // 0.9986 / 0.9978, logits 0.99989 / 0.99943, max 1.44 / 1.43; 26B-A4B
+  // widened 2026-12-05 to the spread of its routing (see Gemma4Checkpoints)
+  STATECOS: array[0..4] of double = (0.93, 0.995, 0.98, 0.997, 0.995);
   LOGITCOS: array[0..4] of double = (0.99, 0.998, 0.995, 0.9995, 0.998);
-  MAXABS: array[0..4] of double = (5.5, 2.5, 2.5, 2.5, 2.5);
-  STATECOS0: array[0..4] of double = (0.92, 0.995, 0.935, 0.997, 0.995);
+  MAXABS: array[0..4] of double = (8, 2.5, 2.5, 2.5, 2.5);
+  STATECOS0: array[0..4] of double = (0.9, 0.995, 0.935, 0.997, 0.995);
   LOGITCOS0: array[0..4] of double = (0.99, 0.998, 0.98, 0.9995, 0.998);
-  MAXABS0: array[0..4] of double = (12, 2.5, 7.5, 2.5, 2.5);
+  MAXABS0: array[0..4] of double = (20, 2.5, 7.5, 2.5, 2.5);
+  // how sure the reference may be where greedy leaves it
+  SURE: array[0..4] of double = (1.5, 1, 1, 1, 1);
 var
   fn, refdir, dir: TFileName;
   ref: TInferRefSet;
@@ -6184,9 +6212,9 @@ begin
           [FILES[f], FOLDERS[f]]))
       else
         CheckLastRows(model, ref, FormatUtf8('% GGUF', [FILES[f]]), STATECOS0[f],
-          LOGITCOS0[f], MAXABS0[f], 1);
+          LOGITCOS0[f], MAXABS0[f], 1, 0, SURE[f]);
       CheckLastRows(model, ref, FormatUtf8('% GGUF', [FILES[f]]), STATECOS[f],
-        LOGITCOS[f], MAXABS[f], 4, 1);
+        LOGITCOS[f], MAXABS[f], 4, 1, SURE[f]);
       if f = 0 then
         Gemma4RoutesReplayed(model, ref);
     finally
@@ -6492,7 +6520,8 @@ begin
 end;
 
 procedure TTestInferDecoder.CheckLastRows(aModel: TDecoderModel; aRef: TInferRefSet;
-  const aLabel: RawUtf8; aStateCos, aCos, aMaxAbs: double; aCases, aFirst: PtrInt);
+  const aLabel: RawUtf8; aStateCos, aCos, aMaxAbs: double; aCases, aFirst: PtrInt;
+  aSure: double);
 var
   ctx: TDecoderContext;
   ids, want: PIntegerArray;
@@ -6584,7 +6613,7 @@ begin
     CheckUtf8(cmp.Cosine >= aCos, '% case % logits cosine %', [aLabel, k, cmp.Cosine]);
     CheckUtf8(cmp.MaxAbs <= aMaxAbs, '% case % logits max error %',
       [aLabel, k, cmp.MaxAbs]);
-    CheckUtf8((diff >= m) or (margin < 1),
+    CheckUtf8((diff >= m) or (margin < aSure),
       '% case % greedy leaves the reference at step % where it was % sure',
       [aLabel, k, diff, margin]);
   end;

@@ -463,7 +463,15 @@ driver** behind the same `ILlmClient` seam:
   `Extra.chat_template_kwargs.enable_thinking`, as with vLLM. Sampling follows the model's
   `generation_config.json` (as vLLM does) unless a request sets `Temperature` (0 = greedy)
   or `Extra` `top_p`, `top_k`, `min_p`, `seed`; a seed gives the same random stream on
-  every compiler and CPU. Images and `ResponseFormat` are refused rather than ignored.
+  every compiler and CPU. `ResponseFormat` binds the answer to JSON: `json_object` or a
+  `json_schema` (a subset: `type`, `properties`,
+  `required`, `additionalProperties`, `items`, scalar `enum` and `const`, `anyOf`, local
+  `$ref`; any other keyword - `pattern`, `format`, `minLength`, `minimum`, `oneOf` and the
+  like - is refused before the first token, never ignored). Every decoding step masks the
+  logits to the tokens that keep the content a prefix of a value of the schema, so an answer
+  that stops is such a value and a cut one a prefix of one, greedy or sampled, with or
+  without thinking (Qwen3 family, gpt-oss, Gemma 4; not together with tools).
+  `demos/infer/json-bench` measures the cost. Images are refused rather than ignored.
   On a GPU: `client.Device := TQwen3Vulkan.Create(client.Model, gpu)` (Vulkan, with a
   `TInferVulkanBackend` as the client's backend) or `TQwen3Cuda` - the same answers, the KV
   cache on the card (half floats by default: 16-32 % faster decoding at 16000 tokens of

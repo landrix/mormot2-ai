@@ -259,6 +259,35 @@ function LlmProviderError(aDoc: PDocVariantData): RawUtf8;
 // - lives here for the same reason as LlmProviderError
 function LlmReasoningOf(aMsg: PDocVariantData): RawUtf8;
 
+const
+  /// the objects and arrays LlmJsonStrictEnd takes nested in each other
+  LLM_JSON_MAX_DEPTH = 256;
+  /// the nesting of a response_format value around a schema of
+  // LLM_JSON_MAX_DEPTH (two objects: the format and its json_schema)
+  LLM_JSON_FORMAT_DEPTH = LLM_JSON_MAX_DEPTH + 2;
+
+/// the end of the JSON string at p (its opening quote), just after its closing
+// quote; nil when p is no strict JSON string: a control character in it, an
+// escape other than the JSON ones, a \u without four hex digits, bytes that
+// are no strict UTF-8 (an overlong form, an encoded surrogate, beyond U+10FFFF)
+function LlmJsonStringEnd(p: PUtf8Char): PUtf8Char;
+
+/// the end of the one strict JSON value (RFC 8259) at p and of the whitespace
+// after it; nil when the text there is none
+// - whitespace is only space, TAB, LF and CR; numbers as the RFC writes them;
+//   a comma between all items and members, none after the last; strings as
+//   LlmJsonStringEnd; up to aMaxDepth nested objects and arrays (at most
+//   LLM_JSON_FORMAT_DEPTH)
+// - a #0 ends the text (it is valid nowhere in a value)
+// - checks the syntax and the strings, not a name given twice
+function LlmJsonStrictEnd(p: PUtf8Char;
+  aMaxDepth: integer = LLM_JSON_MAX_DEPTH): PUtf8Char;
+
+/// true when aJson is one strict JSON value (LlmJsonStrictEnd) with only
+// whitespace around it, up to its length - a #0 inside the text refuses it
+function LlmJsonIsOneValue(const aJson: RawUtf8;
+  aMaxDepth: integer = LLM_JSON_MAX_DEPTH): boolean;
+
 
 implementation
 
@@ -430,6 +459,219 @@ begin
   v := aMsg^.GetValueOrNull('reasoning');
   if VarIsString(v) then
     VariantToUtf8(v, result);
+end;
+
+function LlmJsonStringEnd(p: PUtf8Char): PUtf8Char;
+var
+  k, n, lo, hi: integer;
+begin
+  result := nil;
+  if p^ <> '"' then
+    exit;
+  inc(p);
+  repeat
+    case p^ of
+      #0..#31:
+        exit; // a control character, or the end of the text
+      '"':
+        break;
+      #$80..#$ff:
+        begin
+          // strict UTF-8: the first byte gives the length, and the range of
+          // the second excludes overlong forms, surrogates and beyond U+10FFFF
+          n := 0;
+          lo := $80;
+          hi := $bf;
+          case ord(p^) of
+            $c2..$df:
+              n := 1;
+            $e0..$ef:
+              n := 2;
+            $f0..$f4:
+              n := 3;
+          else
+            exit;
+          end;
+          case ord(p^) of
+            $e0:
+              lo := $a0;
+            $ed:
+              hi := $9f;
+            $f0:
+              lo := $90;
+            $f4:
+              hi := $8f;
+          end;
+          if (ord(p[1]) < lo) or (ord(p[1]) > hi) then
+            exit; // also the #0 at the end
+          for k := 2 to n do
+            if ord(p[k]) and $c0 <> $80 then
+              exit;
+          inc(p, n + 1);
+        end;
+      '\':
+        begin
+          inc(p);
+          case p^ of
+            '"', '\', '/', 'b', 'f', 'n', 'r', 't':
+              inc(p);
+            'u':
+              begin
+                for k := 1 to 4 do
+                  if not (p[k] in ['0'..'9', 'a'..'f', 'A'..'F']) then
+                    exit;
+                inc(p, 5);
+              end;
+          else
+            exit;
+          end;
+        end;
+    else
+      inc(p);
+    end;
+  until false;
+  result := p + 1;
+end;
+
+function LlmJsonStrictEnd(p: PUtf8Char; aMaxDepth: integer): PUtf8Char;
+var
+  stack: array[0..LLM_JSON_FORMAT_DEPTH - 1] of AnsiChar;
+  depth: integer;
+  member: boolean;
+begin
+  result := nil;
+  if p = nil then
+    exit;
+  if aMaxDepth > LLM_JSON_FORMAT_DEPTH then
+    aMaxDepth := LLM_JSON_FORMAT_DEPTH; // the stack
+  depth := 0;
+  member := false; // true: the next value follows a name
+  repeat
+    while p^ in [#9, #10, #13, ' '] do
+      inc(p);
+    if member then
+    begin
+      p := LlmJsonStringEnd(p);
+      if p = nil then
+        exit;
+      while p^ in [#9, #10, #13, ' '] do
+        inc(p);
+      if p^ <> ':' then
+        exit;
+      inc(p);
+      while p^ in [#9, #10, #13, ' '] do
+        inc(p);
+    end;
+    case p^ of
+      '{', '[':
+        begin
+          if depth >= aMaxDepth then
+            exit;
+          stack[depth] := p^;
+          inc(depth);
+          inc(p);
+          while p^ in [#9, #10, #13, ' '] do
+            inc(p);
+          if ((p^ = '}') and (stack[depth - 1] = '{')) or
+             ((p^ = ']') and (stack[depth - 1] = '[')) then
+          begin
+            // an empty object or array: a value has ended
+            dec(depth);
+            inc(p);
+          end
+          else
+          begin
+            member := stack[depth - 1] = '{';
+            continue;
+          end;
+        end;
+      '"':
+        p := LlmJsonStringEnd(p);
+      '-', '0'..'9':
+        begin
+          // -? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?
+          if p^ = '-' then
+            inc(p);
+          if p^ = '0' then
+            inc(p)
+          else if p^ in ['1'..'9'] then
+            repeat
+              inc(p);
+            until not (p^ in ['0'..'9'])
+          else
+            exit;
+          if p^ = '.' then
+          begin
+            inc(p);
+            if not (p^ in ['0'..'9']) then
+              exit;
+            repeat
+              inc(p);
+            until not (p^ in ['0'..'9']);
+          end;
+          if p^ in ['e', 'E'] then
+          begin
+            inc(p);
+            if p^ in ['+', '-'] then
+              inc(p);
+            if not (p^ in ['0'..'9']) then
+              exit;
+            repeat
+              inc(p);
+            until not (p^ in ['0'..'9']);
+          end;
+        end;
+      't':
+        if (p[1] = 'r') and (p[2] = 'u') and (p[3] = 'e') then
+          inc(p, 4)
+        else
+          exit;
+      'f':
+        if (p[1] = 'a') and (p[2] = 'l') and (p[3] = 's') and (p[4] = 'e') then
+          inc(p, 5)
+        else
+          exit;
+      'n':
+        if (p[1] = 'u') and (p[2] = 'l') and (p[3] = 'l') then
+          inc(p, 4)
+        else
+          exit;
+    else
+      exit;
+    end;
+    if p = nil then
+      exit;
+    // a value has ended: close the containers it ends, up to a comma
+    repeat
+      while p^ in [#9, #10, #13, ' '] do
+        inc(p);
+      if depth = 0 then
+      begin
+        result := p;
+        exit;
+      end;
+      if p^ = ',' then
+      begin
+        inc(p);
+        member := stack[depth - 1] = '{';
+        break;
+      end;
+      if ((p^ = '}') and (stack[depth - 1] = '{')) or
+         ((p^ = ']') and (stack[depth - 1] = '[')) then
+      begin
+        dec(depth);
+        inc(p);
+      end
+      else
+        exit;
+    until false;
+  until false;
+end;
+
+function LlmJsonIsOneValue(const aJson: RawUtf8; aMaxDepth: integer): boolean;
+begin
+  result := (aJson <> '') and (LlmJsonStrictEnd(pointer(aJson), aMaxDepth) =
+    PUtf8Char(pointer(aJson)) + length(aJson));
 end;
 
 end.

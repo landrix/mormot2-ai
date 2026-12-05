@@ -279,7 +279,7 @@ end;
 
 function TInferSampler.Next(aLogits: PSingleArray; aCount: PtrInt): PtrInt;
 var
-  i, n, keep, best: PtrInt;
+  i, n, keep, best, pos, posn: PtrInt;
   m, sum, inv, t, above, cum, mass, u: double;
   bits: cardinal;
   enough: boolean;
@@ -321,8 +321,13 @@ begin
       fProbs[i] := Exp((aLogits^[i] - m) * inv);
     sum := sum + fProbs[i];
   end;
+  pos := 0;
   for i := 0 to aCount - 1 do
+  begin
     fProbs[i] := fProbs[i] / sum;
+    if fProbs[i] > 0 then
+      inc(pos); // masked logits (-Inf) weigh exactly 0
+  end;
   if (fSampling.TopK = 0) and (fSampling.TopP >= 1) and (fSampling.MinP = 0) then
   begin
     // no filter: one draw over every token, in id order - nothing to sort
@@ -352,6 +357,7 @@ begin
     t := fProbs[best] * fSampling.MinP; // 0 without min-p: every token
   repeat
     n := 0;
+    posn := 0;
     above := 0;
     for i := 0 to aCount - 1 do
       // a NaN or an infinity weighs 0 and is never compared (no float trap)
@@ -360,8 +366,15 @@ begin
       begin
         fCand[n] := i;
         inc(n);
+        if fProbs[i] > 0 then
+          inc(posn);
         above := above + fProbs[i];
       end;
+    // every token with a weight is a candidate: a lower threshold adds only
+    // tokens that are never drawn (constrained decoding masks most of the
+    // vocabulary - without this, top-k would pass over it again and again)
+    if posn = pos then
+      break;
     if fSampling.TopK > 0 then
       enough := n >= fSampling.TopK // top-p then works inside the top k
     else if fSampling.TopP < 1 then

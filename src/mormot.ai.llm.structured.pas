@@ -52,6 +52,9 @@ function RecordJsonSchema(aTypeInfo: PRttiInfo;
 //   and all properties in "required", so it injects additionalProperties:false on
 //   the top-level schema - only safe for a flat record of simple fields (a nested
 //   record/array would also need a full nested schema, which is not generated)
+// - the schema text goes into the value as written (only that one member set);
+//   raises ELlmClient when it is not one strict JSON value (LlmJsonIsOneValue;
+//   '' stands for null), or in strict mode gives additionalProperties twice
 function OpenAIJsonSchemaFormat(const aName, aSchemaJson: RawUtf8;
   aStrict: boolean = false): RawUtf8;
 
@@ -86,6 +89,7 @@ function ChatStructured(const aClient: ILlmClient; var aRequest: TLlmChatRequest
 implementation
 
 uses
+  mormot.core.unicode,
   mormot.core.json;
 
 function RecordJsonSchema(aTypeInfo: PRttiInfo;
@@ -97,25 +101,56 @@ end;
 
 function OpenAIJsonSchemaFormat(const aName, aSchemaJson: RawUtf8;
   aStrict: boolean): RawUtf8;
+const
+  STRICT_TEXT: array[boolean] of RawUtf8 = ('false', 'true');
 var
-  schema: variant;
+  schema: RawUtf8;
+  p, v, ve: PUtf8Char;
 begin
-  // re-serialized into the request below: with the default parser a float
-  // constant in the schema would turn into a string and invalidate it
-  schema := _JsonFastFloat(aSchemaJson);
+  // the schema goes into the format as written: a number read into a double
+  // may change (1.00000000000000001 is 1 as a double) - the native engine
+  // reads the caller's text (the remote request still writes it again, see
+  // TLlmClient); it must be one strict JSON value, checked before anything
+  // is trimmed, so it cannot end the format's object early
+  if aSchemaJson = '' then
+    schema := 'null'
+  else if LlmJsonIsOneValue(aSchemaJson) then
+    schema := TrimU(aSchemaJson) // only JSON whitespace around the value
+  else
+    ELlmClient.RaiseUtf8('OpenAIJsonSchemaFormat: the schema of % is no ' +
+      'single strict JSON value', [aName]);
   // OpenAI strict mode additionally requires additionalProperties:false; the
-  // RTTI schema generator does not emit it, so inject it on the top-level object
-  // AddOrUpdateValue, not AddValue: a schema that already carries the key
-  // would otherwise end up with it TWICE - TDocVariantData stores duplicate
-  // names happily and every lookup then returns the first one
+  // RTTI schema generator does not emit it, so set it on the top-level object
+  // - replaced where the schema gives it, added as the first member
+  // otherwise; any other text is left as it is; given twice, it is refused
   if aStrict then
-    _Safe(schema)^.AddOrUpdateValue('additionalProperties', false);
-  result := _Safe(_ObjFast([
-    'type', 'json_schema',
-    'json_schema', _ObjFast([
-      'name', aName,
-      'strict', aStrict,
-      'schema', schema])]))^.ToJson;
+    case LlmJsonMember(pointer(schema), 'additionalProperties', v, ve) of
+      0:
+        begin
+          p := GotoNextNotSpace(pointer(schema)); // the '{'
+          if GotoNextNotSpace(p + 1)^ = '}' then
+            insert('"additionalProperties":false', schema,
+              p - PUtf8Char(pointer(schema)) + 2)
+          else
+            insert('"additionalProperties":false,', schema,
+              p - PUtf8Char(pointer(schema)) + 2);
+        end;
+      -1:
+        ; // no object: sent as it is, the provider tells
+      1:
+      begin
+        while ve[-1] in [#9, #10, #13, ' '] do
+          dec(ve); // the whitespace after the value stays
+        schema := copy(schema, 1, v - PUtf8Char(pointer(schema))) + 'false' +
+          copy(schema, ve - PUtf8Char(pointer(schema)) + 1, MaxInt);
+      end;
+    else
+      ELlmClient.RaiseUtf8('OpenAIJsonSchemaFormat: the schema of % gives ' +
+        'additionalProperties twice', [aName]);
+    end;
+  result := '{"type":"json_schema","json_schema":{"name":' +
+    QuotedStrJson(aName) + ',"strict":' + STRICT_TEXT[aStrict] +
+    ',"schema":' + schema + '}}';
 end;
 
 function ChatStructured(const aClient: ILlmClient; var aRequest: TLlmChatRequest;
@@ -124,7 +159,7 @@ function ChatStructured(const aClient: ILlmClient; var aRequest: TLlmChatRequest
 var
   resp: TLlmChatResponse;
   schemaJson, field: RawUtf8;
-  av, sv: variant;
+  av: variant;
   answer, required: PDocVariantData;
   i: PtrInt;
 begin

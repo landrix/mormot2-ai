@@ -32,8 +32,12 @@
 //   generation_config.json, as vLLM takes them; a request overrides them with
 //   Temperature (0 = greedy) and Extra top_p, top_k, min_p and seed - the wire
 //   names of OpenAI and vLLM
-// - Images and ResponseFormat are refused (text model, no constrained
-//   decoding yet) rather than silently dropped
+// - a JSON ResponseFormat (json_object, json_schema) binds the answer:
+//   TNativeConstrainedStep masks every token the schema (a subset of JSON
+//   Schema, mormot.ai.infer.grammar) or the strict parser refuses, so the
+//   content is a JSON value of the schema once the answer stops; refused
+//   rather than silently dropped: images (text model), a schema outside the
+//   subset, a JSON format beside Tools
 unit mormot.ai.llm.native;
 
 {
@@ -83,7 +87,8 @@ uses
   mormot.ai.infer.model.gptoss,
   mormot.ai.infer.model.gemma4,
   mormot.ai.infer.model.qwen35,
-  mormot.ai.infer.sampler;
+  mormot.ai.infer.sampler,
+  mormot.ai.infer.grammar;
 
 const
   /// the answer cap when a request leaves MaxTokens at 0
@@ -110,9 +115,25 @@ type
     /// append aBytes; returns the text that can be given out now
     function Add(const aBytes: RawUtf8): RawUtf8;
     /// the end of the text (or of a piece of it): returns what is left, a cut
-    // character as U+FFFD, trailing newlines dropped when aDropNewlines
-    function Flush(aDropNewlines: boolean): RawUtf8;
+    // character as U+FFFD (dropped when aDropCut), trailing newlines dropped
+    // when aDropNewlines
+    function Flush(aDropNewlines: boolean; aDropCut: boolean = false): RawUtf8;
   end;
+
+  /// what a token does to the answer in the strict mode of a parser (an answer
+  // bound to a JSON schema, TNativeConstrainedStep)
+  TNativeTokenUse = (
+    /// never chosen here
+    ntuForbidden,
+    /// no effect on the content: reasoning, a header, a change of state
+    ntuFree,
+    /// its bytes (TokenBytes) are appended to the content, nothing else
+    ntuContent,
+    /// it ends the answer
+    ntuStop,
+    /// a text token whose bytes the parser checks (TextAllowed): free or
+    // forbidden
+    ntuCheck);
 
   /// turns the token ids a model generates into a TLlmChatResponse
   // - Push one id after the other, then Finish; with aOnDelta assigned every
@@ -131,8 +152,13 @@ type
     fRoleSent, fFinished: boolean;
     fResponse: TLlmChatResponse;
     fTools: TLlmToolDynArray;
+    fStrict, fJsonStarted: boolean;
     procedure Send(var aDelta: TLlmStreamDelta);
     procedure SendContent(const aText: RawUtf8);
+    /// text that becomes content only outside the strict mode: a block that
+    // is no tool call, a channel line that is no thought channel, text between
+    // messages - in the strict mode only the content tokens write content
+    procedure FallbackContent(const aBytes: RawUtf8);
     procedure SendReasoning(const aText: RawUtf8);
     /// a tool call parsed from the answer: the content before it ends (its
     // trailing newlines dropped), then the call gets an id and goes out
@@ -179,6 +205,31 @@ type
     /// the tokenizer of the ids
     property Tokenizer: TInferTokenizer
       read fTokenizer;
+    /// true when the family has a strict mode (TextUse, ControlUse)
+    class function SupportsStrict: boolean; virtual;
+    /// strict mode: the use of a text token (any id but an added one) in the
+    // state now - ntuForbidden by default
+    function TextUse: TNativeTokenUse; virtual;
+    /// strict mode, TextUse = ntuCheck: true when a text token of aBytes may
+    // come now (it is then free)
+    function TextAllowed(const aBytes: RawByteString): boolean; virtual;
+    /// strict mode: the use of the added (control) token aId in the state now
+    // - ntuForbidden by default; a stop is only taken when the JSON is
+    // complete (TNativeConstrainedStep), whatever the state
+    function ControlUse(aId: integer): TNativeTokenUse; virtual;
+    /// strict mode: the control ids the family reads (nil by default) - the
+    // tokenizer must mark each one as added, or its bytes would pass as text
+    // (TNativeConstrainedStep checks)
+    function ControlIds: TIntegerDynArray; virtual;
+    /// the answer is bound to a JSON schema (set before Prompt): the content
+    // comes from content tokens only (FallbackContent writes nothing), a cut
+    // character at the end is dropped
+    property Strict: boolean
+      read fStrict write fStrict;
+    /// strict mode: true once the content holds a byte of the JSON value (the
+    // step sets it before each choice) - no reasoning opens after it
+    property JsonStarted: boolean
+      read fJsonStarted write fJsonStarted;
   end;
 
   /// an output parser class, as a decoder family registers it
@@ -222,6 +273,13 @@ type
     // otherwise
     constructor Create(aTokenizer: TInferTokenizer;
       const aOnDelta: TLlmStreamDeltaEvent = nil); override;
+    /// strict mode: text is content at the start and in the content, free
+    // in the reasoning; <think> free at the start, </think> in the
+    // reasoning, <|im_end|> and <|endoftext|> stop - no tool call
+    class function SupportsStrict: boolean; override;
+    function TextUse: TNativeTokenUse; override;
+    function ControlUse(aId: integer): TNativeTokenUse; override;
+    function ControlIds: TIntegerDynArray; override;
   end;
 
   /// the output parser of Qwen3.5: that of Qwen3 with its own calls - a
@@ -297,6 +355,9 @@ type
     fState: THarmonyParserState;
     fTarget: THarmonyTarget;
     fHeader, fBody, fRecipient: RawUtf8;
+    /// strict mode: the header follows a <|start|> the model wrote (then it
+    // begins with "assistant"), it holds the <|channel|> token
+    fGenStart, fHeaderChannel: boolean;
     /// the header is complete: where its body goes
     procedure EndHeader;
     /// the body is complete: a tool call is parsed
@@ -313,6 +374,16 @@ type
     // the word after "to=" - '' when absent
     class procedure ParseHeader(const aHeader: RawUtf8;
       out aChannel, aRecipient: RawUtf8);
+    /// strict mode: a header is ["assistant" after a <|start|> the model
+    // wrote] <|channel|> "analysis" or "final" <|message|>; the analysis body
+    // is free up to <|end|>, then only <|start|>; the final body is the
+    // content up to <|return|> or <|endoftext|> (no <|end|>, <|call|>,
+    // <|start|>)
+    class function SupportsStrict: boolean; override;
+    function TextUse: TNativeTokenUse; override;
+    function TextAllowed(const aBytes: RawByteString): boolean; override;
+    function ControlUse(aId: integer): TNativeTokenUse; override;
+    function ControlIds: TIntegerDynArray; override;
   end;
 
   /// where the Gemma 4 parser is inside the generated answer
@@ -358,6 +429,57 @@ type
       const aOnDelta: TLlmStreamDeltaEvent = nil); override;
     /// start in the reasoning when aIds ends in an open <|channel>
     procedure Prompt(const aIds: TIntegerDynArray); override;
+    /// strict mode: text is content in the content, free in the reasoning;
+    // in a channel line only text that keeps it "thought\n" (or a prefix);
+    // <|channel> free before the JSON, <channel|> in the reasoning, <turn|>
+    // and <eos> stop - no tool call, no tool response
+    class function SupportsStrict: boolean; override;
+    function TextUse: TNativeTokenUse; override;
+    function TextAllowed(const aBytes: RawByteString): boolean; override;
+    function ControlUse(aId: integer): TNativeTokenUse; override;
+    function ControlIds: TIntegerDynArray; override;
+  end;
+
+  /// one answer bound to a JSON schema: the parser in its strict mode, a
+  // matcher of the grammar and the bytes of the tokens - Choose masks before
+  // each choice what the schema or the parser refuses, Advance feeds the
+  // content of the chosen token into the matcher
+  // - the content is then exactly the bytes the matcher accepted (but the
+  // newlines TNativeTextChannel drops at its start): a JSON value of the
+  // schema once the answer stops, a prefix of one when it is cut
+  // (finish reason length)
+  TNativeConstrainedStep = class
+  protected
+    fParser: TNativeOutputParser;
+    fGrammar: TInferJsonGrammar;
+    fMatcher: TInferJsonMatcher;
+    fTokens: TInferJsonTokens;
+    fTextUse: TNativeTokenUse;
+    function UseOf(aId: integer): TNativeTokenUse;
+  public
+    /// aParser and aTokens (not owned), aGrammar (owned, freed here even when
+    // this raises): sets aParser.Strict; raises ELlmClient for a family
+    // without a strict mode
+    constructor Create(aParser: TNativeOutputParser; aGrammar: TInferJsonGrammar;
+      aTokens: TInferJsonTokens);
+    destructor Destroy; override;
+    /// takes the state of the parser and of the matcher now: before Allowed
+    // (Choose calls it)
+    procedure Refresh;
+    /// true when aId may come now (the state of the last Refresh)
+    function Allowed(aId: integer): boolean;
+    /// the next id among aLogits[0..aCount-1]: what aSampler draws once every
+    // id the schema or the parser refuses is -Inf - greedy takes the argmax
+    // when it is allowed, without a mask; raises ELlmClient when no allowed
+    // id has a finite logit
+    function Choose(aSampler: TInferSampler; aLogits: PSingleArray;
+      aCount: PtrInt): integer;
+    /// aId was chosen, before aParser.Push: its bytes go into the matcher when
+    // they are content
+    procedure Advance(aId: integer);
+    /// the bytes of the answer so far
+    property Matcher: TInferJsonMatcher
+      read fMatcher;
   end;
 
 /// the enable_thinking switch of a request: Extra.chat_template_kwargs.
@@ -384,7 +506,8 @@ function NativeTemplateOptions(const aRequest: TLlmChatRequest;
 // the assistant turn opened and the options of NativeTemplateOptions
 // (preserve_thinking by default as aTemplate.DefaultPreserveThinking)
 // - raises ELlmClient for what the engine cannot honour (no messages, images,
-// ResponseFormat) and for a tool or an option the template refuses
+// a ResponseFormat NativeResponseSchema refuses, a JSON ResponseFormat beside
+// Tools) and for a tool or an option the template refuses
 function NativeChatPrompt(aTemplate: TChatTemplate;
   const aRequest: TLlmChatRequest; aDefaultThinking: boolean;
   const aDefaultEffort: RawUtf8 = ''): TIntegerDynArray;
@@ -474,7 +597,16 @@ function NativeSampling(const aRequest: TLlmChatRequest;
 // - returns how many prompt tokens came from aContext
 function NativeDecode(aModel: TDecoderModel; const aPrompt: TIntegerDynArray;
   aMaxNew: PtrInt; aParser: TNativeOutputParser; const aSampling: TInferSampling;
-  aContext: TDecoderContext = nil; aMaxContext: PtrInt = 0): PtrInt;
+  aContext: TDecoderContext = nil; aMaxContext: PtrInt = 0;
+  aStep: TNativeConstrainedStep = nil): PtrInt;
+
+/// the JSON Schema a TLlmChatRequest.ResponseFormat binds the answer to:
+// '' and {"type":"text"} none (false); {"type":"json_object"} any object
+// (aSchema = 'object'); {"type":"json_schema","json_schema":{"schema":S}} S
+// (as JSON, aSchema = 'any' when S is missing) - for TInferJsonGrammar.Create
+// - raises ELlmClient for any other value
+function NativeResponseSchema(const aResponseFormat: RawUtf8;
+  out aSchema: RawUtf8): boolean;
 
 const
   /// how many finished requests a TNativeLlmClient keeps the KV cache of
@@ -575,7 +707,10 @@ type
     fEnableThinking: boolean;
     fReasoningEffort: RawUtf8;
     fSampling: TInferSampling;
+    fJsonTokens: TInferJsonTokens; // built for the first JSON ResponseFormat
     procedure Generate(const aRequest: TLlmChatRequest; aParser: TNativeOutputParser);
+    /// the bytes of the tokens, for a TNativeConstrainedStep (thread-safe)
+    function JsonTokens: TInferJsonTokens;
     procedure SetDevice(aDevice: TDecoderDevice);
     procedure SetFamily(aModel: TDecoderModelClass; const aSource: TFileName;
       const aJinja: RawUtf8);
@@ -774,10 +909,13 @@ begin
   AppendBytes(Text, pointer(result), length(result));
 end;
 
-function TNativeTextChannel.Flush(aDropNewlines: boolean): RawUtf8;
+function TNativeTextChannel.Flush(aDropNewlines, aDropCut: boolean): RawUtf8;
 var
   n: PtrInt;
 begin
+  if aDropCut then
+    SetLength(Pending, length(Pending) -
+      IncompleteTail(pointer(Pending), length(Pending)));
   result := ValidUtf8(Pending);
   Pending := '';
   n := length(result);
@@ -907,6 +1045,53 @@ begin
   Send(d);
 end;
 
+procedure TNativeOutputParser.FallbackContent(const aBytes: RawUtf8);
+begin
+  if not fStrict then
+    SendContent(fContent.Add(aBytes));
+end;
+
+class function TNativeOutputParser.SupportsStrict: boolean;
+begin
+  result := false;
+end;
+
+function TNativeOutputParser.TextUse: TNativeTokenUse;
+begin
+  result := ntuForbidden;
+end;
+
+function TNativeOutputParser.TextAllowed(const aBytes: RawByteString): boolean;
+begin
+  result := false;
+end;
+
+function TNativeOutputParser.ControlUse(aId: integer): TNativeTokenUse;
+begin
+  result := ntuForbidden;
+end;
+
+function TNativeOutputParser.ControlIds: TIntegerDynArray;
+begin
+  result := nil;
+end;
+
+/// the ids of aIds that exist (>= 0)
+function KnownIds(const aIds: array of integer): TIntegerDynArray;
+var
+  i, n: PtrInt;
+begin
+  SetLength(result, length(aIds));
+  n := 0;
+  for i := 0 to high(aIds) do
+    if aIds[i] >= 0 then
+    begin
+      result[n] := aIds[i];
+      inc(n);
+    end;
+  SetLength(result, n);
+end;
+
 function TNativeOutputParser.Push(aId: integer): boolean;
 begin
   if fFinished then
@@ -926,8 +1111,9 @@ begin
     ELlmClient.RaiseUtf8('%.Finish called twice', [self]);
   fFinished := true;
   FlushOpen;
-  // after tool calls, trailing newlines only separated them
-  SendContent(fContent.Flush(fCalls <> nil));
+  // after tool calls, trailing newlines only separated them; in the strict
+  // mode a character cut by the token cap is dropped (no U+FFFD in the JSON)
+  SendContent(fContent.Flush(fCalls <> nil, fStrict));
   Finalize(fResponse);
   FillCharFast(fResponse, SizeOf(fResponse), 0);
   fResponse.Content := fContent.Text;
@@ -1006,7 +1192,7 @@ begin
     AddToolCall(name, args)
   else
     // not a call the agent could run: keep it visible as text
-    SendContent(fContent.Add(Bytes(fToolCall) + fToolBody + Bytes(fToolCallEnd)));
+    FallbackContent(Bytes(fToolCall) + fToolBody + Bytes(fToolCallEnd));
 end;
 
 function TQwen3OutputParser.Token(aId: integer): boolean;
@@ -1050,6 +1236,41 @@ begin
   end;
 end;
 
+class function TQwen3OutputParser.SupportsStrict: boolean;
+begin
+  result := true;
+end;
+
+function TQwen3OutputParser.TextUse: TNativeTokenUse;
+begin
+  case fState of
+    qpsStart, qpsContent:
+      result := ntuContent;
+    qpsReasoning:
+      result := ntuFree;
+  else
+    result := ntuForbidden;
+  end;
+end;
+
+function TQwen3OutputParser.ControlUse(aId: integer): TNativeTokenUse;
+begin
+  result := ntuForbidden;
+  if (aId = fStop) or ((fEndOfText >= 0) and (aId = fEndOfText)) then
+    result := ntuStop
+  else if (fState = qpsStart) and (aId = fThink) then
+    // qpsStart: before the first id - no JSON byte yet
+    result := ntuFree
+  else if (fState = qpsReasoning) and (aId = fThinkEnd) then
+    result := ntuFree;
+end;
+
+function TQwen3OutputParser.ControlIds: TIntegerDynArray;
+begin
+  result := KnownIds([fStop, fEndOfText, fThink, fThinkEnd, fToolCall,
+    fToolCallEnd]);
+end;
+
 procedure TQwen3OutputParser.FlushOpen;
 begin
   case fState of
@@ -1057,7 +1278,7 @@ begin
       SendReasoning(fReasoning.Flush(true));
     qpsToolCall:
       // cut before </tool_call>: no call, the text stays
-      SendContent(fContent.Add(Bytes(fToolCall) + fToolBody));
+      FallbackContent(Bytes(fToolCall) + fToolBody);
   end;
 end;
 
@@ -1092,7 +1313,7 @@ begin
     AddToolCall(name, args)
   else
     // not a call the agent could run: keep it visible as text
-    SendContent(fContent.Add(Bytes(fToolCall) + fToolBody + Bytes(fToolCallEnd)));
+    FallbackContent(Bytes(fToolCall) + fToolBody + Bytes(fToolCallEnd));
 end;
 
 
@@ -1120,7 +1341,7 @@ begin
           if ParseQwen35ToolCall(fToolBody, fTools, name, args, {openend=}true) then
             AddToolCall(name, args)
           else
-            SendContent(fContent.Add(Bytes(fToolCall) + fToolBody));
+            FallbackContent(Bytes(fToolCall) + fToolBody);
           fToolBody := '';
           exit;
         end;
@@ -1136,7 +1357,7 @@ begin
     AddToolCall(name, args)
   else
     // not a call the agent could run: keep it visible as text
-    SendContent(fContent.Add(Bytes(fToolCall) + fToolBody + Bytes(fToolCallEnd)));
+    FallbackContent(Bytes(fToolCall) + fToolBody + Bytes(fToolCallEnd));
 end;
 
 
@@ -1231,6 +1452,7 @@ var
 begin
   ParseHeader(fHeader, channel, fRecipient);
   fHeader := '';
+  fHeaderChannel := false;
   fBody := '';
   if (length(fRecipient) > 10) and (copy(fRecipient, 1, 10) = 'functions.') then
   begin
@@ -1254,7 +1476,7 @@ begin
         AddToolCall(fRecipient, args)
       else
         // not a call the agent could run: keep it visible as text
-        SendContent(fContent.Add(fBody));
+        FallbackContent(fBody);
     htReasoning:
       // a later message goes on from here: nothing waits
       SendReasoning(fReasoning.Flush(false));
@@ -1279,13 +1501,22 @@ begin
       begin
         // a header without a body: forgotten, its recipient included
         fHeader := '';
+        fHeaderChannel := false;
         fState := hpsBetween;
       end
       else if aId = fStart then
-        fHeader := ''
+      begin
+        fHeader := '';
+        fHeaderChannel := false;
+        fGenStart := true;
+      end
       else
+      begin
         // text, <|channel|>, <|constrain|>: as their content
+        if aId = fChannel then
+          fHeaderChannel := true;
         fHeader := fHeader + Bytes(aId);
+      end;
     hpsBody:
       if stop or (aId = fEnd) then
       begin
@@ -1298,6 +1529,7 @@ begin
         // a new message without <|end|>
         EndBody;
         fState := hpsHeader;
+        fGenStart := true;
       end
       else
         case fTarget of
@@ -1312,14 +1544,107 @@ begin
       if aId = fStart then
       begin
         fHeader := '';
+        fHeaderChannel := false;
+        fGenStart := true;
         fState := hpsHeader;
       end
       else if stop then
         result := true
       else
         // text outside of a message: the model's, keep it
-        SendContent(fContent.Add(Bytes(aId)));
+        FallbackContent(Bytes(aId));
   end;
+end;
+
+class function THarmonyOutputParser.SupportsStrict: boolean;
+begin
+  result := true;
+end;
+
+function THarmonyOutputParser.TextUse: TNativeTokenUse;
+begin
+  case fState of
+    hpsHeader:
+      result := ntuCheck;
+    hpsBody:
+      if fTarget = htContent then
+        result := ntuContent
+      else if fTarget = htReasoning then
+        result := ntuFree
+      else
+        result := ntuForbidden;
+  else
+    result := ntuForbidden; // no text between messages
+  end;
+end;
+
+/// true when aText is a prefix of aWord
+function IsPrefixOf(const aText, aWord: RawUtf8): boolean;
+begin
+  result := (length(aText) <= length(aWord)) and
+    (copy(aWord, 1, length(aText)) = aText);
+end;
+
+function THarmonyOutputParser.TextAllowed(const aBytes: RawByteString): boolean;
+var
+  h: RawUtf8;
+  i: PtrInt;
+begin
+  // the header so far (control tokens as their content) and these bytes
+  h := fHeader + aBytes;
+  if not fHeaderChannel then
+    // before <|channel|>: "assistant" after a <|start|> the model wrote
+    result := fGenStart and IsPrefixOf(h, 'assistant')
+  else
+  begin
+    // after <|channel|>: the channel name
+    i := PosEx('<|channel|>', h);
+    h := copy(h, i + 11, maxInt);
+    result := IsPrefixOf(h, 'final') or
+      (not fJsonStarted and IsPrefixOf(h, 'analysis'));
+  end;
+end;
+
+function THarmonyOutputParser.ControlUse(aId: integer): TNativeTokenUse;
+var
+  name: RawUtf8;
+begin
+  result := ntuForbidden;
+  if (aId = fReturn) or ((fEndOfText >= 0) and (aId = fEndOfText)) then
+  begin
+    // only the end of the final body is an end of the answer
+    if (fState = hpsBody) and (fTarget = htContent) then
+      result := ntuStop;
+    exit;
+  end;
+  case fState of
+    hpsHeader:
+      if aId = fChannel then
+      begin
+        if not fHeaderChannel and
+           ((fGenStart and (fHeader = 'assistant')) or
+            (not fGenStart and (fHeader = ''))) then
+          result := ntuFree;
+      end
+      else if (aId = fMessage) and fHeaderChannel then
+      begin
+        name := copy(fHeader, PosEx('<|channel|>', fHeader) + 11, maxInt);
+        if (name = 'final') or ((name = 'analysis') and not fJsonStarted) then
+          result := ntuFree;
+      end;
+    hpsBody:
+      if (fTarget = htReasoning) and (aId = fEnd) then
+        result := ntuFree;
+    hpsBetween:
+      if aId = fStart then
+        result := ntuFree;
+  end;
+end;
+
+function THarmonyOutputParser.ControlIds: TIntegerDynArray;
+begin
+  result := KnownIds([fStart, fChannel, fMessage, fEnd, fCall, fReturn,
+    fConstrain, fEndOfText]);
 end;
 
 procedure THarmonyOutputParser.FlushOpen;
@@ -1331,7 +1656,7 @@ begin
       SendReasoning(fReasoning.Flush(false));
     htToolCall:
       // cut before <|call|>: no call, the text stays
-      SendContent(fContent.Add(fBody));
+      FallbackContent(fBody);
   end;
 end;
 
@@ -1530,7 +1855,7 @@ begin
     AddToolCall(name, args)
   else
     // not a call the agent could run: keep it visible as text
-    SendContent(fContent.Add(Bytes(fToolCall) + fBodyText + Bytes(fToolCallEnd)));
+    FallbackContent(Bytes(fToolCall) + fBodyText + Bytes(fToolCallEnd));
 end;
 
 function TGemma4OutputParser.Token(aId: integer): boolean;
@@ -1563,7 +1888,7 @@ begin
         // a control token before the line is "thought\n": no thought channel
         // (transformers reads only that one) - the line is content, the token
         // goes on as in the content
-        SendContent(fContent.Add(Bytes(fChannel) + fHeader));
+        FallbackContent(Bytes(fChannel) + fHeader);
         fHeader := '';
         fState := gpsContent;
         result := Token(aId);
@@ -1582,7 +1907,7 @@ begin
             end;
           -1:
             begin
-              SendContent(fContent.Add(Bytes(fChannel) + fHeader));
+              FallbackContent(Bytes(fChannel) + fHeader);
               fHeader := '';
               fState := gpsContent;
             end;
@@ -1618,18 +1943,246 @@ begin
   end;
 end;
 
+class function TGemma4OutputParser.SupportsStrict: boolean;
+begin
+  result := true;
+end;
+
+function TGemma4OutputParser.TextUse: TNativeTokenUse;
+begin
+  case fState of
+    gpsContent:
+      result := ntuContent;
+    gpsReasoning:
+      result := ntuFree;
+    gpsChannelHeader:
+      result := ntuCheck;
+  else
+    result := ntuForbidden;
+  end;
+end;
+
+function TGemma4OutputParser.TextAllowed(const aBytes: RawByteString): boolean;
+begin
+  // the channel line stays "thought\n" or a prefix of it; what follows the
+  // newline in the same token is reasoning
+  result := Gemma4Thought(fHeader + aBytes) >= 0;
+end;
+
+function TGemma4OutputParser.ControlUse(aId: integer): TNativeTokenUse;
+begin
+  result := ntuForbidden;
+  if (aId = fEos) or (aId = fTurnEnd) then
+    result := ntuStop
+  else if (fState = gpsContent) and (aId = fChannel) and not fJsonStarted then
+    result := ntuFree
+  else if (fState = gpsReasoning) and (aId = fChannelEnd) then
+    result := ntuFree;
+end;
+
+function TGemma4OutputParser.ControlIds: TIntegerDynArray;
+begin
+  result := KnownIds([fEos, fTurnEnd, fChannel, fChannelEnd, fToolCall,
+    fToolCallEnd, fToolResponse, fQuote]);
+end;
+
 procedure TGemma4OutputParser.FlushOpen;
 begin
   case fState of
     gpsChannelHeader:
       // cut inside the channel line: kept as text
-      SendContent(fContent.Add(Bytes(fChannel) + fHeader));
+      FallbackContent(Bytes(fChannel) + fHeader);
     gpsReasoning:
       SendReasoning(fReasoning.Flush(true));
     gpsToolCall:
       // cut before <tool_call|>: no call, the text stays
-      SendContent(fContent.Add(Bytes(fToolCall) + fBodyText));
+      FallbackContent(Bytes(fToolCall) + fBodyText);
   end;
+end;
+
+
+{ TNativeConstrainedStep }
+
+constructor TNativeConstrainedStep.Create(aParser: TNativeOutputParser;
+  aGrammar: TInferJsonGrammar; aTokens: TInferJsonTokens);
+var
+  ids: TIntegerDynArray;
+  i: PtrInt;
+begin
+  inherited Create;
+  fGrammar := aGrammar; // owned from here on: Destroy frees it on a raise
+  if not aParser.SupportsStrict then
+    ELlmClient.RaiseUtf8('%: % cannot bind its answers to a JSON schema',
+      [self, aParser]);
+  fParser := aParser;
+  fTokens := aTokens;
+  ids := aParser.ControlIds;
+  for i := 0 to high(ids) do
+    if (ids[i] < aTokens.Count) and not (jtfAdded in aTokens.Flags(ids[i])) then
+      ELlmClient.RaiseUtf8('%: % reads id % as a control token, but the ' +
+        'tokenizer does not list it as added', [self, aParser, ids[i]]);
+  fMatcher := TInferJsonMatcher.Create(aGrammar);
+  aParser.Strict := true;
+end;
+
+destructor TNativeConstrainedStep.Destroy;
+begin
+  fMatcher.Free;
+  fGrammar.Free;
+  inherited Destroy;
+end;
+
+procedure TNativeConstrainedStep.Refresh;
+begin
+  fParser.JsonStarted := not fMatcher.AtStart;
+  fTextUse := fParser.TextUse;
+end;
+
+function TNativeConstrainedStep.UseOf(aId: integer): TNativeTokenUse;
+var
+  f: TInferJsonTokenFlags;
+begin
+  result := ntuForbidden;
+  if (aId < 0) or (aId >= fTokens.Count) then
+    exit;
+  f := fTokens.Flags(aId);
+  if jtfEmpty in f then
+    exit; // no bytes: a padding id, or an id the tokenizer never writes
+  if jtfAdded in f then
+    result := fParser.ControlUse(aId)
+  else
+  begin
+    result := fTextUse;
+    if result = ntuCheck then
+      if fParser.TextAllowed(fTokens.Bytes(aId)) then
+        result := ntuFree
+      else
+        result := ntuForbidden;
+  end;
+end;
+
+function TNativeConstrainedStep.Allowed(aId: integer): boolean;
+begin
+  case UseOf(aId) of
+    ntuFree:
+      result := true;
+    ntuContent:
+      result := fTokens.Accepts(fMatcher, aId);
+    ntuStop:
+      result := fMatcher.Accepting;
+  else
+    result := false;
+  end;
+end;
+
+function IsFiniteSingle(const aValue: single): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  result := PCardinal(@aValue)^ and $7f800000 <> $7f800000;
+end;
+
+function TNativeConstrainedStep.Choose(aSampler: TInferSampler;
+  aLogits: PSingleArray; aCount: PtrInt): integer;
+var
+  i, best: PtrInt;
+begin
+  Refresh;
+  if aSampler.Sampling.Temperature <= 0 then
+  begin
+    // greedy: the argmax (the first of a tie, as InferArgMax) when it is
+    // allowed - one check instead of a mask over the vocabulary
+    best := -1;
+    for i := 0 to aCount - 1 do
+      if IsFiniteSingle(aLogits[i]) and
+         ((best < 0) or (aLogits[i] > aLogits[best])) then
+        best := i;
+    if (best >= 0) and Allowed(best) then
+    begin
+      result := best;
+      exit;
+    end;
+  end;
+  for i := 0 to aCount - 1 do
+    if not IsFiniteSingle(aLogits[i]) or not Allowed(i) then
+      PCardinal(@aLogits[i])^ := $ff800000; // -Inf: never drawn (a +Inf too)
+  result := aSampler.Next(aLogits, aCount);
+  // all -Inf: the sampler returns id 0 - not a choice
+  if not IsFiniteSingle(aLogits[result]) or not Allowed(result) then
+    ELlmClient.RaiseUtf8('%.Choose: no token fits the JSON schema as ' +
+      'token %', [self, fParser.Count + 1]);
+end;
+
+procedure TNativeConstrainedStep.Advance(aId: integer);
+begin
+  if UseOf(aId) <> ntuContent then
+    exit;
+  if not fMatcher.FeedBytes(pointer(fTokens.Bytes(aId)),
+       length(fTokens.Bytes(aId))) then
+    ELlmClient.RaiseUtf8('%.Advance: token % does not fit the JSON schema',
+      [self, aId]);
+  fMatcher.Commit;
+end;
+
+
+function NativeResponseSchema(const aResponseFormat: RawUtf8;
+  out aSchema: RawUtf8): boolean;
+var
+  p, e, js, jse: PUtf8Char;
+  kind: RawUtf8;
+  v: variant;
+  n: integer;
+begin
+  result := false;
+  aSchema := '';
+  if aResponseFormat = '' then
+    exit;
+  // every member read from the text as written, each name at most once: a
+  // number of the schema parsed and written again may change, and a second
+  // member of the same name would be read by one parser and not another
+  p := GotoNextNotSpace(pointer(aResponseFormat));
+  if (p^ <> '{') or
+     not LlmJsonIsOneValue(aResponseFormat, LLM_JSON_FORMAT_DEPTH) then
+    ELlmClient.RaiseUtf8('NativeResponseSchema: % is no JSON object',
+      [aResponseFormat]);
+  if LlmJsonMember(p, 'type', js, jse) <> 1 then
+    ELlmClient.RaiseUtf8('NativeResponseSchema: no single type in %',
+      [aResponseFormat]);
+  FastSetString(kind, js, jse - js);
+  v := _JsonFast('[' + kind + ']');
+  if (_Safe(v)^.Count <> 1) or not VarIsString(_Safe(v)^.Values[0]) then
+    ELlmClient.RaiseUtf8('NativeResponseSchema: the type is no string in %',
+      [aResponseFormat]);
+  kind := VariantToUtf8(_Safe(v)^.Values[0]);
+  if kind = 'text' then
+    exit;
+  if kind = 'json_object' then
+    aSchema := 'object'
+  else if kind = 'json_schema' then
+  begin
+    // 0 (no json_schema, or no schema in it): any value; -1 or more than 1
+    // (no object, a name twice): refused
+    n := LlmJsonMember(p, 'json_schema', js, jse);
+    if n = 1 then
+      n := LlmJsonMember(js, 'schema', p, e)
+    else if n > 1 then
+      n := -1;
+    case n of
+      0:
+        aSchema := 'any';
+      1:
+        begin
+          FastSetString(aSchema, p, e - p);
+          aSchema := TrimU(aSchema);
+        end;
+    else // json_schema no object, or a name twice
+      ELlmClient.RaiseUtf8('NativeResponseSchema: no single schema object ' +
+        'in %', [aResponseFormat]);
+    end;
+  end
+  else
+    ELlmClient.RaiseUtf8('NativeResponseSchema: unknown type "%" in %',
+      [kind, aResponseFormat]);
+  result := true;
 end;
 
 
@@ -1711,6 +2264,7 @@ function NativeChatPrompt(aTemplate: TChatTemplate;
 var
   i: PtrInt;
   options: TChatTemplateOptions;
+  schema: RawUtf8;
 begin
   if aRequest.Messages = nil then
     ELlmClient.RaiseUtf8('NativeChatPrompt: no messages', []);
@@ -1718,9 +2272,10 @@ begin
     if aRequest.Messages[i].Images <> nil then
       ELlmClient.RaiseUtf8('NativeChatPrompt: message % carries images - ' +
         'the native engine runs text models only', [i]);
-  if aRequest.ResponseFormat <> '' then
-    ELlmClient.RaiseUtf8('NativeChatPrompt: ResponseFormat is not supported ' +
-      'by the native engine yet (no constrained decoding)', []);
+  if NativeResponseSchema(aRequest.ResponseFormat, schema) and
+     (aRequest.Tools <> nil) then
+    ELlmClient.RaiseUtf8('NativeChatPrompt: a JSON ResponseFormat beside ' +
+      'Tools is not supported (the answer is either a tool call or JSON)', []);
   options := NativeTemplateOptions(aRequest, aDefaultThinking, aDefaultEffort,
     aTemplate.DefaultPreserveThinking);
   try
@@ -2132,7 +2687,8 @@ end;
 
 function NativeDecode(aModel: TDecoderModel; const aPrompt: TIntegerDynArray;
   aMaxNew: PtrInt; aParser: TNativeOutputParser; const aSampling: TInferSampling;
-  aContext: TDecoderContext; aMaxContext: PtrInt): PtrInt;
+  aContext: TDecoderContext; aMaxContext: PtrInt;
+  aStep: TNativeConstrainedStep): PtrInt;
 var
   logits: TSingleDynArray;
   ctx: TDecoderContext;
@@ -2171,7 +2727,15 @@ begin
     aModel.Forward(ctx, @aPrompt[result], length(aPrompt) - result, pointer(logits));
     n := 0;
     repeat
-      id := sampler.Next(pointer(logits), ids);
+      if aStep = nil then
+        id := sampler.Next(pointer(logits), ids)
+      else
+      begin
+        // the schema masks the logits before the draw (they are computed
+        // again for the next token)
+        id := aStep.Choose(sampler, pointer(logits), ids);
+        aStep.Advance(id);
+      end;
       inc(n);
       stopped := aParser.Push(id);
       if stopped or (n = aMaxNew) then
@@ -2437,6 +3001,7 @@ begin
     fModel.Device := nil;
   fDevice.Free;
   fModel.Free;
+  fJsonTokens.Free;
   fTemplate.Free;
   fTokenizer.Free;
   if fOwnBackend then
@@ -2451,6 +3016,10 @@ var
   prompt: TIntegerDynArray;
   sampling: TInferSampling;
   ctx: TDecoderContext;
+  schema: RawUtf8;
+  tokens: TInferJsonTokens;
+  grammar: TInferJsonGrammar;
+  step: TNativeConstrainedStep;
 begin
   maxNew := aRequest.MaxTokens;
   if maxNew <= 0 then
@@ -2458,29 +3027,72 @@ begin
   prompt := NativeChatPrompt(fTemplate, aRequest, fEnableThinking,
     fReasoningEffort);
   sampling := NativeSampling(aRequest, fSampling);
-  // Device stays as it is while this request runs (SetDevice refuses)
-  fSafe.Lock;
-  inc(fActive);
-  fSafe.UnLock;
-  try
-    aParser.Tools := aRequest.Tools;
-    ctx := fCache.Acquire(prompt);
+  step := nil;
+  grammar := nil;
+  if NativeResponseSchema(aRequest.ResponseFormat, schema) then
+  begin
+    tokens := JsonTokens;
     try
-      // a recurrent model keeps restore points at the turns: the next request
-      // of the conversation goes on from its last turn
-      ctx.CheckpointId := fTemplate.TurnStart;
-      reused := NativeDecode(fModel, prompt, maxNew, aParser, sampling, ctx,
-        fMaxContext);
+      grammar := TInferJsonGrammar.Create(schema);
     except
-      ctx.Free; // a failed request leaves nothing in the cache
-      raise;
+      on E: EInferError do
+        ELlmClient.RaiseUtf8('%: ResponseFormat: %', [self, E.Message]);
     end;
-    fCache.Release(ctx, reused);
-  finally
-    fSafe.Lock;
-    dec(fActive);
-    fSafe.UnLock;
+    step := TNativeConstrainedStep.Create(aParser, grammar, tokens);
   end;
+  try
+    // Device stays as it is while this request runs (SetDevice refuses)
+    fSafe.Lock;
+    inc(fActive);
+    fSafe.UnLock;
+    try
+      aParser.Tools := aRequest.Tools;
+      ctx := fCache.Acquire(prompt);
+      try
+        // a recurrent model keeps restore points at the turns: the next
+        // request of the conversation goes on from its last turn
+        ctx.CheckpointId := fTemplate.TurnStart;
+        reused := NativeDecode(fModel, prompt, maxNew, aParser, sampling, ctx,
+          fMaxContext, step);
+      except
+        ctx.Free; // a failed request leaves nothing in the cache
+        raise;
+      end;
+      fCache.Release(ctx, reused);
+    finally
+      fSafe.Lock;
+      dec(fActive);
+      fSafe.UnLock;
+    end;
+  finally
+    step.Free;
+  end;
+end;
+
+function TNativeLlmClient.JsonTokens: TInferJsonTokens;
+var
+  n: integer;
+  t: TInferJsonTokens;
+begin
+  fSafe.Lock;
+  result := fJsonTokens;
+  fSafe.UnLock;
+  if result <> nil then
+    exit;
+  // built outside the lock (a pass over the vocabulary), the first one stays
+  n := fModel.Config.VocabSize;
+  if fTokenizer.VocabSize < n then
+    n := fTokenizer.VocabSize;
+  t := TInferJsonTokens.Create(fTokenizer, n);
+  fSafe.Lock;
+  if fJsonTokens = nil then
+  begin
+    fJsonTokens := t;
+    t := nil;
+  end;
+  result := fJsonTokens;
+  fSafe.UnLock;
+  t.Free;
 end;
 
 function TNativeLlmClient.ChatComplete(

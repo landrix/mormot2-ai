@@ -34,6 +34,7 @@ uses
   mormot.ai.infer.model.gemma4,
   test.infer.ref,
   test.infer.bpe,
+  test.infer.grammar,
   test.infer.llm;
 
 type
@@ -76,6 +77,9 @@ type
     procedure Gemma4ToolCallArguments;
     /// TGemma4OutputParser: thought channel, calls, stops, cuts, the prompt
     procedure Gemma4Parser;
+    /// the strict mode of TGemma4OutputParser: the thought channel, then
+    // the content bound to a JSON schema (no model needed)
+    procedure Gemma4StrictJson;
     /// preserve_thinking and the registered family
     procedure Gemma4RequestOptions;
     /// D6b: gemma-4-26B-A4B-it behind ILlmClient on the CPU (Q8_0): an
@@ -1257,6 +1261,68 @@ begin
   result.Temperature := -1;
   if aExtra <> '' then
     result.Extra := _JsonFast(aExtra);
+end;
+
+procedure TTestInferGemma4.Gemma4StrictJson;
+const
+  SCHEMA = '{"type":"array","items":{"type":"string"}}';
+  ON = '<|turn>model'#10;
+  OFF = '<|turn>model'#10'<|channel>thought'#10'<channel|>';
+var
+  tok: TSpBpeTokenizer;
+  pon, poff: TIntegerDynArray;
+  r: TLlmChatResponse;
+  stopped: integer;
+  k: PtrInt;
+
+  function At(const aPrompt: TIntegerDynArray; const aGood, aBad: RawUtf8): boolean;
+  begin
+    result := StrictRefusedAt(TGemma4OutputParser, tok, aPrompt, SCHEMA,
+      aGood + aBad, r) = length(StrictIds(tok, aGood));
+  end;
+
+begin
+  tok := TinyGemma4Tokenizer;
+  try
+    pon := StrictIds(tok, ON);
+    poff := StrictIds(tok, OFF);
+    CheckEqual(StrictRefusedAt(TGemma4OutputParser, tok, pon, SCHEMA,
+      '["a b","c"]<turn|>', r), -1, 'JSON');
+    CheckEqual(r.Content, '["a b","c"]', 'content');
+    Check(r.FinishReason = lfrStop, 'stop');
+    CheckEqual(StrictRefusedAt(TGemma4OutputParser, tok, pon, SCHEMA,
+      '<|channel>thought'#10'Denke nach.<channel|>[]<eos>', r), -1,
+      'thought, then JSON');
+    CheckEqual(r.Content, '[]', 'content after the thought');
+    CheckEqual(r.Reasoning, 'Denke nach.', 'the thought');
+    CheckEqual(StrictRefusedAt(TGemma4OutputParser, tok, poff, SCHEMA,
+      '[ "x" ]<eos>', r), -1, 'thinking off');
+    CheckEqual(r.Content, '[ "x" ]', 'thinking off: content');
+    // refused
+    Check(At(pon, '', 'x'), 'no text');
+    Check(At(pon, '', '<turn|>'), 'no empty answer');
+    Check(At(pon, '["a"', '<eos>'), 'not complete');
+    Check(At(pon, '<|channel>', 'answer'), 'only the thought channel');
+    Check(At(pon, '<|channel>thought'#10'abc', '<turn|>'), 'no stop in the thought');
+    Check(At(pon, '[', '<|channel>'), 'no thought inside');
+    Check(At(pon, '[]', '<|channel>'), 'no thought after');
+    Check(At(pon, '', '<|tool_call>'), 'no call');
+    Check(At(pon, '[]', ' '), 'nothing after');
+    // cut in the channel line: no content
+    CheckEqual(StrictRefusedAt(TGemma4OutputParser, tok, pon, SCHEMA,
+      '<|channel>thou', r), -1, 'cut channel line');
+    CheckEqual(r.Content, '', 'cut channel line: no content');
+    for k := 0 to 1 do
+    begin
+      CheckEqual(StrictWalks(TGemma4OutputParser, tok, pon, SCHEMA, 40,
+        stopped, k = 1), '', 'walks, thinking on');
+      Check(stopped > 0, 'some walks stop');
+      CheckEqual(StrictWalks(TGemma4OutputParser, tok, poff, SCHEMA, 40,
+        stopped, k = 1), '', 'walks, thinking off');
+    end;
+  finally
+    tok.Free;
+  end;
 end;
 
 procedure TTestInferGemma4.Gemma4RequestOptions;
