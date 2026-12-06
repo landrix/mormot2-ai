@@ -46,42 +46,41 @@ RTTI, SQLite and crypto are the foundation, not a dependency we tolerate.
 
 ## Where it runs
 
-Number of assertions per suite, every one passing unless noted; each row with numbers ran
-between 2026-10-14 and 17, the inference suite of the three i9-14900K rows (RTX 5090,
-Qwen3-30B-A3B and Qwen2.5 included) and of the M2 Pro again on 2026-10-19:
+Number of assertions per suite, every one passing; all rows ran on 2026-12-06 on the same
+commit:
 
 | Platform | Compiler | MCP | LLM | Inference |
 |---|---|---|---|---|
-| Linux aarch64 (WSL2, Snapdragon X) | FPC 3.2.4 and 3.2.2 | 1257 | 727 | 2364 ⁶ |
-| Windows x64 (i9-14900K) | FPC 3.2.2 | 1257 | 723 | 5182 |
-| Windows x64 (i9-14900K) | Delphi 13 | 1257 | 726 | 5182 |
-| Windows x86 | **Delphi 7** | 1253 | 714 | 3407 ⁴ |
-| macOS aarch64 (M2 Pro) | FPC 3.2.4 | 1257 | 716 | 4257 ⁵ |
-| Windows ARM64 (Snapdragon X) | FPC 3.3.1 ¹ | 1257 | 714 ² | 2728 ¹ |
-| Linux x86_64 (WSL2, i9-14900K) | FPC 3.2.2 | 1257 | 725 | 2486 ³ |
+| Windows x64 (i9-14900K, RTX 5090) | FPC 3.2.2 | 1459 | 1534 | 26720 ³ |
+| Windows x64 (i9-14900K, RTX 5090) | Delphi 13 | 1459 | 1537 | 26720 ³ |
+| Windows x86 (i9-14900K) | **Delphi 7** | 1455 | 1535 | 11230 ⁴ |
+| Linux x86_64 (WSL2, i9-14900K) | FPC 3.2.2 | 1459 | 1549 | 13989 ⁵ |
+| macOS aarch64 (M5 Pro) | FPC 3.2.4 | 1459 | 1536 | 14140 ⁶ |
+| Windows ARM64 (Snapdragon X) | FPC 3.3.1 ¹ | 1459 | 1534 ² | 14148 ¹ |
+| Linux aarch64 (WSL2, Snapdragon X) | FPC 3.2.4 | 1459 | 1551 | – ⁷ |
 
 ¹ FPC 3.3.1 is a development compiler, the only one for this target (FPC 3.2 and Delphi
 have none), so this row does not count as a release platform. The Vulkan suite runs on the
-Adreno X1-85 GPU, Qwen3-0.6B included: its 165 MB head exceeds the 128 MB the GPU binds per
-buffer and runs in parts (backlog B11); four Q8_0 failures in `matvec8.comp` were a
-miscompiled word index on that GPU (B10). A first run without the
-dot-product kernels (their CPU detection did not cover Windows ARM) also missed a Qwen3
-logits check on the Pascal path (cosine 0.979).
+Adreno X1-85 GPU (`LAI_REQUIRE_VULKAN=1`) with the small models: the Qwen3-0.6B head
+exceeds the 128 MB the GPU binds per buffer and runs in parts (backlog B11).
 ² Needs an ARM64 `sqlite3-64.dll` next to the binary — mORMot2 ships no static SQLite for
 that target.
-³ The production target (Docker uses the same FPC 3.2.2), AVX2 kernels on the System V
-entry. Vulkan there is llvmpipe (a CPU implementation), so the Qwen3 tests on the device
-skip. The BGE-M3 corpus gate (`LAI_INFER_GATE=1`) passed in an earlier run: nDCG@10 0.8994
-on the AVX2 path.
-⁴ Natively on an i9-14900K, the Vulkan suite included. The Qwen3-0.6B and Qwen3-30B-A3B
-tests skip in a 32-bit process (2.4 GB of FP32 weights, 18.6 GB of GGUF); the tiny
-models, the tokenizers and the chat templates run.
-⁵ With all models except Qwen3-30B-A3B (the tiny MoE model runs), NEON dot-product
-kernels, and the Vulkan suite on the M2 Pro GPU through MoltenVK (`LAI_REQUIRE_VULKAN=1`). The BGE-M3
-corpus gate passed there in an earlier run (nDCG@10 0.9004, the same as on the
-Snapdragon); it is not part of this count.
-⁶ FPC 3.2.4 with all models; under FPC 3.2.2 the native client tests ran on their own
-(without the model).
+³ With every model, gpt-oss-20b, Gemma 4 up to 31B, Qwen3.8-27B and Qwen3-30B-A3B
+included, on the CPU and on the RTX 5090 through CUDA and Vulkan. Only the BGE-M3 corpus
+gate (`LAI_INFER_GATE=1`) is not part of the count.
+⁴ Natively on the same machine. In a 32-bit process CUDA and every model whose weights
+need more address space skip (Qwen3-0.6B in F32, Qwen3.5, Gemma 4, Qwen3-TTS, the large
+GGUF files); the tiny models, the tokenizers, the chat templates and the Vulkan kernels
+run.
+⁵ The production target (Docker uses the same FPC 3.2.2), AVX2 kernels on the System V
+entry, with Qwen3-0.6B, BGE-M3 Q8_0 and Gemma 4 E2B Q4_0. Vulkan there is llvmpipe (a CPU
+implementation), so the model tests on the device skip. The BGE-M3 corpus gate passed in
+an earlier run (2026-10): nDCG@10 0.8994 on the AVX2 path.
+⁶ With the small models only (the large ones skip), NEON dot-product kernels, and the
+Vulkan suite on the M5 Pro GPU through MoltenVK. The BGE-M3 corpus gate passed in an
+earlier run on an M2 Pro (2026-10, nDCG@10 0.9004).
+⁷ The inference suite does not run on the WSL of this laptop (memory); it ran natively on
+the same machine, see the Windows ARM64 row.
 
 Counts differ because some tests only exist where a feature does: the `vec0` extension
 has no 32-bit or macOS build (its tests skip), Delphi runs an extra branch for its UTF-16
