@@ -67,7 +67,8 @@ published as a **standalone extension in its own repository**.
   `native-embeddings.md`, `distributed-execution.md`, `ideas.md`), the READMEs under
   `tests/data` and `tools`, script and code comments. New text is written in English.
   The one exception is `docs/backlog.md`, the maintainers' working list, which stays
-  German; finished items move to the English `CHANGELOG.md`. German test data (corpus
+  German; finished items move to the English `CHANGELOG.md` under `[Unreleased]`, and at
+  each release that section moves to `docs/changelog/<version>.md` (Keep a Changelog). German test data (corpus
   texts, prompts) stays as it is.
 
   **Stricter than mORMot2** (landrixai decisions, because of Delphi 7 and readability):

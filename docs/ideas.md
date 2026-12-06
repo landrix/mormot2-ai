@@ -17,7 +17,7 @@ not a template for code).
   so it would not be an option. For German, our own work would be needed (misaki mainly covers
   English).
 - **Scope:** flydev builds Qwen3-TTS on mormot2-ai (`flydev-fr/mormot2-qwen-tts`, GPU,
-  multilingual); what he needed is in [`CHANGELOG.md`](../CHANGELOG.md) B14
+  multilingual); what he needed is in [the 0.1.0 changelog](changelog/0.1.0.md) B14
   and B18 (done). Kokoro would be the small counterpart: CPU, fast, few voices.
 - **What could be reused:** safetensors loader, the CPU's linear/conv kernels, threads.
   New: 1-D convolution in width, LSTM, AdaIN, inverse STFT, the G2P stage.

@@ -3,10 +3,12 @@
 Offene Themen, jedes so beschrieben, dass ein Agent ohne Vorwissen aus dieser Session
 loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-06.
 
-Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md); die
-ausführlichen Berichte in [`native-inference.md`](native-inference.md). Ein erledigter Eintrag
-wird nicht abgehakt, sondern dorthin verschoben. B16 steht in beiden Dateien: Der CHANGELOG
-nennt den erledigten Teil, hier steht der offene Rest unter derselben Nummer. Reste
+Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md) unter
+„[Unreleased]“, bis zum Release; danach in der Datei des Release unter
+[`changelog/`](changelog/) (alles bis 0.1.0: [`changelog/0.1.0.md`](changelog/0.1.0.md)). Die
+ausführlichen Berichte stehen in [`native-inference.md`](native-inference.md). Ein erledigter
+Eintrag wird nicht abgehakt, sondern dorthin verschoben. B16 steht in beiden Dateien: Der
+Changelog nennt den erledigten Teil, hier steht der offene Rest unter derselben Nummer. Reste
 erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf“ (etwa aus B2).
 
 **Für jeden Eintrag gilt** (Regeln aus `CONCEPT.md` §1 und `docs/native-inference.md`):
@@ -32,7 +34,7 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 
 Erledigt: 2a bis 2f - Attention in Kacheln auf der CPU (Decode und Prefill), vektorisiertes
 Exp mit B21, Kernel für vier Queries, KV-Cache in Halbfloats, GPU-Decode-Attention
-(`CHANGELOG.md`, Berichte „Long context 2a“ bis „2f“ in `native-inference.md` mit allen
+(`changelog/0.1.0.md`, Berichte „Long context 2a“ bis „2f“ in `native-inference.md` mit allen
 Messungen). `KvF16` bleibt vorerst aus - die Vorgabe umzustellen ist eine Entscheidung des
 Nutzers (Decode bei 8.000 / 32.000 Tokens Kontext auf dem i9: 35,0 / 13,1 Tokens/s mit
 `KvF16`, 25,0 / 7,9 mit F32). Offen nur noch nach Messung:
@@ -55,7 +57,7 @@ Slice gegen die gepinnte Revision prüfen. Die Architektur bauen wir nach der Im
 in `transformers` (Apache 2.0) nach, nicht nach Hersteller-Code; das gilt auch für Kolibri,
 dessen Lizenz Code und Architektur ausdrücklich ausnimmt.
 
-Erledigt (siehe `CHANGELOG.md`): D1, D1b, D2, D3 (a-c, Decode), D4, D4b, D5 (gpt-oss-20b),
+Erledigt (siehe `changelog/0.1.0.md`): D1, D1b, D2, D3 (a-c, Decode), D4, D4b, D5 (gpt-oss-20b),
 D6a-D6e2 (Gemma 4 auf CPU, CUDA und Vulkan, aus safetensors und GGUF), D7 (Gated DeltaNet,
 Qwen3.5 und Qwen3.8).
 
@@ -93,7 +95,7 @@ safetensors in Teilen. Auf dem RTX-Rechner: Experten im RAM (CPU), Attention und
 auf der GPU. Gate: Tiny-Kolibri mit Router-Bias und 513er-Fenster gegen `transformers`;
 echtes Modell auf dem RTX-Rechner mit gemessenem Speicherbedarf.
 
-**Gemma 4 E2B/E4B** (8a-8c erledigt, `CHANGELOG.md`), offen:
+**Gemma 4 E2B/E4B** (8a-8c erledigt, `changelog/0.1.0.md`), offen:
 
 - *Vulkan, globale PLE-Projektion in Teilen:* sie muss heute in eine Bindung passen (als
   F32 aus BF16: E2B 52,5 MiB, E4B 105 MiB) - ein Gerät mit kleinerem `maxStorageBufferRange`
@@ -127,7 +129,7 @@ ist nicht Teil von D.
 
 ## B12 — Telemetrie: Rest (aufgenommen 2026-10-17, Kern erledigt 2026-12-04)
 
-Der Kern ist erledigt (CHANGELOG 2026-12-04, Bericht in `native-inference.md`, „Point 6“):
+Der Kern ist erledigt (`changelog/0.1.0.md`, 2026-12-04, Bericht in `native-inference.md`, „Point 6“):
 `mormot.ai.telemetry` (CPU-Last, Linux-Takt und -Temperatur, NVML), `llm-bench` mit
 `LAI_TELEMETRY=1` (Energie und Tokens je Joule je Phase), der Governor drosselt nach der
 GPU-Temperatur. Offen:
@@ -304,7 +306,7 @@ Entscheidung zu prüfen.
 ## B27 — Gebundene JSON-Antworten, Fassung 2 (aufgenommen 2026-12-05, aus Punkt 10)
 
 Punkt 10 bindet die Antwort des nativen Clients an `json_object` oder ein `json_schema`
-(Bericht „Point 10“ in `native-inference.md`, `CHANGELOG.md`). Bewusst offen gelassen:
+(Bericht „Point 10“ in `native-inference.md`, `changelog/0.1.0.md`). Bewusst offen gelassen:
 
 - *Tempo der Maske:* Eine volle Maske lässt jedes Token des Vokabulars durch den Matcher laufen
   (Mark, Bytes, Rollback). Gemessen mit `demos/infer/json-bench` an Qwen3-0.6B (151.936 Ids):

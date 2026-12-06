@@ -877,7 +877,7 @@ memory bandwidth, not measured); `llm-bench` now measures the memory peak under 
   `llm-bench` turns off the EcoQoS throttling under Windows (like `embed-bench`).
 
 - Left open in phase 3 and done as backlog entries 2026-10-17 (today in
-  [`CHANGELOG.md`](../CHANGELOG.md)): K-quant prefill (B1, an attempt without a dedicated kernel was
+  [the 0.1.0 changelog](changelog/0.1.0.md)): K-quant prefill (B1, an attempt without a dedicated kernel was
   slower) and the Q4_0 unpacking on the CPU (B2).
 - *B1, first part (2026-10-16):* `TInferKSums2` and `Q4KSums2NeonDot`.
   - One Q4_K weight row runs against two Q8_K token rows. Nibbles, scales and minima
@@ -1582,7 +1582,7 @@ card, C5 speed.
 
 Plan, candidates and order: [backlog.md](backlog.md), section B4 (MoE, sliding
 window, gpt-oss-20b, Gemma 4, Gated DeltaNet, Kolibri); the finished slices in
-[`CHANGELOG.md`](../CHANGELOG.md).
+[the 0.1.0 changelog](changelog/0.1.0.md).
 
 **D1 done (2026-10-17): shared decoder types.** Pure refactoring, the computation is
 unchanged (all Qwen3 tests green without change, decode speed the same).
@@ -5560,4 +5560,4 @@ serialisation or the lifetime of managed fields break at runtime. Effort: a few 
 2. ~~Timing of the Delphi 7 port~~ — **done 2026-10-14**, before the first engine code: the
    engine is built from the start under `run-delphi7-tests.ps1`.
 3. ~~Maximum context length for embeddings~~ — **decided 2026-10-17**: 512 tokens as in
-   contract v1 (reason: [`CHANGELOG.md`](../CHANGELOG.md) B7).
+   contract v1 (reason: [the 0.1.0 changelog](changelog/0.1.0.md) B7).

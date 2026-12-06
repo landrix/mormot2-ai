@@ -3,32 +3,23 @@
 A **mORMot-native** AI extension for **Free Pascal** and **Delphi 7 to 13** — the same
 compiler range as mORMot2. It covers the Model Context Protocol, LLM clients, embeddings,
 vector search and RAG, and it brings **its own inference engine in plain Object Pascal**:
-no Python, no llama.cpp, no foreign `.so`/`.dll` at run time. mORMot2's HTTP stack, JSON,
+no Python, no llama.cpp, no foreign `.so`/`.dll` to ship (the GPU backends load only the
+system's Vulkan loader or NVIDIA driver). mORMot2's HTTP stack, JSON,
 RTTI, SQLite and crypto are the foundation, not a dependency we tolerate.
 
-> **Status, 2026-10-19:** MCP, LLM clients, agent loop, RAG and the native vector store
-> are done and in use. The native inference engine runs BGE-M3 embeddings from the same
-> GGUF file as `lembed`, with the same quality and **1.6 to 2 times its speed on x86_64** (Linux / Windows);
-> it passes all suites, its quality gate and a 90-minute soak test on Linux x86_64 too,
-> and it is the recommended provider of the consuming backend. Three decoder families
-> run behind `ILlmClient` - **Qwen3**, **Qwen3-MoE** (mixture of experts, Qwen3-30B-A3B)
-> and **Qwen2.5** - with greedy output in FP32 token-identical to `transformers` (for MoE
-> on tiny reference models; the 30B model is checked against the CPU path):
-> the agent loop calls tools with a model on this machine, greedy or sampled, with a
-> prompt cache for the next turn. Weights come from safetensors or llama.cpp GGUF files
-> (Q8_0, Q4_0, Q4_K_M, with the Q5_0 matrices llama.cpp writes for widths like
-> Qwen2.5's 896). The whole forward pass runs on the CPU (NEON, AVX2), on Vulkan
-> (tested on an RTX 5090, an Adreno X1-85 and an M2 Pro through MoltenVK) and on CUDA. An
-> RTX 5090 decodes Qwen3-0.6B at about 400 tokens/s (CUDA) and Qwen3-30B-A3B at about 97
-> (CUDA; Vulkan 90), choosing its experts on the GPU. Sliding-window attention and layers
-> without rotary positions run on the CPU, Vulkan and CUDA (SmolLM3, so far without a chat
-> template). gpt-oss-20b runs on the CPU from its published MXFP4 checkpoint or GGUF file
-> (attention sinks, YaRN, biases, the clamped SwiGLU) and on Vulkan and CUDA with its MXFP4
-> experts (an RTX 5090 decodes it at about 125 tokens/s), and chats through `ILlmClient` in
-> its Harmony format, tool calls included. A decoder also takes embedding rows
-> instead of token ids and loads as one stack of a larger checkpoint - the talker and code
-> predictor of Qwen3-TTS match PyTorch on the CPU, Vulkan and CUDA. Three test suites - about 7200 assertions on Windows x64, fewer
-> where a feature is missing - green on every platform in the table below.
+> **Status, 2026-12-06 (release 0.1.0):** MCP, LLM clients, agent loop, RAG and the native
+> vector store are done and in use. The native inference engine runs BGE-M3 embeddings
+> from the same GGUF file as `lembed`, with the same quality and 1.6 to 2 times its speed
+> on x86_64, and it is the recommended provider of the consuming backend. Behind
+> `ILlmClient` it runs the decoder families **Qwen3**, **Qwen3-MoE**, **Qwen2.5**,
+> **gpt-oss**, **Gemma 4** (E2B to 31B, dense and mixture of experts) and **Qwen3.5 /
+> Qwen3.8** (Gated DeltaNet), from safetensors or llama.cpp GGUF files, with greedy output
+> checked against `transformers`; chat templates, tool calls, a prompt cache and answers
+> bound to a subset of JSON Schema (not together with tools) included. The forward pass runs on the CPU (NEON, AVX2), on Vulkan
+> (an RTX 5090, an Adreno X1-85, Apple GPUs through MoltenVK) and on CUDA. Three test
+> suites - about 29,700 assertions on Windows x64 with every model, fewer where a feature
+> or a model is missing - pass on every platform in the table below (the inference suite
+> wherever it ran).
 
 ## What it does
 
@@ -709,7 +700,7 @@ Next, in this order:
    one .gguf file is a complete native `ILlmClient`, and Q4_K_M files load too (Q4_K
    and Q6_K, checked against ggml itself, with fused NEON / AVX2 kernels: 73 tokens/s
    decoding in 475 MB). Open items: [docs/backlog.md](docs/backlog.md), finished ones:
-   [CHANGELOG.md](CHANGELOG.md).
+   [docs/changelog/0.1.0.md](docs/changelog/0.1.0.md).
 2. **GPU** — the whole Qwen3 forward pass runs on Vulkan: an RTX 5090 prefills Qwen3-0.6B
    at about 13600 and decodes at about 365 tokens/s (Q8_0; the i9 CPU: 757 and 72), with
    flash attention still about 330 tokens/s at 4000 tokens of context; `TNativeLlmClient`
@@ -771,7 +762,8 @@ Next, in this order:
    Q5_1 unpacked with NEON and AVX2 on the CPU (B16: decode 24-25 % faster on an M5 Pro).
    Plan and order:
    [docs/backlog.md](docs/backlog.md)
-   (the working list, kept in German); finished items: [CHANGELOG.md](CHANGELOG.md).
+   (the working list, kept in German); finished items: [CHANGELOG.md](CHANGELOG.md), up to
+   0.1.0 in [docs/changelog/0.1.0.md](docs/changelog/0.1.0.md).
 4. **After that, on demand** — a reranker, Qwen3-Embedding, BGE-M3 sparse/ColBERT output.
 
 Alongside, as a separate track: **distributed execution** - big inference jobs pulled
@@ -842,5 +834,6 @@ protocol details, review history), the reports under [docs/](docs/) and the code
 The design documents and reports were written in German at first and translated in
 December 2026. One file stays German on purpose: [docs/backlog.md](docs/backlog.md), the
 maintainers' working list of open items; what is finished moves to the English
-[CHANGELOG.md](CHANGELOG.md). Some tests and demos use German texts as data (a German
+[CHANGELOG.md](CHANGELOG.md), and at each release into a file of its own under
+[docs/changelog](docs/changelog). Some tests and demos use German texts as data (a German
 retrieval corpus, German prompts) - that is test data, not documentation.
