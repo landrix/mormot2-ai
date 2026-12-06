@@ -1,7 +1,7 @@
 # Backlog — native Inferenz und Umfeld
 
 Offene Themen, jedes so beschrieben, dass ein Agent ohne Vorwissen aus dieser Session
-loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-05.
+loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-06.
 
 Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md); die
 ausführlichen Berichte in [`native-inference.md`](native-inference.md). Ein erledigter Eintrag
@@ -13,11 +13,12 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 
 - Stil wie mORMot2: nicht-generischer Kern, kein `exit(wert)`, kein `with`, keine
   anonymen Methoden/Inline-Variablen, ASCII-Literale, Parameter `a…`, Felder `f…`.
-  Kommentare im Code Englisch, Doku Deutsch.
+  Kommentare im Code und Doku Englisch; nur dieser Backlog ist Deutsch (`CONCEPT.md` §1).
 - Compiler: FPC 3.2.2 und 3.2.4 (Referenz: WSL, `scripts/run-fpc-infer-tests.sh`), Delphi 13
   (`scripts/run-delphi-tests.ps1 -Suite infer`) und Delphi 7
-  (`scripts/run-delphi7-tests.ps1 -Suite infer -FastMM4 'D:\Projekte\src\utils'`).
-  FPC zuerst; die x64-Delphi-Suite läuft auf dem ARM-Laptop nur unter Emulation und
+  (`scripts/run-delphi7-tests.ps1 -Suite infer -FastMM4 <Ordner mit FastMM4.pas>`).
+  FPC zuerst; die volle Suite unter Delphi 7 auf dem RTX-Rechner erst im letzten Lauf einer
+  Scheibe (früher nur bauen ist erwünscht); die x64-Delphi-Suite läuft auf dem ARM-Laptop nur unter Emulation und
   braucht dort Stunden — nativ auf dem RTX-Rechner (`ssh ai-rtx5090`, Exe + `tests/data`
   + Modelle nach `D:\Temp\ai-infer`, Daten werden vom Exe-Pfad aufwärts gesucht).
 - Jeder Kernel bekommt Gegenproben (absichtlich eingebauter Fehler → Test muss
@@ -29,19 +30,12 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
-Erledigt: 2a, CPU-Decode-Attention in Kacheln, 2d, CPU-Prefill-Attention in Kacheln, 2b,
-vektorisiertes Exp mit B21, 2f, Kernel für vier Queries, 2c, KV-Cache in Halbfloats auf der
-CPU, und 2e, GPU-Decode-Attention (`CHANGELOG.md`, Berichte „Langer Kontext 2a“, „2d“, „2b“,
-„2f“, „2c“ und „2e“ in `native-inference.md` mit allen Messungen). GPU-Decode bei 32.000
-Tokens Kontext nach 2e: CUDA 240 Tokens/s (vorher 189), Vulkan 192 (161). Decode bei 8.000 / 32.000 Tokens Kontext mit
-`KvF16` auf dem i9 35,0 / 13,1 Tokens/s (F32 25,0 / 7,9); `KvF16` bleibt vorerst aus - die
-Vorgabe umzustellen ist eine Entscheidung des Nutzers. Prefill 8.000
-Tokens auf der CPU nach 2f: i9 20,0 s, M5 Pro 22,2 s (vor 2d 82 / 86 s); Decode bei 8.000
-Tokens Kontext i9 25,1 Tokens/s.
-Ausgangsmessung (RTX-Rechner, Qwen3-0.6B Q8_0): CPU-Decode bei 8.000 Tokens Kontext nach 2a
-20,9 Tokens/s (Attention rund 76 %), M5 Pro 44;
-Prefill 8.000 Tokens auf der CPU 80 s (Attention 89 %); GPUs bei rund 60 % der Bandbreite
-(CUDA 188 Tokens/s bei 32.000). Offen nur noch nach Messung:
+Erledigt: 2a bis 2f - Attention in Kacheln auf der CPU (Decode und Prefill), vektorisiertes
+Exp mit B21, Kernel für vier Queries, KV-Cache in Halbfloats, GPU-Decode-Attention
+(`CHANGELOG.md`, Berichte „Long context 2a“ bis „2f“ in `native-inference.md` mit allen
+Messungen). `KvF16` bleibt vorerst aus - die Vorgabe umzustellen ist eine Entscheidung des
+Nutzers (Decode bei 8.000 / 32.000 Tokens Kontext auf dem i9: 35,0 / 13,1 Tokens/s mit
+`KvF16`, 25,0 / 7,9 mit F32). Offen nur noch nach Messung:
 
 - *GPU-Decode großer GQA-Gruppen (aus 2e):* gpt-oss und Qwen3-30B-A3B (Gruppe 8) behalten
   `attention`, ein `attndec` mit 8 Queries je Warp verlor 4-10 %; denkbar wären Warps je
@@ -69,15 +63,10 @@ Qwen3.5 und Qwen3.8).
 
 | Modell | Lizenz | Aufbau | neue Bausteine | Stand |
 |---|---|---|---|---|
-| gpt-oss-20b (120b) | Apache 2.0 | 20b: MoE 32 Experten top-4, 24 Layer (120b: 128 Experten, 36 Layer), abwechselnd Fenster 128 und voll | MoE, Sliding Window, Attention-Sinks, YaRN, Bias, begrenzte SwiGLU, MXFP4, o200k-Tokenizer, Harmony-Chatformat | erledigt (D5) |
-| Gemma 4 26B-A4B, 31B, 12B (E2B, E4B) | Apache 2.0 | 26B: 30 Layer, 5 lokal (Fenster 1024) : 1 global, 128 Experten top-8 + dichter Parallelzweig; global 2 KV-Köpfe mit Dimension 512; 31B dicht | Kopfdimension 512 auf der GPU, GELU-tanh, Logit-Softcap, teilweise RoPE, K=V, eigener Tokenizer; nur E2B/E4B zusätzlich Per-Layer Embeddings und geteilter KV | erledigt (D6), E2B/E4B (8a-8c) |
-| Qwen3.8-27B (`model_type` `qwen3_5`, wie Qwen3.5) | Apache 2.0 | 64 Layer = 16 × (3 Gated DeltaNet + 1 volle Attention mit Ausgangsgate) | Gated DeltaNet mit rekurrentem Zustand und Convolution-Puffer; Bildteil zunächst nicht | erledigt (D7) |
 | Kolibri-1 (Aleph Alpha) | Apache 2.0, nur Gewichte und Konfiguration | MoE 78B / 3,46B aktiv, 50 Layer, 4 Fenster (513) : 1 voll, NoPE in den vollen Layern, 384 Experten top-6 mit Sigmoid-Router + 1 geteilter | FP8 E4M3 in 128×128-Blöcken, safetensors in Teilen, Router mit Bias-Korrektur; GGUF nur von Dritten (Q4_K_M 47,5 GB) | zurückgestellt (D8, Vergleich 2026-11-16) |
-| Nemotron 3.5 Bolt | OpenMDW-1.1 | 74B-A9B, Mamba-2/Transformer-Hybrid, LatentMoE | Mamba-2, LatentMoE, IQ2_XXS (Experten) und NVFP4 (Mamba-Projektionen) | gestrichen (D9) |
 
 **Reihenfolge (Nutzerentscheidung 2026-10-20):** D8 (Kolibri) erst nach einem Vergleich der
-deutschen Antworten mit Gemma 4 und Qwen3.5 - fällt weg, wenn es dort nichts voraus hat. D9
-(Nemotron 3.5 Bolt) gestrichen: vier neue Bausteine für ein Modell, eigene Lizenz.
+deutschen Antworten mit Gemma 4 und Qwen3.5 - fällt weg, wenn es dort nichts voraus hat.
 
 **Vergleich D8 (2026-11-16, Nutzerentscheidung: zurückgestellt):** llama.cpp b12441 auf der
 RTX 5090 (`--fit on`), acht deutsche Handwerks- und Büroaufgaben (Angebotstext,
@@ -89,9 +78,9 @@ die anderen erfanden Antworten). Tempo 77 Tokens/s (Experten teils im RAM), Qwen
 Kein Vorsprung, der FP8, 384 Experten und ein Modell über dem VRAM rechtfertigt; wieder
 aufnehmen nur nach einem größeren Test mit echten Aufgaben.
 
-**Testrechner:** RTX-Rechner (RTX 5090 mit 32 GB, 96 GB RAM; echte große Modelle), Mac M2 Pro
-(16 GB RAM; Tiny-Modelle und kleine echte Modelle), Snapdragon X mit Adreno (nur Tiny- und
-kleine Modelle).
+**Testrechner:** RTX-Rechner (RTX 5090 mit 32 GB, 96 GB RAM; echte große Modelle), Mac M5 Pro
+(48 GB RAM; seit 2026-11-17, vorher M2 Pro), Snapdragon X mit Adreno (nur Tiny- und kleine
+Modelle).
 
 Jeder Slice wie bisher: FPC zuerst, Gegenproben, Review (Claude-Finder + Codex), Upstream-
 Revision gepinnt, Tiny-Modell aus `transformers` als Referenz, echtes Modell hinter
@@ -104,11 +93,7 @@ safetensors in Teilen. Auf dem RTX-Rechner: Experten im RAM (CPU), Attention und
 auf der GPU. Gate: Tiny-Kolibri mit Router-Bias und 513er-Fenster gegen `transformers`;
 echtes Modell auf dem RTX-Rechner mit gemessenem Speicherbedarf.
 
-**Gemma 4 E2B/E4B:** auf der CPU (8a), auf CUDA und Vulkan (8b) und gegen transformers mit
-Beschneidung des Prefills (8c) erledigt (2026-12-02/03: Per-Layer Embeddings, geteilter KV,
-doppelt breites MLP, kleines Chat-Template, echte Modelle, Tokenizer von E2B/E4B, nur die
-Ausgabezeile durch den geteilten Schluss; `CHANGELOG.md`, Berichte „Gemma 4 E2B/E4B,
-Scheibe 8a“, „8b“ und „8c“ in `native-inference.md`). Offen:
+**Gemma 4 E2B/E4B** (8a-8c erledigt, `CHANGELOG.md`), offen:
 
 - *Vulkan, globale PLE-Projektion in Teilen:* sie muss heute in eine Bindung passen (als
   F32 aus BF16: E2B 52,5 MiB, E4B 105 MiB) - ein Gerät mit kleinerem `maxStorageBufferRange`
@@ -118,7 +103,7 @@ Scheibe 8a“, „8b“ und „8c“ in `native-inference.md`). Offen:
 
 **Gemma 4, kleinere Reste:** `suppress_tokens` des 12B (`generation_config.json`, im GGUF
 `tokenizer.ggml.suppress_tokens`: `<image|>`, `<audio|>`) wendet der Client nicht an -
-transformers verbietet sie bei `generate`. Q4_0 auf den GPUs: erledigt mit B2 (2026-11-17).
+transformers verbietet sie bei `generate`.
 
 **Nur bei Bedarf (aus erledigten Slices):**
 - *D3c:* der Prefill von MoE ohne Host-Wissen (Gruppen über die Höchstzahl oder indirekter
@@ -133,10 +118,6 @@ transformers verbietet sie bei `generate`. Q4_0 auf den GPUs: erledigt mit B2 (2
   wenn eine Messung das Entpacken noch als Bremse zeigt.
 - *D7b:* ein schnelleres `exp` für silu - nur mit Messung und Toleranz gegen die Referenz.
 
-**D9 — Mamba-2, LatentMoE, IQ2_XXS, NVFP4 (Nemotron 3.5 Bolt, OpenMDW-1.1):** gestrichen
-(siehe oben). Nur bei konkretem Bedarf; NVIDIA nennt rund 22 GB Gewichte, 23,8 GB mit
-Laufzeitzustand und Drafter, ohne Bildteil.
-
 **Außerhalb von D:** Reranker (BGE-Reranker), Qwen3-Embedding, BGE-M3 Sparse-/ColBERT-Ausgabe,
 Llama 3, Mistral: je ein eigener Eintrag, sobald gebraucht. Llama/Mistral brauchen vor allem
 den llama-bpe- bzw. SentencePiece-Tokenizer. Bild- und Videoeingang (Qwen3.8, Gemma 4, Bolt)
@@ -146,7 +127,7 @@ ist nicht Teil von D.
 
 ## B12 — Telemetrie: Rest (aufgenommen 2026-10-17, Kern erledigt 2026-12-04)
 
-Der Kern ist erledigt (CHANGELOG 2026-12-04, Bericht in `native-inference.md`, „Punkt 6“):
+Der Kern ist erledigt (CHANGELOG 2026-12-04, Bericht in `native-inference.md`, „Point 6“):
 `mormot.ai.telemetry` (CPU-Last, Linux-Takt und -Temperatur, NVML), `llm-bench` mit
 `LAI_TELEMETRY=1` (Energie und Tokens je Joule je Phase), der Governor drosselt nach der
 GPU-Temperatur. Offen:
@@ -323,7 +304,7 @@ Entscheidung zu prüfen.
 ## B27 — Gebundene JSON-Antworten, Fassung 2 (aufgenommen 2026-12-05, aus Punkt 10)
 
 Punkt 10 bindet die Antwort des nativen Clients an `json_object` oder ein `json_schema`
-(Bericht „Punkt 10“ in `native-inference.md`, `CHANGELOG.md`). Bewusst offen gelassen:
+(Bericht „Point 10“ in `native-inference.md`, `CHANGELOG.md`). Bewusst offen gelassen:
 
 - *Tempo der Maske:* Eine volle Maske lässt jedes Token des Vokabulars durch den Matcher laufen
   (Mark, Bytes, Rollback). Gemessen mit `demos/infer/json-bench` an Qwen3-0.6B (151.936 Ids):
@@ -430,5 +411,8 @@ blieben offen:
 
 ## Nicht mehr verfolgen
 
+- **D9 — Nemotron 3.5 Bolt** (OpenMDW-1.1, Mamba-2/Transformer-Hybrid, LatentMoE, IQ2_XXS und
+  NVFP4): gestrichen (Nutzerentscheidung 2026-10-20) - vier neue Bausteine für ein Modell,
+  eigene Lizenz. Nur bei konkretem Bedarf wieder aufnehmen.
 - SQLite-Extensions `vec0` / `lembed`: fliegen langfristig raus (nativer Store und native
   Engine ersetzen sie) — kein Ausbau mehr.
