@@ -1,7 +1,7 @@
 # Backlog — native Inferenz und Umfeld
 
 Offene Themen, jedes so beschrieben, dass ein Agent ohne Vorwissen aus dieser Session
-loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-06.
+loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-07.
 
 Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md) unter
 „[Unreleased]“, bis zum Release; danach in der Datei des Release unter
@@ -29,6 +29,47 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
   `native-inference.md`); PasLLM (AGPL) und neural-api (LGPL) nicht als Vorlage.
 
 ---
+
+## B30 — Spracherkennung (ASR): Qwen3-ASR, dann Parakeet (aufgenommen 2026-12-07)
+
+Lokal transkribieren mit der eigenen Engine. Plan, Fakten und Scheiben:
+[`native-asr.md`](native-asr.md) (Recherche mit Fable, Plan von Codex geprüft). Arbeit im
+Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr`.
+
+- **Phase A, Qwen3-ASR** (0.6B, dann 1.7B; Apache-2.0): Audio-Encoder + Qwen3-Decoder über
+  `CreateStack`/`ForwardEmbeds`. Scheiben A0 Testaudio, A1 Audio-Vorstufe, A2 Decoder mit
+  Referenz-Zeilen, A3 Encoder, A4 API und lange Aufnahmen, A5 GPU-Encoder, A6 1.7B.
+- **Phase B, Parakeet TDT v3 / Parakeet Ultra** (CC-BY-4.0, Ultra = Moondreams
+  Nachtraining mit gleicher Architektur): FastConformer + TDT-Decoder (LSTM), alles neu.
+- **Stand:** A1 fertig (`mormot.ai.infer.audio`, `tests/test.infer.audio.pas`): WAV-Leser,
+  Pegelregel, Resampler, beide Log-Mel-Varianten, geprüft gegen `asr-frontend`, `asr-audio`
+  und die Sprachaufnahmen in `asr-qwen3`; grün unter FPC 3.2.4/3.2.2, Delphi 13 und
+  Delphi 7, zwei Review-Runden (Claude + Codex) eingearbeitet. A2 fertig
+  (`tests/test.infer.asr.pas`): der Decoder von Qwen3-ASR-0.6B mit Prompt und
+  Projektor-Zeilen der Referenz liefert auf beiden Aufnahmen (Deutsch erzwungen und
+  automatisch) tokengleich die Greedy-Folge von transformers; Lauf auf dem Mac. A3 fertig
+  auf der CPU (`mormot.ai.infer.model.qwen3asr`): alle Encoder-Stufen innerhalb 1e-4,
+  Fenstergrenzen 799/800/801, und WAV -> Text tokengleich mit der Referenz auf beiden
+  Aufnahmen; Front end + Encoder 0,64 s für 17,75 s Audio (Mac).
+  A4 fertig (`mormot.ai.asr`, `mormot.ai.asr.native`, `mormot.ai.infer.asr.qwen3`, Demo
+  `demos/asr/transcribe`): Prompt, Sprachnamen, Dekodierung und Textnachbearbeitung gleich
+  mit `asr-qwen3-text`; `TranscribeWav` liefert auf allen vier Fällen den Text des
+  Processors; lange Aufnahmen nach eigener Regel an leisen Stellen geteilt. Mac M2, CPU,
+  F32: 32-44 Token/s, Echtzeitfaktor 0,14-0,17.
+  Delphi 13 mit echtem Modell auf der RTX grün (gleiche Texte, 12-14 Token/s), Delphi 7
+  ohne Modelltests grün.
+- **Nächster Schritt:** A5 (GPU), A6 (1.7B); dabei prüfen, warum Delphi 13 beim Dekodieren
+  deutlich langsamer ist als FPC. Orakel auf dem Mac
+  (`~/remote-toolchains/asr/venv`, Pakete wie `tools/infer-ref/requirements.txt`;
+  `qwen-asr` 0.0.6 getrennt in `~/remote-toolchains/asr/venv-qwenasr`,
+  `tools/infer-ref/requirements-qwen-asr.txt`). Pegel bitgleich mit `qwen-asr`
+  (`asr-qwen-asr`); dessen Teilung weicht ab (Stücke können länger als das Limit werden).
+- **Offen beim Nutzer:** eigene Teilungsregel behalten oder die von `qwen-asr` übernehmen
+  (`docs/native-asr.md`, offene Entscheidung 3; Vorschlag: behalten).
+- **Entschieden:** die beiden Aufnahmen (`tests/data/asr/`) sind die eigene Stimme des
+  Nutzers, CC0 1.0 (2026-12-07, NOTICE).
+- **Offen beim Nutzer:** Live-Diktat (Streaming) erst nach A4/B3 entscheiden; Canary 1B v2 nach
+  Phase B?
 
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 

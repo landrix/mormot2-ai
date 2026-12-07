@@ -123,6 +123,7 @@ implementation
 // Delphi, and the bytes it stands for would differ there
 function JsonBytes(const aBytes: array of byte): RawUtf8;
 begin
+  result := '';
   FastSetString(result, @aBytes[0], length(aBytes));
 end;
 

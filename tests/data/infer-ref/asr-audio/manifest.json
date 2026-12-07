@@ -1,0 +1,577 @@
+{
+ "dataset": "asr-audio",
+ "environment": {
+  "created_utc": "2026-12-07T06:37:01Z",
+  "platform": "Linux aarch64",
+  "python": "3.12.13",
+  "torch": "2.14.1+cpu",
+  "transformers": "5.19.0",
+  "tokenizers": "0.23.3",
+  "safetensors": "0.8.0",
+  "sentencepiece": "0.2.2",
+  "numpy": "2.5.4",
+  "device": "cpu",
+  "dtype": "float32",
+  "threads": 1,
+  "deterministic_algorithms": true,
+  "attn_implementation": "eager",
+  "mode": "eval (dropout off)",
+  "generator": "tools/infer-ref/make_reference_asr.py"
+ },
+ "versions": {
+  "soundfile": "0.14.0",
+  "libsndfile": "1.2.2",
+  "librosa": "1.0.1"
+ },
+ "signal_seed": 20261208,
+ "wav": [
+  {
+   "name": "pcm16-stereo",
+   "subtype": "PCM_16",
+   "format": "WAV",
+   "channels": 2,
+   "frames": 1000,
+   "bytes": 4044
+  },
+  {
+   "name": "pcm16-mono",
+   "subtype": "PCM_16",
+   "format": "WAV",
+   "channels": 1,
+   "frames": 1000,
+   "bytes": 2044
+  },
+  {
+   "name": "pcm24-stereo",
+   "subtype": "PCM_24",
+   "format": "WAV",
+   "channels": 2,
+   "frames": 1000,
+   "bytes": 6044
+  },
+  {
+   "name": "pcm32-mono",
+   "subtype": "PCM_32",
+   "format": "WAV",
+   "channels": 1,
+   "frames": 1000,
+   "bytes": 4044
+  },
+  {
+   "name": "u8-mono",
+   "subtype": "PCM_U8",
+   "format": "WAV",
+   "channels": 1,
+   "frames": 1000,
+   "bytes": 1044
+  },
+  {
+   "name": "float-stereo",
+   "subtype": "FLOAT",
+   "format": "WAV",
+   "channels": 2,
+   "frames": 1000,
+   "bytes": 8088
+  },
+  {
+   "name": "double-mono",
+   "subtype": "DOUBLE",
+   "format": "WAV",
+   "channels": 1,
+   "frames": 1000,
+   "bytes": 8080
+  },
+  {
+   "name": "pcm16-wavex",
+   "subtype": "PCM_16",
+   "format": "WAVEX",
+   "channels": 2,
+   "frames": 1000,
+   "bytes": 4080
+  },
+  {
+   "name": "float-wavex",
+   "subtype": "FLOAT",
+   "format": "WAVEX",
+   "channels": 1,
+   "frames": 1000,
+   "bytes": 4104
+  },
+  {
+   "name": "u8-rails",
+   "subtype": "PCM_U8",
+   "format": "WAV",
+   "channels": 1,
+   "frames": 5,
+   "bytes": 50
+  },
+  {
+   "name": "pcm16-rails",
+   "subtype": "PCM_16",
+   "format": "WAV",
+   "channels": 1,
+   "frames": 5,
+   "bytes": 54
+  }
+ ],
+ "resample": [
+  {
+   "rate": 8000,
+   "in": 6013,
+   "out": 12026
+  },
+  {
+   "rate": 11025,
+   "in": 8281,
+   "out": 12018
+  },
+  {
+   "rate": 22050,
+   "in": 16550,
+   "out": 12010
+  },
+  {
+   "rate": 44100,
+   "in": 33088,
+   "out": 12005
+  },
+  {
+   "rate": 44101,
+   "in": 33088,
+   "out": 12005
+  },
+  {
+   "rate": 48000,
+   "in": 36013,
+   "out": 12005
+  }
+ ],
+ "format": 1,
+ "blob": {
+  "file": "tensors.bin",
+  "bytes": 1051736,
+  "sha256": "51b0806d4238d0daa6b7f54a6627fea7a2ad8529d611e581dda584b89e4937e3",
+  "byte_order": "little",
+  "layout": "row-major (C order)"
+ },
+ "tensors": [
+  {
+   "name": "wav/pcm16-stereo/file",
+   "dtype": "u8",
+   "shape": [
+    4044
+   ],
+   "offset": 0,
+   "bytes": 4044,
+   "sha256": "4bb42727c87f95bd5402dd4e7f37c8c06b3067c130e4b18ec93bc4065d449242",
+   "note": "the bytes of a WAV file, PCM_16, 2 channel(s), 16 kHz"
+  },
+  {
+   "name": "wav/pcm16-stereo/mono",
+   "dtype": "f32",
+   "shape": [
+    1000
+   ],
+   "offset": 4044,
+   "bytes": 4000,
+   "sha256": "b236823271e7a02f723d38a8454af47bdc11eb4d9b6e87b9ecd35dc5cfddb4ee",
+   "note": "soundfile's samples (int / 2^(bits-1); u8: (x - 128) / 128), channels averaged"
+  },
+  {
+   "name": "wav/pcm16-mono/file",
+   "dtype": "u8",
+   "shape": [
+    2044
+   ],
+   "offset": 8044,
+   "bytes": 2044,
+   "sha256": "8ebe486bfbc009389b43e9ee197f70af42324e6653e84a31ffd90b7b17d9c14f",
+   "note": "the bytes of a WAV file, PCM_16, 1 channel(s), 16 kHz"
+  },
+  {
+   "name": "wav/pcm16-mono/mono",
+   "dtype": "f32",
+   "shape": [
+    1000
+   ],
+   "offset": 10088,
+   "bytes": 4000,
+   "sha256": "060ab3a890737a32f26947a46d3dad40580f7ecf3b2d7b5db5207e1b1fcd05fa",
+   "note": "soundfile's samples (int / 2^(bits-1); u8: (x - 128) / 128), channels averaged"
+  },
+  {
+   "name": "wav/pcm24-stereo/file",
+   "dtype": "u8",
+   "shape": [
+    6044
+   ],
+   "offset": 14088,
+   "bytes": 6044,
+   "sha256": "f4c03bcd44992dcfaec908318b53e01ad017ea9c8f98092152afd62658e6f59c",
+   "note": "the bytes of a WAV file, PCM_24, 2 channel(s), 16 kHz"
+  },
+  {
+   "name": "wav/pcm24-stereo/mono",
+   "dtype": "f32",
+   "shape": [
+    1000
+   ],
+   "offset": 20132,
+   "bytes": 4000,
+   "sha256": "dea062bcb64f831d9796e59e3d07744ceeec91e3370859ef4ceb9da4039dd6b4",
+   "note": "soundfile's samples (int / 2^(bits-1); u8: (x - 128) / 128), channels averaged"
+  },
+  {
+   "name": "wav/pcm32-mono/file",
+   "dtype": "u8",
+   "shape": [
+    4044
+   ],
+   "offset": 24132,
+   "bytes": 4044,
+   "sha256": "6b2abc359b4c4045a8a828a423213cf45fa9c4933f49f1a8dfe6633e1dcd0e0d",
+   "note": "the bytes of a WAV file, PCM_32, 1 channel(s), 16 kHz"
+  },
+  {
+   "name": "wav/pcm32-mono/mono",
+   "dtype": "f32",
+   "shape": [
+    1000
+   ],
+   "offset": 28176,
+   "bytes": 4000,
+   "sha256": "c312d950d3535a20cda156a1c1e530fdc25d5ff0dae4a43c8fe2703fe67e6f2c",
+   "note": "soundfile's samples (int / 2^(bits-1); u8: (x - 128) / 128), channels averaged"
+  },
+  {
+   "name": "wav/u8-mono/file",
+   "dtype": "u8",
+   "shape": [
+    1044
+   ],
+   "offset": 32176,
+   "bytes": 1044,
+   "sha256": "1d04621259e23f694bd415ea3c3bd22e57a0a9d38b645e53295b27a751e078e9",
+   "note": "the bytes of a WAV file, PCM_U8, 1 channel(s), 16 kHz"
+  },
+  {
+   "name": "wav/u8-mono/mono",
+   "dtype": "f32",
+   "shape": [
+    1000
+   ],
+   "offset": 33220,
+   "bytes": 4000,
+   "sha256": "453523a4116b0be2a841fdc55b308ea3238114fa0c2f5e5a675b67ad7d2fe9f3",
+   "note": "soundfile's samples (int / 2^(bits-1); u8: (x - 128) / 128), channels averaged"
+  },
+  {
+   "name": "wav/float-stereo/file",
+   "dtype": "u8",
+   "shape": [
+    8088
+   ],
+   "offset": 37220,
+   "bytes": 8088,
+   "sha256": "c466da91f41f4f79cbb4734e464f453b5b345fddf046cb0c442e2bd45e1b69e2",
+   "note": "the bytes of a WAV file, FLOAT, 2 channel(s), 16 kHz"
+  },
+  {
+   "name": "wav/float-stereo/mono",
+   "dtype": "f32",
+   "shape": [
+    1000
+   ],
+   "offset": 45308,
+   "bytes": 4000,
+   "sha256": "16ffd73653e7e59495343709f51787c8ffdeb69fdae2bc52ec97a11b6a00dc5b",
+   "note": "soundfile's samples (int / 2^(bits-1); u8: (x - 128) / 128), channels averaged"
+  },
+  {
+   "name": "wav/double-mono/file",
+   "dtype": "u8",
+   "shape": [
+    8080
+   ],
+   "offset": 49308,
+   "bytes": 8080,
+   "sha256": "bf56488ac4e063b045eb274b91ca9cca2fa72327fb086665f606eaa155db6d84",
+   "note": "the bytes of a WAV file, DOUBLE, 1 channel(s), 16 kHz"
+  },
+  {
+   "name": "wav/double-mono/mono",
+   "dtype": "f32",
+   "shape": [
+    1000
+   ],
+   "offset": 57388,
+   "bytes": 4000,
+   "sha256": "22b32402cb3e6eb28f49d1e870219e1fd3256a649299a0a54dba726e00cd99c4",
+   "note": "soundfile's samples (int / 2^(bits-1); u8: (x - 128) / 128), channels averaged"
+  },
+  {
+   "name": "wav/pcm16-wavex/file",
+   "dtype": "u8",
+   "shape": [
+    4080
+   ],
+   "offset": 61388,
+   "bytes": 4080,
+   "sha256": "05232c048cf71b80d7e1345fe0721be126ed58332d514fc0575d7af2bc8a1cd3",
+   "note": "the bytes of a WAVEX file, PCM_16, 2 channel(s), 16 kHz"
+  },
+  {
+   "name": "wav/pcm16-wavex/mono",
+   "dtype": "f32",
+   "shape": [
+    1000
+   ],
+   "offset": 65468,
+   "bytes": 4000,
+   "sha256": "b236823271e7a02f723d38a8454af47bdc11eb4d9b6e87b9ecd35dc5cfddb4ee",
+   "note": "soundfile's samples (int / 2^(bits-1); u8: (x - 128) / 128), channels averaged"
+  },
+  {
+   "name": "wav/float-wavex/file",
+   "dtype": "u8",
+   "shape": [
+    4104
+   ],
+   "offset": 69468,
+   "bytes": 4104,
+   "sha256": "d36f87e78588f6af8467586b41def0d4c9180a602073cca20ffdb49dac84b901",
+   "note": "the bytes of a WAVEX file, FLOAT, 1 channel(s), 16 kHz"
+  },
+  {
+   "name": "wav/float-wavex/mono",
+   "dtype": "f32",
+   "shape": [
+    1000
+   ],
+   "offset": 73572,
+   "bytes": 4000,
+   "sha256": "22b32402cb3e6eb28f49d1e870219e1fd3256a649299a0a54dba726e00cd99c4",
+   "note": "soundfile's samples (int / 2^(bits-1); u8: (x - 128) / 128), channels averaged"
+  },
+  {
+   "name": "wav/u8-rails/file",
+   "dtype": "u8",
+   "shape": [
+    50
+   ],
+   "offset": 77572,
+   "bytes": 50,
+   "sha256": "27895f2a55a70a62b8d1c41a32738020f143f35daab357cc1523a6006eea63af",
+   "note": "-1, 0, the largest value, -0.5, 0.5 as PCM_U8"
+  },
+  {
+   "name": "wav/u8-rails/mono",
+   "dtype": "f32",
+   "shape": [
+    5
+   ],
+   "offset": 77624,
+   "bytes": 20,
+   "sha256": "6f88d8f2591be1b3c907083e6b6a64032528249b4c50065c3ae4f94a3bb007d7",
+   "note": "soundfile's samples"
+  },
+  {
+   "name": "wav/pcm16-rails/file",
+   "dtype": "u8",
+   "shape": [
+    54
+   ],
+   "offset": 77644,
+   "bytes": 54,
+   "sha256": "85099f33f99f71f04a059d8c50c731d2d898efff2ed7a91d33564f7129bddbe0",
+   "note": "-1, 0, the largest value, -0.5, 0.5 as PCM_16"
+  },
+  {
+   "name": "wav/pcm16-rails/mono",
+   "dtype": "f32",
+   "shape": [
+    5
+   ],
+   "offset": 77700,
+   "bytes": 20,
+   "sha256": "46051828fc1924f242196254c79b3c352d28a6460262fd25e43ac8824d275c76",
+   "note": "soundfile's samples"
+  },
+  {
+   "name": "resample/8000/in",
+   "dtype": "f32",
+   "shape": [
+    6013
+   ],
+   "offset": 77720,
+   "bytes": 24052,
+   "sha256": "05edb29e7a10cd800b4c4bf6499bf181d8d0d83eaa844568e94623ed4fd94ca1",
+   "note": "tones 440, 1250, 3100 Hz at 8000 Hz"
+  },
+  {
+   "name": "resample/8000/out",
+   "dtype": "f32",
+   "shape": [
+    12026
+   ],
+   "offset": 101772,
+   "bytes": 48104,
+   "sha256": "696d22148488076f9234c4323d041f6cf5bff2a027109b802e6cc2df1023e9c9",
+   "note": "librosa.resample to 16 kHz (soxr_hq)"
+  },
+  {
+   "name": "resample/11025/in",
+   "dtype": "f32",
+   "shape": [
+    8281
+   ],
+   "offset": 149876,
+   "bytes": 33124,
+   "sha256": "6c42c61bff8b917e281710150bb692f0e45e02fc9b6f52c7b28ec70471dc33ff",
+   "note": "tones 440, 1250, 3100 Hz at 11025 Hz"
+  },
+  {
+   "name": "resample/11025/out",
+   "dtype": "f32",
+   "shape": [
+    12018
+   ],
+   "offset": 183000,
+   "bytes": 48072,
+   "sha256": "bb01c708c80a992ef47801e6de513dcc265b1acc3e53f9d46583daf3c09b6593",
+   "note": "librosa.resample to 16 kHz (soxr_hq)"
+  },
+  {
+   "name": "resample/22050/in",
+   "dtype": "f32",
+   "shape": [
+    16550
+   ],
+   "offset": 231072,
+   "bytes": 66200,
+   "sha256": "abdf4f679f537ef16720d2e57bc0115d09947f3cca941a3f929c7016acddff72",
+   "note": "tones 440, 1250, 3100 Hz at 22050 Hz"
+  },
+  {
+   "name": "resample/22050/out",
+   "dtype": "f32",
+   "shape": [
+    12010
+   ],
+   "offset": 297272,
+   "bytes": 48040,
+   "sha256": "aa7a9b8603fa2d824b62323a021ab9e875d56d1e9cfabf8dc3464e3a144c0e71",
+   "note": "librosa.resample to 16 kHz (soxr_hq)"
+  },
+  {
+   "name": "resample/44100/in",
+   "dtype": "f32",
+   "shape": [
+    33088
+   ],
+   "offset": 345312,
+   "bytes": 132352,
+   "sha256": "71e772813d98ba33442f96641f456842eb7c79578f8b7bd3159276c25b1dd654",
+   "note": "tones 440, 1250, 3100 Hz at 44100 Hz"
+  },
+  {
+   "name": "resample/44100/out",
+   "dtype": "f32",
+   "shape": [
+    12005
+   ],
+   "offset": 477664,
+   "bytes": 48020,
+   "sha256": "a481da1a213d0b22dea4df48c560977c009c5cedfff169d4284b829696976bbb",
+   "note": "librosa.resample to 16 kHz (soxr_hq)"
+  },
+  {
+   "name": "resample/44101/in",
+   "dtype": "f32",
+   "shape": [
+    33088
+   ],
+   "offset": 525684,
+   "bytes": 132352,
+   "sha256": "2abd4f9d4ede1d0a2d8786cbc322b3e5758c078963e93027c99f9fa180c1cef7",
+   "note": "tones 440, 1250, 3100 Hz at 44101 Hz"
+  },
+  {
+   "name": "resample/44101/out",
+   "dtype": "f32",
+   "shape": [
+    12005
+   ],
+   "offset": 658036,
+   "bytes": 48020,
+   "sha256": "a8d14434618ebf0c290880778073491ec5810f0bc531395458e7b7eba26c0e39",
+   "note": "librosa.resample to 16 kHz (soxr_hq)"
+  },
+  {
+   "name": "resample/48000/in",
+   "dtype": "f32",
+   "shape": [
+    36013
+   ],
+   "offset": 706056,
+   "bytes": 144052,
+   "sha256": "a52babe99b9cbcdb8e5d90331815d83eec4883d73e402b09fe935bb4e228dfd0",
+   "note": "tones 440, 1250, 3100 Hz at 48000 Hz"
+  },
+  {
+   "name": "resample/48000/out",
+   "dtype": "f32",
+   "shape": [
+    12005
+   ],
+   "offset": 850108,
+   "bytes": 48020,
+   "sha256": "1ee22ba19f1da639670a56ab44ceb0083512c8644f4f6ebca39ef6c066500b3e",
+   "note": "librosa.resample to 16 kHz (soxr_hq)"
+  },
+  {
+   "name": "resample/alias/in",
+   "dtype": "f32",
+   "shape": [
+    24000
+   ],
+   "offset": 898128,
+   "bytes": 96000,
+   "sha256": "1824b76154202bb9a3802c9d0e7b4b3d53cf2006a3fc9f5177affcf3f432a2eb",
+   "note": "10 kHz at 48 kHz, above the output Nyquist frequency"
+  },
+  {
+   "name": "resample/alias/out",
+   "dtype": "f32",
+   "shape": [
+    8000
+   ],
+   "offset": 994128,
+   "bytes": 32000,
+   "sha256": "beb83244c2159c4c11b67a085bea3b0e698c262049be5bfc5faf22f5ce12f02e",
+   "note": "librosa.resample to 16 kHz: about zero"
+  },
+  {
+   "name": "resample/impulse/in",
+   "dtype": "f32",
+   "shape": [
+    4801
+   ],
+   "offset": 1026128,
+   "bytes": 19204,
+   "sha256": "8171b4fafb8fb0cc4dedebc057712ebc2248d313062c5a414423d840e8931c99",
+   "note": "a unit impulse at sample 2400 of 48 kHz"
+  },
+  {
+   "name": "resample/impulse/out",
+   "dtype": "f32",
+   "shape": [
+    1601
+   ],
+   "offset": 1045332,
+   "bytes": 6404,
+   "sha256": "197aedd972385169289d5da2f4f671d0ec0267c2c37e284633d86626ae1be26e",
+   "note": "librosa.resample to 16 kHz: its peak at output sample 800"
+  }
+ ]
+}

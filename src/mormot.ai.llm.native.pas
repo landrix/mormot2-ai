@@ -977,6 +977,7 @@ var
   b: RawByteString;
 begin
   b := fTokenizer.TokenBytes(aId);
+  result := '';
   FastSetString(result, pointer(b), length(b));
 end;
 
@@ -1081,6 +1082,7 @@ function KnownIds(const aIds: array of integer): TIntegerDynArray;
 var
   i, n: PtrInt;
 begin
+  result := nil;
   SetLength(result, length(aIds));
   n := 0;
   for i := 0 to high(aIds) do

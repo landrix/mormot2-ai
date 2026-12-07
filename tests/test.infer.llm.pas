@@ -582,14 +582,15 @@ begin
   Check(not ParseQwen3ToolCall('[1]', name, args), 'array');
 end;
 
-/// true when NativeResponseSchema raises ELlmClient on aFormat
 /// raw bytes as RawUtf8 - a #$c3 literal is a UTF-16 character on Unicode
 // Delphi, and the bytes it stands for would differ there
 function JsonBytes(const aBytes: array of byte): RawUtf8;
 begin
+  result := '';
   FastSetString(result, @aBytes[0], length(aBytes));
 end;
 
+/// true when NativeResponseSchema raises ELlmClient on aFormat
 function ResponseSchemaRaises(const aFormat: RawUtf8): boolean;
 var
   schema: RawUtf8;

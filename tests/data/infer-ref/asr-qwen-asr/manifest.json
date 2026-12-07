@@ -1,0 +1,273 @@
+{
+ "dataset": "asr-qwen-asr",
+ "environment": {
+  "created_utc": "2026-12-07T11:17:42Z",
+  "platform": "Darwin arm64",
+  "python": "3.12.16",
+  "qwen-asr": "0.0.6",
+  "numpy": "2.5.5",
+  "librosa": "1.0.1",
+  "soundfile": "0.14.0",
+  "generator": "tools/infer-ref/oracle_qwen_asr.py"
+ },
+ "gain_cases": [
+  "quiet",
+  "peak4",
+  "exact1",
+  "zeros",
+  "above1",
+  "single",
+  "int16",
+  "normal",
+  "quietnoise"
+ ],
+ "split_de_long": {
+  "8": {
+   "samples": [
+    121148,
+    161246,
+    8000
+   ],
+   "offset_sec": [
+    0.0,
+    7.57175,
+    17.649625
+   ]
+  },
+  "10": {
+   "samples": [
+    210596,
+    73393
+   ],
+   "offset_sec": [
+    0.0,
+    13.16225
+   ]
+  },
+  "30": {
+   "samples": [
+    283989
+   ],
+   "offset_sec": [
+    0.0
+   ]
+  },
+  "gap_at_11s_limit_8s": {
+   "first_piece_samples": 176000
+  },
+  "gap_at_14s_limit_8s": {
+   "first_piece_samples": 82620
+  },
+  "gap_at_2.5s_limit_8s": {
+   "first_piece_samples": 82620
+  }
+ },
+ "format": 1,
+ "blob": {
+  "file": "tensors.bin",
+  "bytes": 3528,
+  "sha256": "f324dae6a81fd097bd8de256ccba81ee1bca27a6d261d06dded3c3712e08146f",
+  "byte_order": "little",
+  "layout": "row-major (C order)"
+ },
+ "tensors": [
+  {
+   "name": "gain/quiet/in",
+   "dtype": "f32",
+   "shape": [
+    4
+   ],
+   "offset": 0,
+   "bytes": 16,
+   "sha256": "99f7ea0c088c02f97a29eb1f67bf60de78203128e6af3d1bc8a262bc65eca4b6",
+   "note": "peak 0.5: unchanged"
+  },
+  {
+   "name": "gain/quiet/out",
+   "dtype": "f32",
+   "shape": [
+    4
+   ],
+   "offset": 16,
+   "bytes": 16,
+   "sha256": "99f7ea0c088c02f97a29eb1f67bf60de78203128e6af3d1bc8a262bc65eca4b6",
+   "note": "float_range_normalize"
+  },
+  {
+   "name": "gain/peak4/in",
+   "dtype": "f32",
+   "shape": [
+    4
+   ],
+   "offset": 32,
+   "bytes": 16,
+   "sha256": "9d419603bd074300bf42df21df58f29c0dd2c118cf8a90b7dc804543d95b8ab3",
+   "note": "negative peak 4"
+  },
+  {
+   "name": "gain/peak4/out",
+   "dtype": "f32",
+   "shape": [
+    4
+   ],
+   "offset": 48,
+   "bytes": 16,
+   "sha256": "f04447034be968c570335b5953ea64d5cbe67998d1d5aac3037be6ab56ad3461",
+   "note": "float_range_normalize"
+  },
+  {
+   "name": "gain/exact1/in",
+   "dtype": "f32",
+   "shape": [
+    4
+   ],
+   "offset": 64,
+   "bytes": 16,
+   "sha256": "a40d48e63b759d0622a62ba5266a3df48eed82693008487b3d6f7f21503fafc9",
+   "note": "peak exactly 1: unchanged"
+  },
+  {
+   "name": "gain/exact1/out",
+   "dtype": "f32",
+   "shape": [
+    4
+   ],
+   "offset": 80,
+   "bytes": 16,
+   "sha256": "a40d48e63b759d0622a62ba5266a3df48eed82693008487b3d6f7f21503fafc9",
+   "note": "float_range_normalize"
+  },
+  {
+   "name": "gain/zeros/in",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "offset": 96,
+   "bytes": 12,
+   "sha256": "15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b",
+   "note": "silence: unchanged"
+  },
+  {
+   "name": "gain/zeros/out",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "offset": 108,
+   "bytes": 12,
+   "sha256": "15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b",
+   "note": "float_range_normalize"
+  },
+  {
+   "name": "gain/above1/in",
+   "dtype": "f32",
+   "shape": [
+    4
+   ],
+   "offset": 120,
+   "bytes": 16,
+   "sha256": "fc13284158e3ebd573794d0e7f7c35b9d7c0f8ad91b7e4866f5f548515841770",
+   "note": "peak one ulp above 1"
+  },
+  {
+   "name": "gain/above1/out",
+   "dtype": "f32",
+   "shape": [
+    4
+   ],
+   "offset": 136,
+   "bytes": 16,
+   "sha256": "b9bae41bfe4f7aac7c54555fd966c2460aca9fdffb3a3362c4c124e08a257d17",
+   "note": "float_range_normalize"
+  },
+  {
+   "name": "gain/single/in",
+   "dtype": "f32",
+   "shape": [
+    1
+   ],
+   "offset": 152,
+   "bytes": 4,
+   "sha256": "fca31f1667a6aa1bba12fca4e4ea1becd503379d80da3213af07f6cc5702828d",
+   "note": "one sample"
+  },
+  {
+   "name": "gain/single/out",
+   "dtype": "f32",
+   "shape": [
+    1
+   ],
+   "offset": 156,
+   "bytes": 4,
+   "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c",
+   "note": "float_range_normalize"
+  },
+  {
+   "name": "gain/int16/in",
+   "dtype": "f32",
+   "shape": [
+    64
+   ],
+   "offset": 160,
+   "bytes": 256,
+   "sha256": "615916f915bb3750043aa8ddaf32ec43fe8710f8d540962a339fa11e6f83bb30",
+   "note": "integers of the int16 range"
+  },
+  {
+   "name": "gain/int16/out",
+   "dtype": "f32",
+   "shape": [
+    64
+   ],
+   "offset": 416,
+   "bytes": 256,
+   "sha256": "dc7404ab865bee1a758827dc97a7bb39d6ddfa2d560aef4ba00cc48e9691dd4b",
+   "note": "float_range_normalize"
+  },
+  {
+   "name": "gain/normal/in",
+   "dtype": "f32",
+   "shape": [
+    257
+   ],
+   "offset": 672,
+   "bytes": 1028,
+   "sha256": "415d8855e9423a3eedc3221926a25e290c9a456580b4c7a49e4a121114d9d81c",
+   "note": "std 1.7, 257 samples"
+  },
+  {
+   "name": "gain/normal/out",
+   "dtype": "f32",
+   "shape": [
+    257
+   ],
+   "offset": 1700,
+   "bytes": 1028,
+   "sha256": "44fbea4cf66c389b79197952725bbbfd9fa9d5251338350d7a52e833a32c7f55",
+   "note": "float_range_normalize"
+  },
+  {
+   "name": "gain/quietnoise/in",
+   "dtype": "f32",
+   "shape": [
+    100
+   ],
+   "offset": 2728,
+   "bytes": 400,
+   "sha256": "daf965415f8bb22733c0a36d15b3da21c6f6aff0dcb05bf624d85fc37a08a0a7",
+   "note": "std 0.05: unchanged"
+  },
+  {
+   "name": "gain/quietnoise/out",
+   "dtype": "f32",
+   "shape": [
+    100
+   ],
+   "offset": 3128,
+   "bytes": 400,
+   "sha256": "daf965415f8bb22733c0a36d15b3da21c6f6aff0dcb05bf624d85fc37a08a0a7",
+   "note": "float_range_normalize"
+  }
+ ]
+}

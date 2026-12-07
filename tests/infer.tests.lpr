@@ -30,7 +30,9 @@ uses
   test.infer.qwen35chat,
   test.infer.llm,
   test.infer.vulkan,
-  test.infer.cuda;
+  test.infer.cuda,
+  test.infer.audio,
+  test.infer.asr;
 
 type
   TInferTests = class(TSynTestsLogged)
@@ -57,7 +59,11 @@ begin
     TTestInferQwen38Chat,
     TTestInferLlmNative,
     TTestInferVulkan,
-    TTestInferCuda
+    TTestInferCuda,
+    TTestInferAudio,
+    TTestInferAsr,
+    TTestInferAsrText,
+    TTestAsrApi
   ]);
 end;
 

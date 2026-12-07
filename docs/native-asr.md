@@ -1,0 +1,333 @@
+# Native speech recognition (ASR) — plan
+
+Status: 2026-12-07, branch `feat/asr`. Plan reviewed by Codex (findings worked in below).
+A1 done in code (`mormot.ai.infer.audio`: WAV, gain, resampler, both log-mel front ends,
+checked against `asr-frontend`, `asr-audio` and the speech clips of `asr-qwen3`). A2 done:
+the Qwen3-ASR-0.6B decoder, fed with the reference's prompt and projector rows, gives
+transformers' greedy tokens on both clips, forced German and auto-detected. A3 done on the
+CPU (`mormot.ai.infer.model.qwen3asr`): WAV -> front end -> encoder -> decoder gives the
+reference's tokens on both clips. A4 done (`mormot.ai.asr`, `mormot.ai.asr.native`,
+`mormot.ai.infer.asr.qwen3`, demo `demos/asr/transcribe`): prompt and text handling checked
+against `asr-qwen3-text`, `TranscribeWav` gives the processor's parsed text on all four
+cases, long audio is cut at quiet moments by our rule, the input gain is bit for bit that
+of the `qwen-asr` package (`asr-qwen-asr`). Next: A5 (GPU), A6 (1.7B).
+The speech clips of A0 are the author's own recordings under CC0 1.0 (NOTICE).
+
+## Goal
+
+Transcribe audio locally with the native engine (no Python, no llama.cpp), on the same
+platforms and compilers as the decoder (FPC and Delphi 7 to 13; CPU, Vulkan, CUDA). Two
+model families, in this order:
+
+1. **Qwen3-ASR** (Alibaba Qwen, Apache-2.0): 0.6B first, then 1.7B. Audio encoder + a
+   plain Qwen3 decoder, so most of it runs on what the engine already has.
+2. **Parakeet TDT 0.6B v3** (NVIDIA, CC-BY-4.0) and its post-trained variant
+   **Parakeet Ultra** (`moondream/parakeet-ultra`, CC-BY-4.0, same network and
+   tokenizer, extra `vad_head.*`). New model family: FastConformer encoder + TDT
+   transducer (LSTM prediction net, joint net).
+
+Canary 1B v2 is out of scope for now (FastConformer encoder as Parakeet + transformer
+decoder with cross-attention); it becomes cheap once phase B exists.
+
+Why this order: Qwen3-ASR reuses the Qwen3 decoder on all backends, the tokenizer, the
+safetensors loader, `TDecoderModel.CreateStack` and `ForwardEmbeds` (B14). Parakeet needs
+an entirely new encoder and decoder. On German FLEURS (one harness, Handy's Q8_0 GGUF
+cards) the 1.7B is at least as good as Parakeet Ultra: Qwen3-ASR 1.7B 4.25, Canary 1B v2
+4.46, Parakeet Ultra 4.58, Parakeet v3 5.24, Qwen3-ASR 0.6B 6.80 (WER %). Parakeet is the
+faster model (smaller, non-autoregressive encoder output, tiny decoder), which matters for
+live dictation on weak hardware.
+
+## Facts the plan rests on
+
+Researched 2026-12-07 from the model repositories, the reference code and the papers (see
+"Sources"). What a slice relies on is checked there against a numerical oracle;
+statements about how other tools behave stay out of this repository until an oracle run
+shows them (the research notes on them are kept locally).
+
+### Qwen3-ASR
+
+- Checkpoints: two families with different tensor names. We use the **`-hf` repos**
+  (`Qwen/Qwen3-ASR-0.6B-hf`, `Qwen/Qwen3-ASR-1.7B-hf`; single `model.safetensors`, BF16,
+  `tokenizer.json`): transformers 5.19 of our reference environment loads the 0.6B one
+  (dataset `asr-qwen3`); the 1.7B one is checked in A6. The original repos (`thinker.*`
+  names) belong to the separate package `qwen-asr` (only its input handling is run, as an
+  oracle); one name scheme is enough.
+- Front end (Whisper large-v3 style): 16 kHz mono; periodic Hann 400, n_fft 400, hop 160,
+  `center=True` with reflect padding, last frame dropped (T = n div 160); power spectrum;
+  128 mel filters Slaney scale + Slaney norm, 0..8000 Hz; `log10(max(x,1e-10))`,
+  `max(x, max_all - 8)`, `(x + 4) / 4`. No padding to 30 s; clips < 0.5 s are padded to
+  0.5 s. Checked: dataset `asr-frontend`.
+- Encoder ("AuT"): mel split into 1 s chunks of 100 frames (tail zero-padded to 100 in
+  normalised space); per chunk three Conv2d(k3, s2, p1) 1→480→480→480 + exact GELU →
+  (480, 16 freq, 13 time) → flatten `c*16+f` → Linear 7680→d (no bias) → sinusoidal
+  positions 0..12 restarting per chunk (concat sin, cos). Valid tokens per chunk from the
+  three stride formulas; N = 13·(T div 100) + c(T mod 100). Then pre-LN transformer
+  layers (bias on q, k, v, out; LayerNorm eps 1e-5; exact GELU FFN), **block-diagonal
+  attention in windows of 104 tokens (8 s)**, `ln_post`, projector Linear→GELU→Linear to
+  the LLM hidden size. 0.6B: d 896, 18 layers, 14 heads; 1.7B: d 1024, 24 layers, 16 heads.
+- Decoder: plain Qwen3 (0.6B: hidden 1024; 1.7B: hidden 2048; 28 layers, 16/8 heads,
+  head_dim 128, rope theta 1e6, tied embeddings). The `-hf` config says
+  `rope_type: default`; our plain 1-D RoPE gives the reference's tokens (`asr-qwen3`).
+  The mrope fields of the original config are not used here. Prefix
+  `model.language_model.`, projector `model.multi_modal_projector.linear_{1,2}`, encoder
+  `model.audio_tower.`.
+- Prompt: `<|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|>`
+  + N × `<|audio_pad|>` (rows replaced by the encoder output) + `<|audio_end|><|im_end|>\n<|im_start|>assistant\n`.
+  Output `language German<asr_text>…`; forced language by prefilling
+  `language German<asr_text>`. Greedy; stop on `<|im_end|>` / `<|endoftext|>` (the
+  `eos_token_id` of `generation_config.json`; the test clips all end on `<|im_end|>`).
+  `<asr_text>` and `<non_speech>` are added tokens with special=false.
+- Long audio, our rule (`AsrSplit`, A4): pieces of at most `PieceSeconds` (default 30 s);
+  each cut lies in the last 30 % of its piece, at the middle of the quietest 0.2 s window
+  (five frames of 40 ms, sum of squares; of equal windows the latest). The texts are
+  joined with a space, without one for Chinese, Cantonese, Japanese and Thai
+  (`AsrJoin`). The rule is ours and is judged by its own tests and the word errors on the
+  long clip. The `qwen-asr` package 0.0.6 cuts differently (oracle
+  `tools/infer-ref/oracle_qwen_asr.py`, recorded in the manifest of `asr-qwen-asr`):
+  `split_audio_into_chunks` searches the cut on both sides of the nominal one (parameter
+  defaults `search_expand_sec` 5.0, `min_window_ms` 100), so a piece can be longer than
+  the limit - with 8 s the long clip becomes 7.57 s, 10.08 s and a 0.1 s tail padded with
+  zeros to 0.5 s (ours: 7.58 s, 5.70 s, 4.47 s); on noise with one silent gap a gap at
+  11 s ends the first piece there, gaps at 14 s and 2.5 s are not reached. Which limit
+  the package passes when it transcribes was not run. Ours stays for now (our proposal, open decision 3): no piece is
+  longer than `PieceSeconds`, which bounds working memory and latency. How the package
+  joins the texts was not run.
+  Known limit: the last piece can be as short as half a window (0.1 s, padded to 0.5 s
+  by the front end) when the quietest window lies at the very end; not seen to matter
+  yet. Language names are matched with ASCII case folding only (our decision; the
+  30 names and codes are ASCII).
+  Word timestamps would need the separate aligner model Qwen3-ForcedAligner-0.6B — not
+  planned.
+- Input gain (`InferAudioLimitPeak`): channels averaged, divided by the peak **only if
+  the peak exceeds 1** (then clipped to [-1, 1], which changes no finite value); quiet
+  audio is not raised. Bit for bit as `float_range_normalize` of `qwen-asr` 0.0.6 on nine cases (`asr-qwen-asr`,
+  `TTestInferAudio.LimitPeakQwenAsr`; multiplying by the reciprocal instead fails two).
+- Token count per 100-frame chunk with r valid frames: `(r + 7) div 8`, so
+  N = 13·(T div 100) + ((T mod 100) + 7) div 8.
+
+### Parakeet TDT 0.6B v3 / Ultra
+
+- Checkpoints: HF `model.safetensors` with transformers names (v3: F32; Ultra: F16 weights,
+  F32 norms), `tokenizer.json` (SentencePiece BPE, 8192 pieces + blank 8192). Reference:
+  transformers `ParakeetForTDT` in 5.19; NeMo as a second, independent oracle.
+- Front end: pre-emphasis 0.97; symmetric Hann 400 centred in n_fft 512; hop 160;
+  `center=True` with **zero** padding; power; 128 mel Slaney/Slaney; natural
+  `log(x + 2^-24)`; per-feature normalisation over the valid frames (n div 160) with
+  N−1 std and `+1e-5` on the std; invalid frames zeroed. No dither at inference.
+  Checked: dataset `asr-frontend`.
+- Encoder: dw_striding subsampling ×8 (Conv2d 1→256 + ReLU, then twice depthwise 3×3 s2 +
+  pointwise 1×1 + ReLU, flatten `c*16+f`, Linear 4096→1024); 24 FastConformer layers,
+  d 1024, 8 heads × 128: `x += ½FF1(LN)`, `x += RelPosAttn(LN)`, `x += Conv(LN)`,
+  `x += ½FF2(LN)`, `x = LN(x)`; FF without biases, SiLU; attention without biases, with
+  per-layer `bias_u`/`bias_v`, `relative_k_proj`, Transformer-XL rel_shift, interleaved
+  sin/cos relative positions; conv module pointwise 1024→2048 + GLU, depthwise k9,
+  BatchNorm (fold), SiLU, pointwise. Full attention (local attention [256,256] only for
+  very long audio).
+- TDT decoder: embedding 8193×640 (blank row zero), 2-layer LSTM 640, joint
+  `head(ReLU(enc_proj(f) + pred_proj(g)))` → 8193 token/blank logits + 5 duration logits
+  (durations 0..4). Greedy: blank does not advance the LSTM; `t += duration`. The corner
+  cases (chains of duration 0, a limit of symbols per frame, blank with duration 0) are
+  decided in B3 from oracle runs of transformers and of NeMo, with unit tests of their
+  own. One encoder frame = 80 ms (timestamps come free; the frame is recorded before
+  advancing).
+- Tokenizer: `tokenizer.json` with a `Metaspace` decoder; the existing SentencePiece-BPE
+  class (built for Gemma) refuses that pipeline. Parakeet only needs id → text.
+- Memory: full attention over 20 min = 15,000 frames is a 7.2 GB score tensor for eight
+  heads in F32 (the relative scores before the shift almost twice that). The model card
+  names local attention [256, 256] for long audio. Plan: cap a call at a length that fits
+  a working-memory budget and split longer audio (A4); local attention only if needed.
+
+## Engine pieces
+
+| Piece | Exists | New |
+|---|---|---|
+| safetensors parser F32/BF16/F16, Q8_0 on load for decoder matrices | yes | encoder weights: a shape-checked conversion path incl. F16 from safetensors (Parakeet Ultra mixes F16 and F32) |
+| BPE tokenizer (`tokenizer.json`) | yes; added tokens are deliberately not matched by `Encode` | the prompt is assembled from structural ids (`TokenId`) + encoded text; `<asr_text>`/`<non_speech>` kept when decoding |
+| Qwen3 decoder CPU/Vulkan/CUDA, `CreateStack`, `ForwardEmbeds` | yes: single-head `CreateStack` with config path `text_config`, prefix `model.language_model.`, embedding and head both `embed_tokens.weight` (tied) | — |
+| LayerNorm, GELU (erf), bidirectional attention (XLM-R) | yes; on the generic Vulkan/CUDA backends only `Linear` is offloaded | windows: one attention call per 104-token window, no mask kernel; device kernels budgeted in A5 |
+| WAV reader, resampler, DFT, mel filterbank, log-mel variants | yes (A1, `mormot.ai.infer.audio`) | — |
+| Conv2d 3×3 s2 (im2col + matmul), depthwise Conv1d/Conv2d, GLU, BatchNorm fold | no | A3, B2 |
+| Relative-position attention + rel_shift | no | B2 |
+| LSTM cell, joint net, TDT greedy loop | no | B3 |
+| SentencePiece BPE detokenizer for Parakeet | probably (`tokenizer.spbpe`) | check in B3 |
+
+DFT instead of FFT: 400-point (Qwen) and 512-point (Parakeet) frames at 100 frames/s cost
+16 to 26 M multiply-adds per second of audio as a plain DFT; the second and third
+convolutions of the Qwen encoder cost ~2.1 G per second of audio. So the DFT stays plain
+(in double, see A1) and the convolutions are what to measure and tile (im2col in blocks,
+the existing worker pool, scratch per call).
+
+Platforms: Delphi 7 / Win32 builds everything and runs the small fixtures; real
+checkpoints run on 64-bit only: the weights widened to floats (about 3.1 GB for the
+0.6B model, whose BF16 file has 1.56 GB) do not fit a 32-bit address space.
+
+## Public API (A4)
+
+`mormot.ai.asr` (interface) + `mormot.ai.asr.native` (engine binding), in the style of
+`mormot.ai.embed.native` / `mormot.ai.llm.native`:
+
+- `IAsrTranscriber.Transcribe(aSamples, aCount, aSampleRate, aOptions, out aResult)`:
+  mono float samples at any rate (resampled to 16 kHz); `TranscribeWav` takes a RIFF/WAVE
+  file in memory (channels averaged).
+- `TAsrOptions`: language (code or name, '' = detected), context text, `PieceSeconds`
+  (default 30), `MaxNewTokens` (default 512).
+- `TAsrResult`: text, language, pieces (start/end, text, language, tokens, complete),
+  audio length, encoder and decoding time, tokens.
+- Long audio is split inside `Transcribe` by `AsrSplit` and joined by `AsrJoin`.
+- Later, outside this plan: OpenAI-wire `/v1/audio/transcriptions` in the gateway / MCP
+  tool; Parakeet word times as an extension of `TAsrPiece`.
+
+## Phases
+
+Each slice: oracle data under `tests/data/infer-ref/`, tests, build on FPC and Delphi 13,
+Delphi 7 in the last run of a slice, review by Claude finders + Codex, docs (README,
+this file, backlog, UPSTREAM_BASE/NOTICE with pinned revisions) before the commit.
+
+### Phase A — Qwen3-ASR
+
+- **A0 Test audio and oracle environment.** Reference environment as for the decoder:
+  transformers **5.19.0** (CPU float32) is the executable reference of every slice; where
+  a slice compares with the `qwen-asr` package (gain, splitting) it pins the version and
+  runs it (A4: `qwen-asr` 0.0.6 in its own venv, `tools/infer-ref/requirements-qwen-asr.txt`). The model oracles run on the Mac (same packages as `requirements.txt`, laptop
+  WSL too small). Test clips: two German recordings by a contributor with transcripts
+  (4.9 s and 17.7 s, recorded as AAC 48 kHz stereo; in the repository as 16 kHz mono
+  PCM16 WAV), plus silence and a < 1 s cut. Pin model revisions and SHA-256.
+- **A1 Audio front end** (shared with B1), done: WAV reader (PCM 8/16/24/32, float 32/64,
+  plain and extensible, exactly libsndfile's samples), channel mix, our gain rule,
+  resampler (windowed sinc; against librosa/soxr away from the 80 samples at each end:
+  <= 3.6e-6 down to 16 kHz, <= 4.4e-4 up from 8 and 11.025 kHz; at the ends, where each
+  pads the signal its own way, <= 0.084; a tone above Nyquist vanishes, an impulse keeps
+  its place; reductions beyond 64:1 refused), DFT in double, Slaney mel filterbank, both log-mel variants. Findings: the
+  reference spectrum is float32, so bins ~110 dB below their frame carry its rounding
+  (compared as mel power with a tolerance relative to the frame); the normalisation of transformers' `ParakeetFeatureExtractor`
+  of a constant bin (silence) divides float32 noise by 1e-5 in the reference (-0.16
+  everywhere) where the exact answer is 0 — ours gives 0; its effect on the encoder and
+  on blank emission is checked in B2/B3. With fewer than two valid frames the std counts
+  as 0 (our decision; what the reference does there is not checked). On the speech clips (`asr-qwen3`) the
+  Whisper-style features match the processor's within 4.3e-5.
+- **A2 Decoder splice first** (needs no encoder of ours), done: `CreateStack(folder,
+  backend, 'text_config', 'model.language_model.', <embed_tokens>, <embed_tokens>)` (the
+  head tied to the embedding); the processor's prompt ids become rows (`Embed`, the
+  projector rows of the oracle in place of the `<|audio_pad|>` ids) for one
+  `ForwardEmbeds`, then greedy steps with `Forward`. Oracle `asr-qwen3` (transformers
+  5.19.0, CPU float32, eager attention, on the Mac): prompt ids, features, encoder stages,
+  projector rows, first-step logits, greedy tokens, for both clips with forced German
+  (the prompt ends with `language German<asr_text>`) and with the model's own language
+  detection. Result (`tests/test.infer.asr.pas`): first-step logits of the short clip
+  (the dataset keeps them for it only) within 7.0e-5 (forced) and 1.7e-4 (auto), all
+  four greedy sequences token-identical with the
+  reference up to `<|im_end|>`. The prompt ids still come from the reference: building
+  them (chat template + tokenizer) moves to A4. What the model hears is its own: on the
+  long clip it writes "Kupferrohre" and "Absperventile" where "Kupferrohr" and
+  "Absperrventile" were spoken - the reference does the same.
+- **A3 Audio encoder on CPU**: chunking, Conv2d via im2col + matmul, positions, layers in
+  104-token windows (one attention call per window), `ln_post`, projector. Oracle:
+  per-stage dumps (after conv_out + positions, layers 0/8/17, `ln_post`, projector) on the 0.6B; clips
+  < 8 s and > 8 s, 799/800/801 valid frames, and a perturbation confined to the second
+  window that must not change the first. Then the full chain: post-processing as the
+  reference (strip, repetition collapse, `language …<asr_text>` split). First
+  end-to-end transcription. Real-time factor measured here.
+  Done (`TQwen3AsrEncoder` in `mormot.ai.infer.model.qwen3asr`, BF16 widened to F32 at
+  load; `tests/test.infer.asr.pas`): every stage against `asr-qwen3` (rows entering
+  layer 0, layers 0/8/17, `ln_post`, projector; the reference's features in) within
+  1e-4, the projector within 1.8e-6; the long clip cut to 799/800/801 valid frames (104,
+  104, 105 rows - the last one alone in a second window) from our own features within
+  4.8e-6; a change from frame 800 on leaves the 104 rows of the first window bit for bit
+  and changes the rest. End to end, from the WAV through our front end, encoder and the
+  decoder: the audio rows within 1.2e-6 of the reference's, all four greedy sequences
+  token-identical with it. Frames past the valid ones count as zero whatever the caller
+  passes there (checked with garbage in the padding). Front end plus
+  encoder take 0.64 s for the 17.75 s clip on the Mac (FPC, CPU, unoptimised im2col per
+  chunk); the decoding is timed in A4. Counterproof: attention over the whole sequence
+  instead of windows fails the stage and window checks - while the greedy text of the
+  long clip stays the same, so a transcript alone does not prove the encoder. Moved to
+  A4: the prompt from our tokenizer and the text post-processing.
+- **A4 API and long audio** (done): `mormot.ai.asr` (`IAsrTranscriber`, `TAsrOptions`,
+  `TAsrResult` with pieces, `AsrSplit`, `AsrJoin`), `mormot.ai.asr.native`
+  (`TNativeAsrQwen3`: front end, encoder, prompt with the audio rows in place of the pads,
+  greedy decoding up to `<|im_end|>`/`<|endoftext|>`, text parsed) and
+  `mormot.ai.infer.asr.qwen3` (`TQwen3AsrText`: prompt from the chat template, language
+  names, decoding with `skip_special_tokens`, U+FFFD replacement; `Qwen3AsrParse` with the
+  repetition fix). Result:
+  - `asr-qwen3-text` (transformers 5.19.0 processor and tokenizer, no weights): 30
+    language names, prompts with and without context and forced language, 34 outputs
+    parsed, 19 repetition cases, 13 decodings incl. invalid UTF-8 - all equal.
+  - `TranscribeWav` on the four cases of `asr-qwen3`: the processor's parsed text, the
+    language German, the greedy tokens minus the stop token.
+  - Mac M2, FPC, CPU, F32: 17.75 s clip in 0.67-0.71 s encoder plus 1.8-2.4 s decoding
+    (32-44 tokens/s), real-time factor 0.14-0.17. In pieces of 8 s the long clip is cut
+    at 7.58 s and 13.28 s (the second at the very start of its search range, 5.7 s into
+    its piece) with one word error, two in one piece.
+  - Delphi 13 / Win64 with the model (RTX machine, i9-14900K, CPU): the same texts and
+    token counts, 12-14 tokens/s decoding (FPC on the M2 is faster). Delphi 7 / Win32
+    runs everything but the model tests (10,550 assertions).
+  - Context: "Kupferrohr, Absperrventil, Pressfitting, Eckventil" makes the model write
+    "Kupferrohr" correctly.
+  - Counterproofs: three mutations of the text unit fail 2, 2 and 8 checks.
+  - `qwen-asr` 0.0.6 run as an oracle (no model): its gain equals ours bit for bit, its
+    splitting differs (see "Long audio" above).
+  - Tested with the model: refused input, no samples, the token limit (one token, the
+    piece not complete), the context, the pieces of the long clip joined without gaps.
+  Working memory: one piece of at most 300 s goes through the front end at a time;
+  the signal is held as the caller's samples (`TranscribeWav`: the WAV bytes and the
+  decoded floats) plus our resampled, peak-limited copy - for 20 minutes of 16 kHz mono
+  PCM16 about 38 + 77 + 77 MB. Concurrent calls on one instance make their copies
+  before they wait for the lock.
+  Review (Claude + Codex) worked in: prompt length checked against the positions of
+  the decoder before the rows are allocated, the token buffer grows with the tokens,
+  greedy choice among the tokenizer's ids only (the head has 231 rows past them that
+  decode to nothing), non-finite samples and out-of-range options refused (NaN by its
+  bits), the resampler holds an overshoot past the single range at the largest single
+  (our rule; the full-scale cases of the resampler and transcription tests fail
+  without it), overflow bounds in the
+  text helpers, `AsrSplit` refuses windows that are no multiple of 5 or do not fit its
+  search range.
+- **A5 GPU encoder**: measure CPU first; the encoder is ~13 tokens/s of audio, so it may
+  stay on CPU for dictation. If needed: Vulkan and CUDA via the XLM-R kernels + conv.
+- **A6 1.7B**: same code, oracle on RTX/Mac (not the laptop WSL), Q8_0/Q4 weights, speed
+  measurement. Optional: GGUF (`ggml-org/Qwen3-ASR-*-GGUF` with `mmproj`).
+
+### Phase B — Parakeet TDT v3 / Ultra
+
+- **B1 Front end** variant (pre-emphasis, symmetric window in 512, zero padding,
+  natural log with additive guard, per-feature normalisation).
+- **B2 FastConformer encoder on CPU**: dw_striding subsampling, rel-pos attention with
+  rel_shift, conv module (GLU, depthwise, folded BatchNorm), macaron FF. Oracle per layer;
+  a three-frame case checks that query i, key j selects relative position i - j. Working
+  memory budget for the attention scores.
+- **B3 TDT decoder**: LSTM, joint, greedy TDT with the NeMo rules, Metaspace id → text,
+  token timestamps. Oracle: token, frame and duration sequences from transformers on the
+  ordinary path; unit tests for the corners (initial predictor state, repeated blanks,
+  ten consecutive duration-0 emissions, a last duration past the valid frames); one
+  cross-check with NeMo.
+- **B4 Parakeet Ultra**: mixed F16/F32 checkpoint, same code; the VAD head stays unused
+  unless its wiring can be reproduced against an oracle (energy-based splitting from A4
+  otherwise). Published Ultra numbers were measured with Moondream's runtime; our check is
+  parity with transformers plus our own WER on the test clips.
+- **B5 GPU** if CPU is too slow for live dictation.
+
+## Open decisions (user)
+
+1. Live dictation (streaming) — not in this plan; decide after A4/B3.
+2. Canary 1B v2 after phase B?
+3. Long audio: keep our splitting rule (hard limit per piece) or take the one of
+   `qwen-asr` (cut searched on both sides of the nominal one, pieces can be longer; see
+   "Long audio")? Our proposal: keep ours.
+
+Decided: the two recorded clips are the author's own voice, under CC0 1.0 (2026-12-07).
+Decided: `qwen-asr` 0.0.6 installed on the Mac in its own venv
+`~/remote-toolchains/asr/venv-qwenasr` as an oracle (2026-12-07).
+
+## Sources (fetched 2026-12-07)
+
+- Qwen3-ASR: https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf, https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf
+  (revisions `7f1569a48a89f3e3f4dc3a5c9d28bddd903bc76c`, `bcd2b5b7f32b480ab5790554cfa8347f246a14f3`),
+  transformers `src/transformers/models/qwen3_asr/` (v5.26.0 browsed for the plan; the code
+  follows 5.19.0, the version of the reference environment), https://github.com/QwenLM/Qwen3-ASR
+  (`7c6daf77a2421100f5fb066495372c00129d39ff`), arXiv 2601.21337.
+- Parakeet: https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3 (`541d1f99c6b0c3cd0b11a95167540bb8edefd82b`),
+  https://huggingface.co/moondream/parakeet-ultra (`73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b`),
+  transformers `src/transformers/models/parakeet/`, NeMo `nemo/collections/asr/` (main 4f428dd).
+- German WER: Handy GGUF model cards (`handy-computer/*-gguf`), Moondream card, NVIDIA cards.
+- Executable references: transformers 5.19.0 in the reference environment
+  (`tools/infer-ref/requirements.txt`); `make_reference_asr.py` writes the datasets.

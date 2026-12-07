@@ -1,0 +1,9 @@
+{
+ "note": "German speech recorded for the tests of docs/native-asr.md; 16 kHz mono PCM16, converted from AAC 48 kHz stereo with ffmpeg (-ac 1 -ar 16000 -map_metadata -1 -bitexact); the transcripts are what was spoken",
+ "clips": [
+  {"file": "de_short.wav", "language": "German",
+   "text": "Im Badezimmer muss ein neues Waschbecken montiert werden."},
+  {"file": "de_long.wav", "language": "German",
+   "text": "Im Erdgeschoss müssen zwölf Meter Kupferrohr mit einem Durchmesser von fünfzehn Millimetern in der Wand verlegt werden. Zusätzlich benötigen wir drei Absperrventile, sechs Pressfittings und zwei neue Eckventile. Die Arbeiten sollen am Donnerstag ab sieben Uhr dreißig durchgeführt werden."}
+ ]
+}
