@@ -7,8 +7,10 @@
 // upstream in mORMot2 2dfbf5457 and f14477b27 (synopse/mORMot2#794 and #835):
 // Request() returns HTTP_ASYNCRESPONSE, then a producer outside Request()
 // writes the chunks through the connection AsyncHandle
-// - upstream has no regression test for this API yet: these tests follow its
-// documented contract, so a failure here is worth reporting there
+// - these tests follow its documented contract, so a failure here is worth
+// reporting there; they require mORMot2 81b1ef8f0 or later (#870 and #871:
+// no blocking AsyncResponseEnd() on Linux, registration as soon as the
+// handler retrieved AsyncHandle)
 unit test.net.asyncstream;
 
 interface
@@ -46,9 +48,6 @@ type
     FirstResult: THttpAsyncChunkResult;
     /// how often AsyncResponseStart() answered acrBackpressure
     Backpressure: integer;
-    /// how often a later AsyncResponseStart() answered acrClosed
-    // - a producer would take acrClosed as "client gone" and give up
-    ClosedAfterFirst: integer;
     /// the final AsyncResponseStart() result
     StartResult: THttpAsyncChunkResult;
     /// the AsyncResponseEnd() result
@@ -97,10 +96,12 @@ type
     procedure SlowClientGetsBackpressure;
     /// ending while output is still queued in the server
     procedure EndWithQueuedOutput;
-    /// ending while the client has not read the socket buffers (measured)
+    /// ending while the client has not read the socket buffers
     procedure EndWithUnreadSocketBuffers;
     /// a client that closes the connection is reported as acrClosed
     procedure ClientDisconnectIsReported;
+    /// a client that closes during a silent phase is seen without writing
+    procedure SilentClientDisconnectIsReported;
     /// an aborted stream ends without the terminating chunk
     procedure AbortedStreamHasNoTerminator;
     /// HTTP/1.0 has no chunked encoding: the body ends with the connection
@@ -364,20 +365,15 @@ begin
     r := server.AsyncResponseStart(fHandle, HTTP_SUCCESS, SSE_TYPE);
     FirstResult := r;
     fOwner.fEarlyFirst.SetEvent;
-    // keep retrying for a while, also on acrClosed, to see whether the server
-    // reported a closed connection that was in fact still about to stream
-    while r <> acrAccepted do
+    // retry as the contract asks: only acrBackpressure means "not yet", any
+    // other result ends this producer like it would end a real one
+    while r = acrBackpressure do
     begin
-      case r of
-        acrBackpressure:
-          inc(Backpressure);
-      end;
+      inc(Backpressure);
       if mormot.core.os.GetTickCount64 - start > STREAM_TIMEOUT_MS then
         break;
       SleepHiRes(1);
       r := server.AsyncResponseStart(fHandle, HTTP_SUCCESS, SSE_TYPE);
-      if r = acrClosed then
-        inc(ClosedAfterFirst);
     end;
     StartResult := r;
     if r <> acrAccepted then
@@ -787,13 +783,15 @@ var
   start, endMs: Int64;
 begin
   // the server queue (fWr) is empty, but the socket buffers still hold data
-  // the client did not read: on Linux AsyncResponseEnd() then closes the
-  // socket from the producer thread and blocks it until the TCP shutdown
-  // progresses, up to 5 seconds - the accepted socket inherits SO_LINGER=5
-  // from the listening socket, and TPollAsyncSockets.Stop() does not reset
-  // it, unlike TPollAsyncConnection.Destroy (measured 5s here, and 40ms even
-  // when the client reads everything, waiting for its delayed ACK)
-  // - only measured, not asserted, until this is settled upstream
+  // the client did not read: AsyncResponseEnd() then closes the socket from
+  // the producer thread - before mORMot2 5fc888c42 (#870), Linux accepted
+  // sockets inherited SO_LINGER=5 from the listener and close() blocked the
+  // producer up to 5 seconds (measured 5212ms here)
+  // - a regression guard only: whether the payload is still unacknowledged
+  // when ending depends on the TCP stacks, and the terminating chunk may be
+  // queued and the socket closed later by the server, so this cannot prove
+  // the blocking case; upstream HttpAsyncChunkedClose forces it, checking
+  // SO_LINGER on the accepted socket
   if not OpenStream('/stream', sock) then
     exit;
   try
@@ -837,9 +835,11 @@ begin
     r := EndStream(false); // retries included in the measure
     endMs := GetTickCount64 - start;
     CheckEqual(ord(r), ord(acrAccepted), 'end while unread');
+    Check(endMs < 1000, 'AsyncResponseEnd did not block');
     Check(ReadUntilClosed(sock, raw), 'closed');
-    unread := length(raw) - readBefore;
-    Check(unread > 0, 'data was still unread when ending');
+    // without the 5 bytes of the terminating chunk, added by the end itself
+    unread := length(raw) - readBefore - 5;
+    Check(unread > 0, 'payload was still unread when ending');
     Check(DecodeChunked(raw, headers, body, terminated), 'valid body');
     Check(terminated, 'terminating chunk');
     Check(body = BufferText(expected), 'body complete');
@@ -885,6 +885,47 @@ begin
   CheckEqual(Ping, HTTP_SUCCESS, 'server still serves');
   NotifyTestSpeed('% chunk(s) accepted after the client closed',
     [accepted], 0, 0, nil, {onlylog=}false);
+end;
+
+procedure TTestAsyncStream.SilentClientDisconnectIsReported;
+var
+  sock: TCrtSocket;
+  headers: RawUtf8;
+  data: RawByteString;
+  left: PtrInt; // not 'pending': Pascal would hide the Pending method
+  closeMs, start: Int64;
+begin
+  // an upstream LLM may stay silent for a long time (e.g. while reasoning):
+  // the gateway must learn that the client is gone without writing anything,
+  // so the server has to notice the close while it only polls for reads
+  if not OpenStream('/stream', sock) then
+    exit;
+  try
+    CheckEqual(ord(StartStream), ord(acrAccepted), 'start');
+    CheckEqual(ReadHead(sock, headers), HTTP_SUCCESS, 'status');
+    CheckEqual(ord(SendChunk('data: 1'#10#10)), ord(acrAccepted), 'first');
+    CheckEqual(ord(ReadChunk(sock, data)), ord(crData), 'first received');
+    Check(Pending >= 0, 'stream open');
+  finally
+    closeMs := GetTickCount64;
+    sock.Free; // the client goes away during the silent phase
+  end;
+  // raw API: -2 (lock busy) is just retried, no helper with its own waits
+  start := closeMs;
+  repeat
+    left := fServer.AsyncResponsePending(fHandle);
+    if left = -1 then
+      break;
+    SleepHiRes(10);
+  until GetTickCount64 - start > STREAM_TIMEOUT_MS;
+  closeMs := GetTickCount64 - closeMs;
+  CheckEqual(left, -1, 'disconnect seen without writing');
+  Check(closeMs < 1000, 'disconnect seen within one second');
+  CheckEqual(ord(fServer.AsyncResponseChunk(fHandle, pointer(data),
+    length(data))), ord(acrClosed), 'producer told to stop');
+  CheckEqual(Ping, HTTP_SUCCESS, 'server still serves');
+  NotifyTestSpeed('silent disconnect seen after %ms', [closeMs], 0, 0, nil,
+    {onlylog=}false);
 end;
 
 procedure TTestAsyncStream.AbortedStreamHasNoTerminator;
@@ -948,13 +989,14 @@ var
   raw, body: RawByteString;
   headers: RawUtf8;
   terminated, done: boolean;
-  i: integer;
-  firstAccepted, firstClosed, firstBackpressure, closedLater: integer;
+  i, backpressure: integer;
 begin
-  firstAccepted := 0;
-  firstClosed := 0;
-  firstBackpressure := 0;
-  closedLater := 0;
+  // the contract starts after Request() returned: an attempt inside it must
+  // be answered acrBackpressure ("not yet"), never acrClosed ("client gone")
+  // - before mORMot2 81b1ef8f0 (#871), Linux with several workers registered
+  // the connection handle only after Request(), so the producer got acrClosed
+  // and gave up; the handler retrieved AsyncHandle, which now registers it
+  backpressure := 0;
   for i := 1 to 20 do
   begin
     fEarlyFirst.ResetEvent;
@@ -965,7 +1007,10 @@ begin
     try
       sock.SndLow('GET /early HTTP/1.1'#13#10'Host: 127.0.0.1'#13#10#13#10);
       done := fEarlyDone.WaitFor(4 * STREAM_TIMEOUT_MS);
-      if done then
+      // a stream that never started is not closed by the server: no wait
+      if done and
+         (fEarly <> nil) and
+         (fEarly.StartResult = acrAccepted) then
         Check(ReadUntilClosed(sock, raw), 'closed');
     finally
       sock.Free;
@@ -977,15 +1022,9 @@ begin
     if CheckFailed(done, 'producer done') then
       exit; // CleanUp releases fEarly
     Check(fEarlyInside, 'first attempt made inside Request()');
-    case fEarly.FirstResult of
-      acrAccepted:
-        inc(firstAccepted);
-      acrClosed:
-        inc(firstClosed);
-      acrBackpressure:
-        inc(firstBackpressure);
-    end;
-    inc(closedLater, fEarly.ClosedAfterFirst);
+    CheckEqual(ord(fEarly.FirstResult), ord(acrBackpressure),
+      'first attempt inside Request()');
+    inc(backpressure, fEarly.Backpressure);
     CheckEqual(ord(fEarly.StartResult), ord(acrAccepted), 'started');
     CheckEqual(ord(fEarly.EndResult), ord(acrAccepted), 'ended');
     Check(DecodeChunked(raw, headers, body, terminated), 'valid chunks');
@@ -993,16 +1032,8 @@ begin
     CheckEqual(body, 'data: early'#10#10, 'early event');
     FreeAndNil(fEarly);
   end;
-  // the contract starts after Request() returned: an attempt inside it is
-  // refused, and the result tells whether a producer could tell "not yet"
-  // from "client gone" (acrBackpressure) or would wrongly give up (acrClosed)
-  // - acrClosed on a later attempt, once Request() returned, would even break
-  // the contract: with several workers, Linux may register the connection
-  // handle only after OnRead (see TAsyncConnections.ConnectionNew)
-  NotifyTestSpeed('first attempt inside Request(): % accepted, % closed, % ' +
-    'backpressure - % acrClosed on later attempts',
-    [firstAccepted, firstClosed, firstBackpressure, closedLater], 0, 0, nil,
-    {onlylog=}false);
+  NotifyTestSpeed('% acrBackpressure answers before the streams started',
+    [backpressure], 0, 0, nil, {onlylog=}false);
 end;
 
 procedure TTestAsyncStream.InvalidCallsAreRefused;

@@ -495,9 +495,10 @@ The server side of a stream is covered too: `tests/test.net.asyncstream.pas` che
 chunked async responses (`THttpAsyncServer.AsyncResponseStart/Chunk/End/Pending`), which a
 gateway needs to relay an LLM stream as SSE. It is also part of the LLM suite and covers
 incremental delivery, a stream that holds no worker thread, backpressure, client disconnect,
-abort and HTTP/1.0. Two Linux timings are only measured, not asserted, until the upstream
-answer (see the comments in the unit): `AsyncResponseEnd` blocks while the client has unread
-data, and a start attempted inside `Request()` is answered with `acrClosed`.
+abort, a client that closes while the stream is silent (seen without writing) and HTTP/1.0.
+This test needs mORMot2 81b1ef8f0 or later: before #870 `AsyncResponseEnd` could block up to
+5 seconds on Linux while the client had unread data, and before #871 a start attempted inside
+`Request()` could be answered with `acrClosed` instead of `acrBackpressure`.
 
 **Native libraries are handled defensively.** `sqlite-vec` and `lembed` are external
 `.so`/`.dll` files; the suite must catch the dynamic load and **skip cleanly** when they are

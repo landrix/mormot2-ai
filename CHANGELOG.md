@@ -10,6 +10,19 @@ the full reports of the inference engine are in
 
 ## [Unreleased]
 
+### Changed
+
+- `tests/test.net.asyncstream.pas` asserts what it only measured before, now that mORMot2
+  fixed both Linux findings (#870, #871): `AsyncResponseEnd` returns within a second with
+  unread data, and every start attempted inside `Request()` is answered `acrBackpressure`.
+  The test needs mORMot2 81b1ef8f0 or later.
+
+### Added
+
+- Test `SilentClientDisconnectIsReported`: a client that closes while the stream is silent
+  is seen by polling `AsyncResponsePending()` alone, within a second (Linux 7-14 ms, Windows
+  16 ms).
+
 ## Releases
 
 - [0.1.0](docs/changelog/0.1.0.md) - 2026-12-06
