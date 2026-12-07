@@ -454,5 +454,66 @@ never a build input.
     tokenizers 0.23.3). chat_template.jinja is byte for byte the tokenizer.chat_template
     of both GGUF files above (sha256 checked 2026-11-12).
 
+  Speech recognition (docs/native-asr.md): the front-end datasets need only the
+  preprocessor configuration of each model, never the weights.
+  Model:     Qwen/Qwen3-ASR-0.6B-hf (Apache-2.0)
+  Revision:  7f1569a48a89f3e3f4dc3a5c9d28bddd903bc76c
+  Files (sha256), read from the Hugging Face cache:
+    processor_config.json             bc0b230081b44e629dd5b9045b78495615c1831b4b9f4cffe97bd37e82a6156a
+  Model:     nvidia/parakeet-tdt-0.6b-v3 (CC-BY-4.0)
+  Revision:  541d1f99c6b0c3cd0b11a95167540bb8edefd82b
+  Files (sha256), read from the Hugging Face cache:
+    processor_config.json             8346a93a3b987fa1dec57a78f045cd0817d21786589a5a096b41a57a446fd1d7
+  Datasets from them: asr-frontend and asr-audio (tools/infer-ref/make_reference_asr.py),
+    in the reference environment (WSL aarch64, transformers 5.19.0 with
+    Qwen3ASRFeatureExtractor and ParakeetFeatureExtractor; librosa 1.0.1, soxr 1.2.0,
+    soundfile 0.14.0 with libsndfile 1.2.2, added to requirements.txt on 2026-12-07).
+    In src/infer/mormot.ai.infer.audio.pas the two log-mel front ends are written
+    anew from the feature extractors of transformers 5.19.0 (Apache-2.0, looked up
+    only) and checked against asr-frontend; the WAV decoder is checked against the
+    samples soundfile/libsndfile reads, the resampler (an own windowed sinc, no code
+    taken) against librosa.resample with soxr_hq - both in asr-audio. The generator
+    is deterministic: two runs give the same tensors.bin.
+  Dataset asr-qwen3 (same generator, target asr-qwen3) needs the whole checkpoint of
+    Qwen/Qwen3-ASR-0.6B-hf at the revision above; files (sha256):
+    config.json                       9eecf6f1b383e343889c2e6010e632590fa57d4bc678e151c7d6a160a0dfb04a
+    generation_config.json            9939fc9388b79bd70757f938b87381e817173d6a6158f5af6506c0b73e775c3c
+    model.safetensors                 d3f212dd20abecd315d830bc54ae3865e56ebfc3276484e57b771288ba27fd35
+    processor_config.json             bc0b230081b44e629dd5b9045b78495615c1831b4b9f4cffe97bd37e82a6156a
+    tokenizer.json                    fe1fad59be22a41ee293363fcf95fdedbc7c93f3b49270b1d2e18bd1399a7a05
+    tokenizer_config.json             945e980986de2ca7768f3326bfdbb4fbea3406f972b8ae0be233089f2b253c11
+    chat_template.jinja               f50e6b694fbf4a683206e37869990d68333fe95d285730f084c838a34b0d98c2
+    Made on the Mac (Darwin arm64, Python 3.12.16, torch 2.14.1, transformers 5.19.0,
+    CPU float32, eager attention, one thread) from the German clips of tests/data/asr
+    (de_short.wav dbf6e4a61ce5e3f1e2056193b386c5ce59364ab86fb31df5d2b2916e2a300e0a,
+    de_long.wav 9ce08dc3535b705a7b157f357e86defe229440b235c52bc46c0e28aece8359d0;
+    own recordings of the author, CC0 1.0 - see NOTICE).
+    Deterministic: two runs give the same tensors.bin. tests/test.infer.asr.pas reads
+    it; the decoder test needs the files above under vendor/models/Qwen3-ASR-0.6B-hf.
+    src/infer/mormot.ai.infer.model.qwen3asr.pas (the audio encoder and projector) is
+    written anew from transformers 5.19.0 modeling_qwen3_asr.py (Apache-2.0, looked
+    up only) and checked against asr-qwen3.
+  Dataset asr-qwen3-text (same generator, target asr-qwen3-text) needs only the
+    tokenizer and processor files of the revision above (config.json,
+    processor_config.json, tokenizer.json, tokenizer_config.json,
+    chat_template.jinja - sha256 as listed for asr-qwen3), no weights. Made on
+    the Mac in the same environment (transformers 5.19.0, tokenizers 0.23.3):
+    the language names of the processor, prompts with and without context and
+    forced language, decodings with skip_special_tokens (invalid UTF-8
+    included), parse_output on 34 raw outputs and the repetition fix on 19.
+    tensors.bin e46fa4d2cc6811aaecad547c161055c72bb50b9158ec48cb9990e6c78463c58a;
+    deterministic: two runs give the same file. src/infer/mormot.ai.infer.asr.qwen3.pas
+    is written anew from processing_qwen3_asr.py of transformers 5.19.0
+    (Apache-2.0, looked up only) and checked against it.
+  Dataset asr-qwen-asr (tools/infer-ref/oracle_qwen_asr.py) runs the qwen-asr
+    package 0.0.6 (PyPI, Apache-2.0) as an oracle, no model: its input gain
+    (float_range_normalize) on nine small cases, which InferAudioLimitPeak must
+    match bit for bit, and in the manifest how its split_audio_into_chunks cuts
+    tests/data/asr/de_long.wav (ours differs; docs/native-asr.md). Made on the
+    Mac in its own venv (Darwin arm64, Python 3.12.16, numpy 2.5.5, librosa
+    1.0.1, soundfile 0.14.0; full list tools/infer-ref/requirements-qwen-asr.txt).
+    tensors.bin f324dae6a81fd097bd8de256ccba81ee1bca27a6d261d06dded3c3712e08146f;
+    deterministic: two runs give the same file.
+
   Rule: a new revision, model or environment means regenerating every dataset and
         updating this section in the same commit.

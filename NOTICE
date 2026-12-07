@@ -99,6 +99,31 @@ Qwen3  (Alibaba Cloud, Qwen team)  (MODEL INTERFACE, NOT CODE)
   holds token ids, logits and states computed with the model, no weights.
   https://huggingface.co/Qwen/Qwen3-0.6B
 
+Qwen3-ASR  (Alibaba Cloud, Qwen team)  (MODEL INTERFACE, NOT CODE)
+  The audio encoder of mormot.ai.infer.model.qwen3asr is written anew after the
+  modeling code of transformers 5.19.0 (read, not copied). The checkpoint
+  Qwen/Qwen3-ASR-0.6B-hf (revision 7f1569a48a89f3e3f4dc3a5c9d28bddd903bc76c,
+  Apache-2.0) is read at runtime and not part of this repository
+  (vendor/models/, gitignored); its prompt markers (<|audio_start|>,
+  <|audio_pad|>, <|audio_end|>, <asr_text>) are reproduced because the model
+  only works with them. mormot.ai.infer.asr.qwen3 rebuilds the prompt of its
+  chat template, its 30 language names and the output parsing of the
+  transformers 5.19.0 processor (read, not copied; checked against
+  tests/data/infer-ref/asr-qwen3-text). tests/data/infer-ref/asr-qwen3 holds
+  token ids, features, encoder states and logits computed with it,
+  asr-qwen3-text ids and texts of its tokenizer and processor; no weights.
+  The input gain of mormot.ai.infer.audio gives the same values as
+  float_range_normalize of the qwen-asr package 0.0.6 (Apache-2.0; run as an
+  oracle, not copied); tests/data/infer-ref/asr-qwen-asr holds its outputs.
+  https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf
+
+Speech clips  (Sven Harazim)  (OWN RECORDINGS)
+  tests/data/asr/de_short.wav and de_long.wav (the author's own voice) and their
+  transcripts in tests/data/asr/transcripts.json are dedicated to the public
+  domain under CC0 1.0 Universal; so are the values derived from them in
+  tests/data/infer-ref/asr-qwen3.
+  https://creativecommons.org/publicdomain/zero/1.0/
+
 Qwen3-TTS reference data  (flydev-fr; model by Alibaba Cloud, Qwen team)  (ADOPTED TEST DATA)
   tests/data/infer-ref/qwen3-tts-lm and its generators tools/infer-ref/qwen3-tts/
   are taken unchanged from flydev-fr/mormot2-qwen-tts (commit 8f5a84692bb00c2829b7e910cad91e93c6175104).

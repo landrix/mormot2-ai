@@ -1,0 +1,394 @@
+{
+ "dataset": "asr-frontend",
+ "environment": {
+  "created_utc": "2026-12-07T06:37:01Z",
+  "platform": "Linux aarch64",
+  "python": "3.12.13",
+  "torch": "2.14.1+cpu",
+  "transformers": "5.19.0",
+  "tokenizers": "0.23.3",
+  "safetensors": "0.8.0",
+  "sentencepiece": "0.2.2",
+  "numpy": "2.5.4",
+  "device": "cpu",
+  "dtype": "float32",
+  "threads": 1,
+  "deterministic_algorithms": true,
+  "attn_implementation": "eager",
+  "mode": "eval (dropout off)",
+  "generator": "tools/infer-ref/make_reference_asr.py"
+ },
+ "models": [
+  {
+   "id": "Qwen/Qwen3-ASR-0.6B-hf",
+   "revision": "7f1569a48a89f3e3f4dc3a5c9d28bddd903bc76c",
+   "files": {
+    "processor_config.json": "bc0b230081b44e629dd5b9045b78495615c1831b4b9f4cffe97bd37e82a6156a"
+   }
+  },
+  {
+   "id": "nvidia/parakeet-tdt-0.6b-v3",
+   "revision": "541d1f99c6b0c3cd0b11a95167540bb8edefd82b",
+   "files": {
+    "processor_config.json": "8346a93a3b987fa1dec57a78f045cd0817d21786589a5a096b41a57a446fd1d7"
+   }
+  }
+ ],
+ "extractors": {
+  "qwen": {
+   "feature_size": 128,
+   "sampling_rate": 16000,
+   "padding_value": 0.0,
+   "padding_side": "right",
+   "return_attention_mask": true,
+   "feature_extractor_type": "Qwen3ASRFeatureExtractor",
+   "n_samples": 480000,
+   "nb_max_frames": 3000,
+   "n_fft": 400,
+   "hop_length": 160,
+   "min_length": 8000,
+   "chunk_length": 30,
+   "dither": 0.0,
+   "n_window": 50
+  },
+  "parakeet": {
+   "feature_size": 128,
+   "sampling_rate": 16000,
+   "padding_value": 0.0,
+   "padding_side": "right",
+   "return_attention_mask": true,
+   "feature_extractor_type": "ParakeetFeatureExtractor",
+   "hop_length": 160,
+   "n_fft": 512,
+   "win_length": 400,
+   "preemphasis": 0.97
+  }
+ },
+ "signal_seed": 20261207,
+ "cases": [
+  {
+   "name": "sine",
+   "samples": 16000,
+   "note": "440 Hz, amplitude 0.5, exactly 1 s",
+   "qwen_valid_frames": 100,
+   "qwen_frames": 100,
+   "parakeet_valid_frames": 100,
+   "parakeet_frames": 101,
+   "parakeet_sensitivity": 4.237829347701199e-06,
+   "parakeet_normalised_comparable": true
+  },
+  {
+   "name": "chirp",
+   "samples": 40037,
+   "note": "linear chirp 100 -> 7000 Hz, amplitude 0.8, 2.5 s + 37 samples",
+   "qwen_valid_frames": 250,
+   "qwen_frames": 300,
+   "parakeet_valid_frames": 250,
+   "parakeet_frames": 251,
+   "parakeet_sensitivity": 4.300385656618583e-06,
+   "parakeet_normalised_comparable": true
+  },
+  {
+   "name": "noise",
+   "samples": 11683,
+   "note": "white noise, std 0.1, 11683 samples (not a multiple of 160)",
+   "qwen_valid_frames": 73,
+   "qwen_frames": 100,
+   "parakeet_valid_frames": 73,
+   "parakeet_frames": 74,
+   "parakeet_sensitivity": 1.6239674302745584e-06,
+   "parakeet_normalised_comparable": true
+  },
+  {
+   "name": "short",
+   "samples": 4800,
+   "note": "0.3 s, a 1 kHz burst of 25 ms in silence (shorter than Qwen's minimum of 0.5 s)",
+   "qwen_valid_frames": 50,
+   "qwen_frames": 100,
+   "parakeet_valid_frames": 30,
+   "parakeet_frames": 31,
+   "parakeet_sensitivity": 8.548976918586631e-07,
+   "parakeet_normalised_comparable": true
+  },
+  {
+   "name": "silence",
+   "samples": 16000,
+   "note": "1 s of zeros",
+   "qwen_valid_frames": 100,
+   "qwen_frames": 100,
+   "parakeet_valid_frames": 100,
+   "parakeet_frames": 101,
+   "parakeet_sensitivity": 0.19831099962175355,
+   "parakeet_normalised_comparable": false
+  }
+ ],
+ "format": 1,
+ "blob": {
+  "file": "tensors.bin",
+  "bytes": 1518368,
+  "sha256": "2b6b800f977e5fb8f1ea0132afaa8a99bda5f8ab7251347b3b63bb19ee7ddb90",
+  "byte_order": "little",
+  "layout": "row-major (C order)"
+ },
+ "tensors": [
+  {
+   "name": "qwen/mel_filters",
+   "dtype": "f32",
+   "shape": [
+    201,
+    128
+   ],
+   "offset": 0,
+   "bytes": 102912,
+   "sha256": "a3bdc67fe03fb9464ae3dd00533bb422f7530fa6eaf5bdda4faf72c156aad17b",
+   "note": "[n_fft/2+1 = 201, 128]: Slaney scale and norm, 0..8000 Hz"
+  },
+  {
+   "name": "parakeet/mel_filters",
+   "dtype": "f32",
+   "shape": [
+    128,
+    257
+   ],
+   "offset": 102912,
+   "bytes": 131584,
+   "sha256": "bce5ec5f194a5913f6508cee5a85512e7bad2352db8fc28f5c6ff75af8b09137",
+   "note": "[128, n_fft/2+1 = 257]: librosa Slaney scale and norm, 0..8000 Hz"
+  },
+  {
+   "name": "sine/wav",
+   "dtype": "f32",
+   "shape": [
+    16000
+   ],
+   "offset": 234496,
+   "bytes": 64000,
+   "sha256": "3c75ac21d4a6ccf9194976cbfed124717155343c635280e51ef041ab4d230b1d",
+   "note": "440 Hz, amplitude 0.5, exactly 1 s"
+  },
+  {
+   "name": "sine/qwen/features",
+   "dtype": "f32",
+   "shape": [
+    128,
+    100
+   ],
+   "offset": 298496,
+   "bytes": 51200,
+   "sha256": "e32b65f375d5201fecc8f388b181574bdac8a24ce6f556239d0fe419e43c47a8",
+   "note": "[128, T padded to a multiple of 100]: log-mel after (x+4)/4, zero-padded"
+  },
+  {
+   "name": "sine/parakeet/features",
+   "dtype": "f32",
+   "shape": [
+    101,
+    128
+   ],
+   "offset": 349696,
+   "bytes": 51712,
+   "sha256": "79da8caf4b14ae3736b8e59a6da98966eac51cc3c2f6a437ed3f9cfcfd7d53bd",
+   "note": "[T, 128]: per-feature normalised log-mel, invalid frames zeroed"
+  },
+  {
+   "name": "sine/parakeet/logmel",
+   "dtype": "f32",
+   "shape": [
+    101,
+    128
+   ],
+   "offset": 401408,
+   "bytes": 51712,
+   "sha256": "502a8dfd4119b3248bd0cb9cba41e67a57444c9ae517678d87de925b3bb7bcd3",
+   "note": "[T, 128]: natural log of mel + 2^-24, before the normalisation"
+  },
+  {
+   "name": "chirp/wav",
+   "dtype": "f32",
+   "shape": [
+    40037
+   ],
+   "offset": 453120,
+   "bytes": 160148,
+   "sha256": "da1847bc9e15ac43535fa303a2c717a68377de0b66489c6850530c3267241f03",
+   "note": "linear chirp 100 -> 7000 Hz, amplitude 0.8, 2.5 s + 37 samples"
+  },
+  {
+   "name": "chirp/qwen/features",
+   "dtype": "f32",
+   "shape": [
+    128,
+    300
+   ],
+   "offset": 613268,
+   "bytes": 153600,
+   "sha256": "844354889e390c5febafa69f7edf3bded4d668a867caaaaafb2040e9bc0e243e",
+   "note": "[128, T padded to a multiple of 100]: log-mel after (x+4)/4, zero-padded"
+  },
+  {
+   "name": "chirp/parakeet/features",
+   "dtype": "f32",
+   "shape": [
+    251,
+    128
+   ],
+   "offset": 766868,
+   "bytes": 128512,
+   "sha256": "2865a50f29caece48e31c5d39da79d41ed77a1ef46b6fb5a1cf9f3296194deba",
+   "note": "[T, 128]: per-feature normalised log-mel, invalid frames zeroed"
+  },
+  {
+   "name": "chirp/parakeet/logmel",
+   "dtype": "f32",
+   "shape": [
+    251,
+    128
+   ],
+   "offset": 895380,
+   "bytes": 128512,
+   "sha256": "cbf60219437ca650201a50998867808a60ea0e8cdef5dcaa27ff55b584c08192",
+   "note": "[T, 128]: natural log of mel + 2^-24, before the normalisation"
+  },
+  {
+   "name": "noise/wav",
+   "dtype": "f32",
+   "shape": [
+    11683
+   ],
+   "offset": 1023892,
+   "bytes": 46732,
+   "sha256": "1fe3f6a0848e57316e50ee985582234631642d04ab61b310090b5b54e799b5b0",
+   "note": "white noise, std 0.1, 11683 samples (not a multiple of 160)"
+  },
+  {
+   "name": "noise/qwen/features",
+   "dtype": "f32",
+   "shape": [
+    128,
+    100
+   ],
+   "offset": 1070624,
+   "bytes": 51200,
+   "sha256": "c2ef239e3175503ceda1d1aa67c23782d1fa03fd1d011c316959a08b9f117977",
+   "note": "[128, T padded to a multiple of 100]: log-mel after (x+4)/4, zero-padded"
+  },
+  {
+   "name": "noise/parakeet/features",
+   "dtype": "f32",
+   "shape": [
+    74,
+    128
+   ],
+   "offset": 1121824,
+   "bytes": 37888,
+   "sha256": "5b2e48a4c9c30493c9e974de882fdb8eb5d7ddd8f740861600a8b92e5a29e9c4",
+   "note": "[T, 128]: per-feature normalised log-mel, invalid frames zeroed"
+  },
+  {
+   "name": "noise/parakeet/logmel",
+   "dtype": "f32",
+   "shape": [
+    74,
+    128
+   ],
+   "offset": 1159712,
+   "bytes": 37888,
+   "sha256": "579363fe1b7480eedcd7fdbfc0630753b56d107ebf42810b47588fce71969132",
+   "note": "[T, 128]: natural log of mel + 2^-24, before the normalisation"
+  },
+  {
+   "name": "short/wav",
+   "dtype": "f32",
+   "shape": [
+    4800
+   ],
+   "offset": 1197600,
+   "bytes": 19200,
+   "sha256": "244053d448e95f8068d2c024b4940b25476caf55ab554b407588c8c594447a12",
+   "note": "0.3 s, a 1 kHz burst of 25 ms in silence (shorter than Qwen's minimum of 0.5 s)"
+  },
+  {
+   "name": "short/qwen/features",
+   "dtype": "f32",
+   "shape": [
+    128,
+    100
+   ],
+   "offset": 1216800,
+   "bytes": 51200,
+   "sha256": "b523137395e77883eed4f66f4b68c8b27b1eb30d461b52e65f7ed0a7c2b94556",
+   "note": "[128, T padded to a multiple of 100]: log-mel after (x+4)/4, zero-padded"
+  },
+  {
+   "name": "short/parakeet/features",
+   "dtype": "f32",
+   "shape": [
+    31,
+    128
+   ],
+   "offset": 1268000,
+   "bytes": 15872,
+   "sha256": "5cae09ef5223bd6bd10870ac7b5eb5a18f6092608d1ce92b6aa28ad4c17befd0",
+   "note": "[T, 128]: per-feature normalised log-mel, invalid frames zeroed"
+  },
+  {
+   "name": "short/parakeet/logmel",
+   "dtype": "f32",
+   "shape": [
+    31,
+    128
+   ],
+   "offset": 1283872,
+   "bytes": 15872,
+   "sha256": "0daeb3dd95cab6ee7c6d8cea2d1fdd9b3f3cceb1aceea5a62cd80dcc1a4298ba",
+   "note": "[T, 128]: natural log of mel + 2^-24, before the normalisation"
+  },
+  {
+   "name": "silence/wav",
+   "dtype": "f32",
+   "shape": [
+    16000
+   ],
+   "offset": 1299744,
+   "bytes": 64000,
+   "sha256": "4f7988030a00d082fe445e00a2ac5dab502300ff1b80e8592dd569867b60ef74",
+   "note": "1 s of zeros"
+  },
+  {
+   "name": "silence/qwen/features",
+   "dtype": "f32",
+   "shape": [
+    128,
+    100
+   ],
+   "offset": 1363744,
+   "bytes": 51200,
+   "sha256": "466ca31d02bc4e62a769050a4c7f717e21dc1ffe477fbf6f43d98cf02d0ad622",
+   "note": "[128, T padded to a multiple of 100]: log-mel after (x+4)/4, zero-padded"
+  },
+  {
+   "name": "silence/parakeet/features",
+   "dtype": "f32",
+   "shape": [
+    101,
+    128
+   ],
+   "offset": 1414944,
+   "bytes": 51712,
+   "sha256": "48d70389c1b95459f194cb50977a35b38b07bd2547971473b1794c0a2d42061d",
+   "note": "[T, 128]: per-feature normalised log-mel, invalid frames zeroed"
+  },
+  {
+   "name": "silence/parakeet/logmel",
+   "dtype": "f32",
+   "shape": [
+    101,
+    128
+   ],
+   "offset": 1466656,
+   "bytes": 51712,
+   "sha256": "811ed3d77809559a7aab11f849ea6970f5b2a73e05ad0640cd202f5c56a7cab2",
+   "note": "[T, 128]: natural log of mel + 2^-24, before the normalisation"
+  }
+ ]
+}

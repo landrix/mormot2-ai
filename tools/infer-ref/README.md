@@ -421,3 +421,54 @@ Targets:
 Regenerate only when the model, the environment or the cases change. Then rewrite all
 datasets together, update `requirements.txt` and [UPSTREAM_BASE](../../UPSTREAM_BASE)
 and state in the commit what changed.
+
+## Speech recognition (docs/native-asr.md)
+
+`make_reference_asr.py` uses the same environment; for the Parakeet feature extractor it
+needs librosa (added to `requirements.txt` on 2026-12-07 with its dependencies, among
+them soxr and soundfile, which the `asr-audio` target uses as well). Only the
+`processor_config.json` of each pinned model revision is downloaded, never the weights:
+
+```bash
+~/.venvs/lai-infer-ref/bin/python tools/infer-ref/make_reference_asr.py asr-frontend asr-audio
+~/.venvs/lai-infer-ref/bin/python tools/infer-ref/make_reference_asr.py asr-frontend # one target
+```
+
+Targets: `asr-frontend` (the log-mel of Qwen3-ASR and of Parakeet TDT on synthetic
+signals, both filter banks) and `asr-audio` (WAV files in nine encodings, tones resampled
+by `librosa.resample`), both small enough for the laptop.
+
+`asr-qwen3` loads the whole Qwen3-ASR-0.6B checkpoint (1.56 GB in BF16, about 3.1 GB
+widened to float32)
+and runs on the Mac, in a venv with the same packages under `~/remote-toolchains/asr`
+(uv, Python 3.12; `~/.local` there is not writable):
+
+```bash
+cd <copy of tools/infer-ref and tests/data/asr>
+HF_HOME=~/remote-toolchains/asr/hf ~/remote-toolchains/asr/venv/bin/python tools/infer-ref/make_reference_asr.py asr-qwen3
+```
+
+It reads the clips of `tests/data/asr` (their sha256 go into the manifest) and writes
+`tests/data/infer-ref/asr-qwen3`; copy that folder back.
+
+`asr-qwen3-text` needs only the tokenizer and processor files of the same revision
+(no weights, no clips) and was made in the same Mac venv:
+
+```bash
+HF_HOME=~/remote-toolchains/asr/hf ~/remote-toolchains/asr/venv/bin/python tools/infer-ref/make_reference_asr.py asr-qwen3-text
+```
+
+It writes `tests/data/infer-ref/asr-qwen3-text` (language names, prompts, decodings,
+parsed outputs, repetition cases); copy that folder back.
+
+`asr-qwen-asr` runs the `qwen-asr` package 0.0.6 itself, which declares
+`transformers==4.57.6`, so it has its own venv on the Mac (packages:
+`requirements-qwen-asr.txt`, no model):
+
+```bash
+cd <copy of tools/infer-ref and tests/data/asr>
+~/remote-toolchains/asr/venv-qwenasr/bin/python -I -W ignore tools/infer-ref/oracle_qwen_asr.py
+```
+
+It asserts what `docs/native-asr.md` says about the package (gain rule, how it cuts the
+long clip) and writes `tests/data/infer-ref/asr-qwen-asr`; copy that folder back.

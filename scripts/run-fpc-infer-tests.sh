@@ -9,6 +9,8 @@ set -euo pipefail
 #
 #   run-fpc-infer-tests.sh            # build + run
 #   VERBOSE=1 run-fpc-infer-tests.sh  # show the full compiler/test log
+#   LAI_TESTS=TTestInferAudio run-fpc-infer-tests.sh  # only these test classes or
+#                                    # class.method names (comma-separated)
 #   LAI_INFER_GATE=1 run-fpc-infer-tests.sh  # + corpus gate BGE-M3 Q8 (nDCG@10,
 #                                    # scalar about 1 h; needs the lembed GGUF)
 #
@@ -86,9 +88,19 @@ if [ $rc -ne 0 ]; then
   exit $rc
 fi
 
+# without arguments the runner runs everything; --test restricts it (the
+# ${a[@]+...} form keeps an empty array legal under set -u on bash < 4.4)
+RUN_ARGS=()
+if [ -n "${LAI_TESTS:-}" ]; then
+  # one --test per name: the runner takes a single class or method per switch
+  IFS=, read -r -a LAI_TEST_NAMES <<< "$LAI_TESTS"
+  for t in "${LAI_TEST_NAMES[@]}"; do
+    if [ -n "$t" ]; then RUN_ARGS+=(--test "$t"); fi
+  done
+fi
 set +e
 LD_LIBRARY_PATH="$OUT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  "$OUT/$PROG" > "$TESTLOG" 2>&1
+  "$OUT/$PROG" ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} > "$TESTLOG" 2>&1
 run_rc=$?
 set -e
 
@@ -96,7 +108,9 @@ if [ "${VERBOSE:-0}" = "1" ]; then
   cat "$TESTLOG"
 fi
 
-if [ "$run_rc" -eq 0 ] && grep -qiE 'Failed +0|0 +failed|Assertion' "$TESTLOG"; then
+# PASS needs the runner's summary with no failure among more than zero
+# assertions: a --test filter that matches nothing must not pass
+if [ "$run_rc" -eq 0 ] && grep -qE 'failed for all test suits: +0 / [1-9]' "$TESTLOG"; then
   echo "PASS: $PROG (rc=0). (Log: $TESTLOG)"
   grep -iE 'Tests passed|Assertion|Failed' "$TESTLOG" | tail -3 || true
   exit 0
