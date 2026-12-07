@@ -64,8 +64,8 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr`.
   `qwen-asr` 0.0.6 getrennt in `~/remote-toolchains/asr/venv-qwenasr`,
   `tools/infer-ref/requirements-qwen-asr.txt`). Pegel bitgleich mit `qwen-asr`
   (`asr-qwen-asr`); dessen Teilung weicht ab (Stücke können länger als das Limit werden).
-- **Offen beim Nutzer:** eigene Teilungsregel behalten oder die von `qwen-asr` übernehmen
-  (`docs/native-asr.md`, offene Entscheidung 3; Vorschlag: behalten).
+- **Entschieden:** eigene Teilungsregel bleibt, die von `qwen-asr` wird nicht übernommen
+  (2026-12-07).
 - **Entschieden:** die beiden Aufnahmen (`tests/data/asr/`) sind die eigene Stimme des
   Nutzers, CC0 1.0 (2026-12-07, NOTICE).
 - **Offen beim Nutzer:** Live-Diktat (Streaming) erst nach A4/B3 entscheiden; Canary 1B v2 nach

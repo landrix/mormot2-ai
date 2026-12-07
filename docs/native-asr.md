@@ -89,9 +89,9 @@ shows them (the research notes on them are kept locally).
   the limit - with 8 s the long clip becomes 7.57 s, 10.08 s and a 0.1 s tail padded with
   zeros to 0.5 s (ours: 7.58 s, 5.70 s, 4.47 s); on noise with one silent gap a gap at
   11 s ends the first piece there, gaps at 14 s and 2.5 s are not reached. Which limit
-  the package passes when it transcribes was not run. Ours stays for now (our proposal, open decision 3): no piece is
-  longer than `PieceSeconds`, which bounds working memory and latency. How the package
-  joins the texts was not run.
+  the package passes when it transcribes was not run.
+  Ours stays (decided 2026-12-07): no piece is longer than `PieceSeconds`, which bounds
+  working memory and latency. How the package joins the texts was not run.
   Known limit: the last piece can be as short as half a window (0.1 s, padded to 0.5 s
   by the front end) when the quietest window lies at the very end; not seen to matter
   yet. Language names are matched with ASCII case folding only (our decision; the
@@ -310,13 +310,11 @@ this file, backlog, UPSTREAM_BASE/NOTICE with pinned revisions) before the commi
 
 1. Live dictation (streaming) — not in this plan; decide after A4/B3.
 2. Canary 1B v2 after phase B?
-3. Long audio: keep our splitting rule (hard limit per piece) or take the one of
-   `qwen-asr` (cut searched on both sides of the nominal one, pieces can be longer; see
-   "Long audio")? Our proposal: keep ours.
 
 Decided: the two recorded clips are the author's own voice, under CC0 1.0 (2026-12-07).
 Decided: `qwen-asr` 0.0.6 installed on the Mac in its own venv
 `~/remote-toolchains/asr/venv-qwenasr` as an oracle (2026-12-07).
+Decided: long audio keeps our splitting rule, not the one of `qwen-asr` (2026-12-07).
 
 ## Sources (fetched 2026-12-07)
 
