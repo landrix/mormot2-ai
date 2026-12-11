@@ -1,7 +1,7 @@
 # Backlog — native Inferenz und Umfeld
 
 Offene Themen, jedes so beschrieben, dass ein Agent ohne Vorwissen aus dieser Session
-loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-07.
+loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-11.
 
 Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md) unter
 „[Unreleased]“, bis zum Release; danach in der Datei des Release unter
@@ -313,14 +313,15 @@ Tencents AngelSpec).
   Modelle), Rücknahme auch für den rekurrenten Zustand der DeltaNet-Schichten (Qwen3.5/3.8:
   Zustand je angenommener Länge sichern), auf der GPU ein Graph für k Zeilen und eine
   Decode-Attention für 2-8 Zeilen (B22 2e deckt nur eine Zeile ab). Ein eigener Drafter wie DFly
-  oder MTP-Köpfe wären neue Bausteine und erst der zweite Schritt.
+  oder MTP-Köpfe wären neue Bausteine und erst der zweite Schritt. Für Qwen4-35B-A3B gibt es laut
+  Unsloth-Notes beides fertig (MTP-Kopf und DFlash2-Drafter), siehe B26.
 - *Nächster Schritt, falls es aufgegriffen wird:* erst messen, ob sich der klassische Weg lohnt -
   Annahmerate von Qwen3-0.6B gegen Qwen3-8B/27B auf typischen Gateway-Prompts (Deutsch,
   Tool-Calls) und Kosten eines Prüfdurchgangs von 4-8 Zeilen auf CUDA/Vulkan/CPU; dann Konzept
   mit Review. Bezug zum Gateway: spekulatives Decoding und Batching mehrerer Anfragen konkurrieren
   um dieselbe freie Rechenleistung.
 
-## B26 — Merkposten: Qwen 4 und OCRia-nano-1 (aufgenommen 2026-12-04)
+## B26 — Merkposten: Qwen 4 und OCRia-nano-1 (aufgenommen 2026-12-04, Nachträge 2026-12-10 und 2026-12-11)
 
 Kein Auftrag, nur vorgemerkt (Nutzerhinweis 2026-12-04). Die Angaben stammen aus einer
 Ankündigung und Pressetexten, nicht aus `config.json` oder Lizenzdatei, und sind vor jeder
@@ -333,15 +334,217 @@ Entscheidung zu prüfen.
   eigenen Community-Lizenz, Qwen3.5/3.6-35B-A3B dagegen unter Apache 2.0. Lizenz und Aufbau sind
   also offen. Ist es eine Weiterentwicklung von Qwen3.5/3.8 (Gated DeltaNet + MoE, D3/D7),
   reicht vielleicht wenig neuer Code.
+- *Nachtrag 2026-12-10, Qwen4-35B-A3B (Nutzerhinweis, Text aus einem Social-Media-Beitrag,
+  nichts davon geprüft):* Das erste offene Modell der Qwen-4-Familie soll am 2026-12-10
+  erschienen sein. Angaben des Beitrags:
+  - 35B Parameter gesamt, je Token rund 3B aktiv (die Ankündigung oben nannte 3,8B).
+  - Davon rund 20B in einer Nachschlagetabelle („Engram-Tabelle“): rund 10 Millionen gelernte
+    Wortpaare und -tripel, je Token werden nur wenige Zeilen gelesen, ohne Matrixrechnung. Die
+    Tabelle muss deshalb nicht auf die GPU und kann von der SSD gelesen werden.
+  - 4-Bit-Fassung von Unsloth: zusammen rund 22 GB, die Tabelle als eigene Datei mit rund
+    11,5 GB; eine GPU oder ein Mac mit 24 GB soll reichen. 4 Bit 95,0 % gegen 95,3 % bei voller
+    Genauigkeit (welche Messung, sagt der Beitrag nicht).
+  - Tempo: RTX 5090 rund 175 tok/s, mit MTP (Multi-Token-Prediction) rund 224; M5 Max rund 91,
+    mit MTP rund 118.
+  - Qualität: auf dem Niveau von Qwen3.8-Flash-Next, besser als Qwen3.8-27B; Terminal Bench
+    21,2 gegen 5,6 bei Qwen3.8-27B. Schwächer als größere Modelle bei FrontierCode und GPQA.
+  - *Neu für die Engine, falls die Angaben stimmen:* die Tabelle als eigener Baustein (zweite
+    Datei laden oder per mmap einblenden, N-Gramm-Schlüssel bilden, Zeilen nachschlagen und in
+    den Forward einspeisen; auf CUDA/Vulkan bleibt sie auf dem Host) und MTP-Köpfe (Bezug: B24,
+    dort als zweiter Schritt genannt). Unsere Zielrechner passen dazu: RTX 5090 und M5 Pro
+    mit 48 GB.
+- *Nachtrag 2026-12-11, Unsloth-Release-Notes v0.1.932-beta (6c8dd01) und v0.1.933-beta
+  (339a5c8) (Nutzerhinweis, eingefügter Text, nicht gegen die Quelle geprüft):* Die Notes
+  führen Qwen4-35B-A3B als lauffähiges Modell und nennen, was andere Engines dafür tun. Für
+  uns als Vergleich und Ideenliste brauchbar:
+  - *Dateien:* `UD-Q4_K_XL` ist ein geteiltes GGUF (mehrere Dateien); daneben gibt es
+    EXL3-Quants für ExLlamaV3. Beim 4-Bit-Laden werden, wenn Platz ist, nur die gerouteten
+    Experten quantisiert (Verlustabstand zu BF16 0,0065 statt 0,026).
+  - *Zwei Drafter:* ein MTP-Kopf im Modell und ein eigener DFlash2-Drafter für
+    Qwen4-35B-A3B (Block-Diffusion, vgl. DFlash/DFly in B24). MTP: 2 Tokens Entwurf als
+    Vorgabe, 3 nur bis 8K Kontext (auf AMD-APUs 3); der Drafter überspringt seltene Tokens
+    (rund 5 % schneller, genannt für Englisch und Code). DFlash2: braucht genau die Eingaben
+    aus dem Training (danach 12-35 % schneller), auf dem Mac 5 statt 2 Tokens Entwurf, unter
+    MLX werden Entwurfsbäume geprüft. Die Wahl MTP oder DFlash2 hängt dort davon ab, wie
+    viel des Modells in den Hauptspeicher ausweicht; passt der Drafter knapp nicht, wird der
+    Kontext gekürzt statt der Drafter abgeschaltet.
+  - *Gemeldetes Tempo:* RTX 5090 und Karten ab 32 GB 400-450 tok/s statt 250 (neue
+    fusionierte Decode-Kernel plus Entwurf); M3 Max unter MLX 96 tok/s ohne Entwurf, 129 mit
+    MTP, 165 mit DFlash2. Das liegt deutlich über den Zahlen des Beitrags vom 2026-12-10.
+  - *Sonstiges:* lange Prompts auf MoE-Modellen 1,4-2,7-fach schneller, wenn die GPU freien
+    Speicher hat; f16-KV-Cache bleibt, wenn er bei 131K Kontext passt (bei uns: F16-KV in
+    Vulkan und CUDA vorhanden).
+  - *Folge für die Einschätzung:* Der Nutzen von Qwen 4 hängt stark am Entwurfs-Decoding.
+    Ohne B24 (Prüfdurchgang über k Zeilen, Rücknahme des Zustands) bliebe die Engine beim
+    Tempo ohne Entwurf; B24 und Qwen 4 gehören deshalb zusammen bewertet.
+- *Geprüft gegen Hugging Face am 2026-12-11* (Model Card, `config.json` und Datei-API; die
+  beiden Nachträge oben bleiben als Wortlaut der ungeprüften Quellen stehen, maßgeblich ist
+  dieser Block):
+  - *Repos:* `Qwen/Qwen4-35B-A3B`, Revision `c93e56b88723044caa5fb44d752795e41f7a0cc8`, angelegt
+    2026-12-03 (veröffentlicht 2026-12-04, nicht 2026-12-10), zuletzt geändert 2026-12-08; dazu `Qwen/Qwen4-35B-A3B-FP8`.
+    Lizenz laut Tag und Card **Apache 2.0** (LICENSE-Datei vorhanden, Inhalt nicht gelesen).
+    GGUF: `unsloth/Qwen4-35B-A3B-GGUF`, Revision `3260a77d6f04ad2a5b227b1915b6a1d148140fad`,
+    GGUF-Architektur `qwen4exp`. Drafter: `RadixArk/Qwen4-35B-A3B-Dflash2` (Apache 2.0, 0,4B,
+    5 kausale GQA-Schichten, für SGLang; gemessene Annahmelänge 4,35 bei T=1, 4,66 greedy).
+  - *Parameter (Card):* „35B with 3B activated, plus 20B n-gram embedding and 2B MTP“; in BF16
+    rund 56,8B Werte in 33 Dateien. Die 20B Tabelle kommt also **zu** den 35B hinzu, nicht aus
+    ihnen. Card: „N-gram Embedding: 10,000,000 (bigrams/trigrams at layer 2)“. Den Namen
+    „Engram“ nutzt nur Unsloth, die Card sagt „n-gram embedding“.
+  - *Aufbau (`config.json`, `model_type` `qwen4_moe`):* 40 Schichten, hidden 2048, Muster
+    10 × (3 × Gated DeltaNet + 1 × „Qwen Sparse Attention“), jeweils mit MoE (256 Experten,
+    8 geroutet + 1 geteilt, Zwischengröße 512). Volle Attention: 16 Köpfe, 2 KV-Köpfe,
+    head_dim 256, partielles M-RoPE (Faktor 0,25, `mrope_section` [11, 11, 10]), dazu ein
+    Indexer (`indexer_budget` 2048, `indexer_compress_ratio` 4, 4 Köpfe zu 128). Linear
+    Attention: 16 Key-/32 Value-Köpfe zu 128, Conv-Kernel 4. N-Gramm-Tabelle:
+    `ngram_size` 3, `ngram_vocab_size_base` 10000000, `heads_per_ngram` 8,
+    `split_ngram_parts` 128, `ple_layer_ids` [2], `ple_embed_dim` 2048,
+    `ple_conv_kernel_size` 4. Weitere neue Schlüssel `hc_count` 4 und `hc_lowrank` 256
+    (Gated Residual, siehe den Block zu Unsloth und README). MTP: eine Schicht volle Attention
+    (`mtp_num_hidden_layers` 1, eigene `rope_theta` 1e7), MTP-Modul am 2026-12-07
+    aktualisiert. Kontext 1 048 576, Vokabular 248 320, Bildeingang (Vision-Encoder, 27
+    Schichten). Vieles davon ist gegenüber Qwen3.5/3.8 (D3/D7) neu: Sparse Attention mit
+    Indexer, die N-Gramm-Tabelle, die `hc_*`-Schicht, M-RoPE und MTP. „Wenig neuer Code“ (oben)
+    trifft also nicht zu.
+  - *Unsloth-GGUF:* Jede Quantisierung besteht aus zwei Dateien, die zweite hält nur die
+    Tabelle (`per_layer_token_embd.weight`, 128 × 160 003 584 = 20,5B Werte). `UD-Q4_K_XL`:
+    24,72 GB + 11,52 GB (Tabelle in IQ4_NL) = **rund 36,2 GB, nicht 22 GB**. Tabelle in Q5_1
+    15,4 GB, Q8_0 21,8 GB, BF16 41,0 GB. Die Unsloth-Card sagt, die Tabelle könne auf der SSD
+    bleiben; in llama.cpp per `--ple` (PRs 33626 und 31185) und `-ot per_layer_token_embd=CPU`
+    im RAM statt im VRAM. Ihre Rechnung: 3-Bit-GGUF mit 18 GB RAM. MTP und ein DFlash-Drafter
+    liegen als eigene GGUFs unter `MTP/` (MTP Q4_K 1,6 GB, DFlash Q4_K_M 0,24 GB).
+  - *Benchmarks:* Die Card zeigt die Zahlen nur als Bild. Im Eval-Block der Seite stehen
+    Community-Läufe: Terminal Bench 4.1 **21,2** (bestätigt), GPQA Diamond 86,9. Die
+    Vergleichstabelle steht als Text nur im Unsloth-Leitfaden (unten).
+- *Geprüft gegen den Unsloth-Leitfaden und das Qwen-README am 2026-12-11*
+  (https://unsloth.ai/docs/models/qwen4, Stand 2026-12-08; https://github.com/QwenLM/Qwen4,
+  README). Der Qwen-Blog (qwen.ai/blog?id=qwen4-35b-a3b) wird per JavaScript geladen und war
+  weder direkt noch über Umwege lesbar; nichts hier stammt aus ihm.
+  - *Erscheinungsdatum:* laut README und Unsloth 2026-12-04 (das HF-Repo wurde am 2026-12-03
+    angelegt).
+  - *Architektur (README, beschrieben bei Qwen3.8-Flash-Next als Vorschau derselben
+    Architektur):* Gated DeltaNet + „Qwen Sparse Attention“ (QSA); QSA wählt über einen
+    komprimierten, leichten Indexer den wichtigen Kontext in Mikroblöcken aus. „Gated
+    Residual“ verbreitert den Residualstrom auf 4 Zweige mit dynamischem Gate; das passt zu
+    `hc_count` 4, `hc_lowrank` 256 entspricht laut Card dem „Bottleneck Rank“. Die
+    N-Gramm-Tabelle schlägt über den lokalen Kontext nach und kann in den Host-Speicher
+    ausgelagert und per asynchronem Prefetch mit der Rechnung überlappt werden. Hashing,
+    Schlüsselbildung und Einspeisung im Einzelnen nennt keine gelesene Seite; dafür
+    bleiben der technische Bericht (`tech_report.pdf` im Qwen4-Repo, nicht gelesen) und der
+    Transformers-Code.
+  - *Tempo (Unsloth, `UD-Q4_K_XL`, greedy, ohne Thinking, llama.cpp):* RTX 5090 174,9 tok/s
+    (Code) ohne Entwurf, 224,0 mit MTP bei Tiefe 1; M5 Max (128 GB) 91,2, mit MTP 118,5.
+    **Die Zahlen des Beitrags vom 2026-12-10 stimmen also.** Unsloth empfiehlt Tiefe 2
+    (Annahmerate rund 0,89 bei Tiefe 1, 0,68 bei 2, 0,48-0,51 bei 3; Tiefe 3 und 4 langsamer);
+    rund 1,3-fach mit MTP; offizielles MTP-Update vom 2026-12-08 „15-20 % schneller“. MLX
+    4 Bit auf M5 Max ohne MTP rund 75 tok/s Decode. Die 400-450 tok/s und die M3-Max-Zahlen
+    aus den Release-Notes stehen dort nicht.
+  - *Genauigkeit:* „UD-Q4_K_XL scored 95.0% … compared with 95.3% for BF16“ (GSM8K, MATH-500,
+    CRUXEval-O, MMLU-Pro; 300 Fragen × 4). **Bestätigt.** Mittlere KLD `UD-Q4_K_XL` 0,0375;
+    Tabelle in Q8_0 senkt die KLD um rund 6 %, BF16 bringt darüber nichts mehr. Tool-Calling
+    (BFCL v3 AST) 0,863 gegen 0,870 bei Q8; RULER bis 128K 1,000.
+  - *Speicher:* Laut Unsloth reichen 21-25 GB (RAM + VRAM) für 4 Bit, die Tabelle bleibt dabei
+    auf der SSD (`--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`), Empfehlung
+    `UD-IQ4_XS` für 24-GB-GPU oder 24-GB-Mac; 3 Bit mit 18 GB. Die „rund 22 GB“ des Beitrags
+    sind also der Bedarf ohne Tabelle, nicht die Download-Größe (`UD-Q4_K_XL` 36,2 GB).
+    Zahlen zum Tempoverlust durch die SSD nennt die Seite nicht.
+  - *Vergleich („Official Qwen4 benchmarks“, Qwen4 / Qwen3.8-Flash-Next / Qwen3.8-27B):*
+    Terminal Bench 4.1 21,2 / 24,2 / 5,6; DeepSWE 61,8 / 58,7 / 42,2; FrontierCode-AA 16,1 /
+    27,1 / 14,9; GPQA 86,9 / 91,7 / 89,2. **Bestätigt** sind damit die 5,6 und die Schwäche bei
+    FrontierCode und GPQA. Aber „besser als Qwen3.8-27B“ gilt nicht überall: Bei GPQA liegt
+    Qwen3.8-27B vorn. Gegen den Qwen-Blog nicht abgeglichen.
+  - *Nicht gefunden:* „load_in_4bit quantisiert nur geroutete Experten“ mit Verlustabstand
+    0,0065 gegen 0,026 (aus den Release-Notes, betrifft Training) und Angaben zu Deutsch.
+    Unsloth misst die KLD auf Chinesisch, Japanisch, Französisch, Webtext und mehrsprachigem
+    Chat.
+- *Gelesen am 2026-12-11: technischer Bericht* `tech_report.pdf` aus github.com/QwenLM/Qwen4
+  („On the Design of Qwen3.8-Next Architecture“, Qwen Team, datiert 2026-08-26). Er beschreibt
+  Qwen3.8-Flash-Next (125B, 6B aktiv, 51B N-Gramm-Tabelle); laut README hat Qwen4 dieselbe
+  Architektur. Zu Qwen4-35B-A3B selbst stehen darin keine Zahlen; die QSA-Ablationen liefen
+  aber bei 35B-A3B. Für die Engine:
+  - *Gated DeltaNet (§2.1.1):* „Following Qwen3-Next“: Short Conv, SiLU, L2-Norm auf q/k,
+    Sigmoid-Ausgangsgate, zero-centered RMSNorm (auch in allen anderen RMSNorm-Schichten).
+    Das entspricht dem, was D3/D7 schon rechnen; im Einzelnen am Code zu prüfen. Volle
+    Attention mit RoPE.
+  - *QSA (§2.1.2):* Der Indexer ist MQA mit 4 Query-Köpfen und einem gemeinsamen Key-Kopf zu
+    je 128, partielles RoPE auf 64 der 128 Dimensionen. Keys werden in Blöcken zu r = 4
+    gemittelt (AvgPool, dann RMSNorm, erst danach RoPE mit der Startposition des Blocks).
+    Wertung: ReLU(q·k), über die Köpfe summiert, nur vollständige Blöcke (blockkausal). Je
+    Query werden die besten K/r = 512 Blöcke gewählt (K = 2048 Tokens), dazu immer die Tokens
+    des letzten, unvollständigen Blocks; die Kern-Attention rechnet nur über diese Tokens. Auch
+    das MTP-Modul nutzt QSA und übernimmt die Top-k-Auswahl über die Entwurfsschritte.
+    *Folgerung (eigene, nicht aus dem Bericht):* Bis 2048 Tokens Kontext werden alle Blöcke
+    gewählt, QSA ist dort also dichte Attention. Eine erste Portierung käme bis zu dieser Länge
+    ohne Indexer aus; ab 64K bringt QSA laut Bericht Tempo (bei 1M Prefill 7,6×, Decode 4,9×
+    auf Kernel-Ebene).
+  - *Gated Residual (§2.2):* 4 Residualzweige. Lesen: jeder Zweig bekommt eine eigene
+    RMSNorm mit eigenem Gain, aus allen Zweigen zusammen wird über einen Low-Rank-Flaschenhals
+    (Rang d/8 = 256, das ist `hc_lowrank`; SiLU dazwischen, Sigmoid-Gate) ein Gate je Zweig
+    und Kanal berechnet; der Blockeingang ist der Mittelwert der gegateten Zweige. Schreiben:
+    eine datenabhängige Skalargröße je Zweig (Sigmoid, skaliert), Ausgabe in alle Zweige. Je
+    Schicht ein eigenes GR für Attention und MLP; GR ersetzt die Pre-Norm. Kein Mischoperator
+    zwischen den Zweigen. Beim Decode zählt der Speicherverkehr des vierfachen Residuals; Qwen
+    hält ihn in FP8 und fasst Lesen und Schreiben zu je einem Kernel zusammen. Die genauen
+    Gleichungen (31)-(34) sind im extrahierten Text unvollständig; vor dem Bau gegen das PDF
+    oder den Transformers-Code lesen.
+  - *N-Gramm-Tabelle (§2.3):* eine einzige Schicht (Schicht 2, damit das Vorladen aus dem
+    Host-Speicher mit Schicht 0/1 überlappt). Kurze N-Gramme, die am aktuellen Token enden,
+    dienen als Schlüssel; die gefundenen Vektoren ergänzen die Darstellung des Tokens.
+    Adressierung deterministisch, daher Auslagerung und asynchrones Vorladen. Hashing,
+    Bedeutung von `heads_per_ngram` und `split_ngram_parts` sowie die Art der Verrechnung
+    beschreibt der Bericht **nicht**; dafür bleiben Transformers-Code und llama.cpp-PRs.
+  - *MTP:* mittlere angenommene Länge rund 4,07 bei vier Entwurfsschritten (Flash-Next).
+  - *Sprachen:* gemessen mit MGSM, MMMLU und INCLUDE; Deutsch wird nicht eigens genannt.
+    Benchmark-Tabellen nur für Basismodelle (Flash-Next gegen Qwen3.8-27B und 3.7-Plus);
+    Terminal Bench und FrontierCode kommen nicht vor.
+- *Offen nach der Prüfung vom 2026-12-11* (nicht geklärt, vor einer Entscheidung nachholen):
+  1. *Qwen-Blog* (qwen.ai/blog?id=qwen4-35b-a3b) nicht gelesen: Die Seite lädt ihren Text per
+     JavaScript, direkt und über r.jina.ai kam nur die Hülle. Mit einem echten Browser lesen.
+     Ebenso nicht gelesen: der Blog zu Qwen3.8-Flash-Next (qwen.ai/blog?id=qwen3.8-flash-next)
+     und die verlinkten Unsloth-Seiten (unsloth.ai/docs/models/mtp, Engram-Leitfaden).
+  2. *Lizenzen:* Den Inhalt der LICENSE-Datei im Qwen-Repo (Revision oben) nicht gelesen, nur
+     Tag und Card („Apache 2.0“). Ebenso nicht gelesen: die Lizenz von
+     `RadixArk/Qwen4-35B-A3B-Dflash2` (nur Tag) sowie `MTP/DFLASH_LICENSE` und
+     `MTP/DFLASH_NOTICE` im Unsloth-Repo.
+  3. *N-Gramm-Tabelle:* Hashing und Schlüsselbildung aus Bi- und Trigrammen; Bedeutung von
+     `heads_per_ngram` (8), `split_ngram_parts` (128),
+     `make_ngram_vocab_size_divisible_by` (512), `ple_embed_dim` (2048) und
+     `ple_conv_kernel_size` (4); wie die gefundenen Vektoren verrechnet werden (Summe,
+     Projektion, Faltung) und wo genau sie in Schicht 2 eingehen. Die Tabellenform im GGUF
+     (128 × 160 003 584) passt noch nicht erkennbar zu 10 Mio. Einträgen.
+  4. *Gated Residual:* Die Gleichungen (31)-(34) des Berichts sind im extrahierten Text
+     unvollständig (Aktivierungen, Faktor 2 und 1/n_r beim Schreiben). Aus dem PDF selbst oder
+     dem Transformers-Code lesen.
+  5. *MTP von Qwen4:* Aufbau des 2B-Moduls (`mtp.hybrid` true, eine Schicht volle Attention,
+     `mtp_use_dedicated_embeddings` false), was „trained with multi-steps“ genau heißt und was
+     das Update vom 2026-12-07 geändert hat.
+  6. *Bildeingang:* Vision-Encoder (27 Schichten) und M-RoPE (`mrope_section` [11, 11, 10],
+     interleaved) nicht untersucht; für reinen Text vielleicht verzichtbar, auch das
+     ungeklärt.
+  7. *Tabelle auf der SSD:* Wie viel Tempo das Lesen von der SSD kostet, nennt keine Quelle.
+     Widerspruch offen: Laut Engram-README hält `-ot per_layer_token_embd=CPU` die Tabelle im
+     RAM, laut Unsloth-Leitfaden liest sie zusammen mit `--load-mode mmap --lazy-mode on` bei
+     Bedarf von der SSD.
+  8. *Angaben ohne Beleg:* aus den Unsloth-Release-Notes 400-450 tok/s auf RTX 5090,
+     M3 Max 96/129/165 tok/s sowie „load_in_4bit quantisiert nur geroutete Experten“ mit
+     Verlustabstand 0,0065 gegen 0,026. Stehen weder auf Hugging Face noch im Leitfaden.
+  9. *Benchmarks:* Die Unsloth-Tabelle heißt „Official Qwen4 benchmarks“, ist aber nicht
+     gegen den Qwen-Blog oder das Bild `score.png` der Card abgeglichen.
+  10. *Deutsch und Tool-Calling:* Keine Quelle nennt Deutsch. Eigener Test gegen Qwen3.8-27B
+      steht aus; Unsloth nennt nur BFCL v3 (0,863 bei `UD-Q4_K_XL`).
+  11. *Gated DeltaNet:* Gleichheit mit unserer D3/D7-Schicht ist nur aus dem Bericht
+      („Following Qwen3-Next“) geschlossen, nicht am Code geprüft.
 - *OCRia-nano-1 (LlamaIndex):* kein Sprachmodell, sondern eine Pipeline aus mehreren kleinen
   Modellen (Text, Tabellenstruktur, Layout; zusammen rund 8M Parameter, von OCRia-1 mit 4B
   destilliert) für Dokumente auf der CPU. Gewichte unter einer geänderten Open-RAIL-M-Lizenz,
   laut Pressetexten mit Pflicht zur kommerziellen Lizenz ab einer Umsatzgrenze. Bezug zu
   Landrix: Belege und Scans (E-Rechnung, Lieferscheine). Für die Engine wären das neue
   Bausteine (Bildeingang, Erkenner, Layout), also ein eigenes Thema außerhalb von Phase D.
-- *Nächster Schritt, falls es aufgegriffen wird:* für Qwen 4 die gepinnte `config.json` und die
-  Lizenz holen, mit dem Stand von D7 vergleichen und Deutsch/Tool-Calling gegen Qwen3.8-27B
-  testen. Für OCRia-nano-1 erst die Lizenzdatei lesen, dann an echten Belegen messen, ob es
+- *Nächster Schritt, falls es aufgegriffen wird:* für Qwen 4 die LICENSE-Datei der oben
+  genannten Revision lesen, die genauen Rechenwege von N-Gramm-Tabelle (Hashing, Verrechnung),
+  Gated Residual (Gleichungen 31-34) und MTP aus dem Transformers-Code (`qwen4_moe`) und den
+  llama.cpp-PRs klären (QSA ist durch den technischen Bericht beschrieben),
+  Deutsch und Tool-Calling gegen Qwen3.8-27B testen (etwa mit llama.cpp und dem Unsloth-GGUF)
+  und erst dann den Aufwand schätzen. Für OCRia-nano-1 erst die Lizenzdatei lesen, dann an echten Belegen messen, ob es
   den Bedarf deckt. Danach entscheiden, ob nativ oder als externer Dienst.
 
 ## B27 — Gebundene JSON-Antworten, Fassung 2 (aufgenommen 2026-12-05, aus Punkt 10)
