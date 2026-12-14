@@ -21,6 +21,19 @@ the full reports of the inference engine are in
   `librosa.resample`, both log-mel front ends (Qwen3-ASR, Parakeet), the encoder and the
   text handling against transformers 5.19.0, the input gain against the `qwen-asr`
   package 0.0.6.
+- **Prefill on the matrix units of the GPU** (backlog B31, slice P1): `gemm8.comp` built
+  with `-DCOOPMAT` computes the Linear products of 16 rows or more on
+  `VK_KHR_cooperative_matrix` - tiles of 128 rows x 64 features, activations and dequantized
+  weights as half floats, summed in floats - for Q8_0, Q4_0, Q5_0, Q5_1, Q4_K and Q6_K
+  weights where `TInferVulkan.CoopMat` holds and the subgroups are 32 wide
+  (`TInferVulkanBackend.UseCoopMat`, on by default there); F32 and MXFP4 weights stay on
+  `gemm8.comp`. On the RTX 5090 Qwen3-0.6B Q8_0 pp512 rises from 16,220 to 23,700
+  tokens/s (llama.cpp b12977: 51,843); the logits of a 160-token prompt keep their cosine
+  against the CPU (0.99979 against 0.99979 without the units). `LinearMatchesReference`
+  checks the kernel against the reference (largest relative error 4.3e-4, bound 2e-3) and
+  which shapes ran on it (`CoopMatLinears`), `Qwen3GgufMatchesCpu` the real model; a wrong
+  layout of B and a wrong store of whole tiles fail them. Half floats end at 65504: larger
+  activations or weights become infinite on the units (see `UseCoopMat`).
 - **Matrix units of the GPU are detected** (backlog B31, slice P0):
   `TInferVulkan.CoopMat` is true when the device offers `VK_KHR_cooperative_matrix` with
   half floats, the Vulkan memory model, pipelines that require full subgroups and a

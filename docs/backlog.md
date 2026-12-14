@@ -81,7 +81,7 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
 
 | Szenario | mormot2-ai | llama.cpp | Verhältnis |
 |---|---|---|---|
-| pp512 | 16.270 | 51.843 | 0,31 |
+| pp512 | 16.270 (23.700 nach B31 P1) | 51.843 | 0,31 (0,46) |
 | tg128 @ d512 | 467 | 522 | 0,90 |
 | tg128 @ d0 | 461 (494 nach B32) | 563 | 0,82 (0,88) |
 
@@ -95,19 +95,26 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   Akkumulator F32) für den Prefill, mit dem heutigen `gemm8` als Rückfall, wo ein Treiber die
   Erweiterung nicht meldet. Für CUDA dasselbe über Tensor-Core-`mma` (Prefill dort heute
   etwa 90 % von Vulkan).
-- **Scheiben:** P0 Erkennung (erledigt 2026-12-14, siehe `CHANGELOG.md`): nur die RTX 5090
+- **Scheiben:** P0 Erkennung und P1 Kernel erledigt (2026-12-14, siehe `CHANGELOG.md`).
+  P0: nur die RTX 5090
   meldet die Erweiterung (15 Produkte, darunter f16·f16→f32 16x16x16); MoltenVK 1.4.2 auf
   dem M5 Pro, Adreno X1-85 und Lavapipe melden sie nicht - Kernel nur auf der RTX testbar.
   Pipelines mit Koop-Matrizen verlangen volle Subgruppen (`computeFullSubgroups`), und die Breite
   der Arbeitsgruppe muss ein Vielfaches von `SubgroupSize` sein (VUID-...-flags-02759): der
-  Test läuft nur bei 32; P1 muss andere Subgruppenbreiten über die Kachelform abdecken.
-  Offen: **P1** `gemm16c.comp` (Kachel aus Q8_0/Q4_K/Q6_K in F16 entpackt, Akkumulator F32,
-  F32-Gewichte bleiben auf `gemm8`), **P2** Kachelgrößen und Messung pp512 gegen llama.cpp,
-  **P3** CUDA über `mma`.
-- **Erst planen:** Welche Typen und Kachelgrößen die Treiber melden
-  (`vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR`), wie die Q8_0-Blöcke in die Kacheln
-  kommen (vorher entpacken oder im Kernel), welche Genauigkeit gegen die heutigen Kernel
-  gilt. Plan vor dem Bau dem Nutzer vorlegen.
+  Kernel läuft nur bei 32, andere Subgruppenbreiten bräuchten eine andere Kachelform.
+  P1: `gemm8.comp -DCOOPMAT`, pp512 mit `llm-bench` 16.220 → 23.700; Linear-Kernel im
+  Profil 24,0 von 30,2 ms → 14,1 von 20,4 ms GPU-Zeit (Attention 4,2 ms).
+- **Offen P2 (Tuning):** Gemessen auf der RTX (pp512, Qwen3-0.6B Q8_0), Subgruppen × K-Schritt
+  × Merkmale: 8×32×64 23.800, 4×32×64 21.200, 4×64×64 21.800, 8×64×64 22.500, 8×32×128
+  15.900, 4×32×128 13.400; zwei Zeilenblöcke je Subgruppe 17.800-18.700. Breitere Kacheln
+  lassen für 512 Zeilen zu wenige Arbeitsgruppen, mehr Arbeit je Invocation beim Bereitstellen
+  bremst - die Grenze ist das Laden, Entpacken und Umwandeln, nicht die Matrix-Einheiten.
+  Ansätze: Aktivierungen einmal je Linear nach F16 wandeln statt je Kachel, gepackte
+  Stores in den Shared Memory, Kachelform je Matrixgröße (große Modelle), Attention im
+  Prefill (4,2 ms); der f16-Bereich endet bei 65504 (größere Aktivierungen oder Gewichte
+  werden unendlich) - Zeilen mit einer Zweierpotenz skalieren. Ohne `[[unroll]]` fielen die Akkumulatoren in den lokalen Speicher
+  (halbe Geschwindigkeit). Große Modelle fehlen auf der RTX (neu laden).
+- **Offen P3:** CUDA über Tensor-Core-`mma`.
 - **Messen:** pp512 gegen llama.cpp auf der RTX (Bench-Ordner `D:\Temp\ai-infer\flybench`
   mit `llama-bench.exe` b12977 und der Modelldatei). Eine AMD-Karte haben wir nicht; flydev
   bietet Nachmessungen an.

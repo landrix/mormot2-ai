@@ -11,13 +11,58 @@
 //   the activations from global memory for each feature)
 // - needs nin to be a multiple of 32 (F32, Q8_0, Q5_0, Q4_0, Q5_1) / 256 (K-quants): the
 //   backend takes linear8.comp otherwise
+// - built with -DCOOPMAT (backlog B31 P1): a tile on the matrix units
+//   (TInferVulkan.CoopMat) - NSG subgroups of 32 (the backend checks the
+//   width), each RPS blocks of 16 rows against CN features as 16 x 16
+//   products summed in floats; per step of CK inputs the activations and the
+//   dequantized weights are staged as half floats, the next step's global
+//   loads issued before this step's products; a whole tile without a bias is
+//   stored straight from the matrix units, any other one block by block
+//   through shared memory; its pipeline requires full subgroups (SPIR-V 1.3)
+// - NSG, CK, CN and RPS must match GEMM_CM_* of the backend; on the RTX 5090
+//   (Qwen3-0.6B Q8_0, pp512) 8, 32, 64, 1 was the fastest of those measured -
+//   larger tiles leave too few work groups for 512 rows, more products per
+//   subgroup or longer steps stage more per invocation
 #version 450
 
+#ifdef COOPMAT
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#endif
+
+#ifdef COOPMAT
+// NSG subgroups of 32, each 16 rows of the tile; CK inputs per step
+#ifndef NSG
+#define NSG 8
+#endif
+#ifndef CK
+#define CK 32
+#endif
+#ifndef CN
+#define CN 64
+#endif
+#ifndef RPS
+#define RPS 1
+#endif
+#define TM (16 * NSG * RPS)
+#define TN CN
+#define NB (CN / 16)
+#define TK CK
+#define NINV (32 * NSG)
+#else
 #define TM 64
 #define TN 64
 #define TK 32
+#endif
 
+#ifdef COOPMAT
+layout(local_size_x = NINV) in;
+#else
 layout(local_size_x = 256) in;
+#endif
 
 layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
 layout(std430, binding = 1) readonly buffer BufX { vec4 x[]; };
@@ -32,9 +77,20 @@ layout(push_constant) uniform Push {
   uint biasOff; // the first bias of the matrix (slice D5d2: an expert's row)
 } p;
 
+#ifdef COOPMAT
+// [row or feature][k] in half floats, SK per row (80 bytes at CK = 32): a
+// multiple of 16 bytes as the loads of the matrix units want, each row 16
+// bytes further along the banks
+#define SK (TK + 8)
+shared float16_t xh[TM * SK];
+shared float16_t wh[TN * SK];
+// one summed 16 x 16 block per subgroup, for the bias and the bounds
+shared float ys[NSG * 256];
+#else
 // [k][4 rows or 4 features]: xs[k * 16 + j] holds rows 4j .. 4j + 3
 shared vec4 xs[TK * (TM / 4)];
 shared vec4 ws[TK * (TN / 4)];
+#endif
 
 uint byteAt(uint a)
 {
@@ -236,28 +292,174 @@ void weights8(uint rowBase, uint e, out float wv[8])
   }
 }
 
+uint rowBytesOf()
+{
+  if (p.dtype == 1u)
+    return p.nin * 4u;
+  else if (p.dtype == 2u)
+    return (p.nin >> 5) * 34u;
+  else if (p.dtype == 3u)
+    return (p.nin >> 8) * 144u;
+  else if (p.dtype == 5u)
+    return (p.nin >> 5) * 22u;
+  else if (p.dtype == 6u)
+    return (p.nin >> 5) * 17u;
+  else if (p.dtype == 7u)
+    return (p.nin >> 5) * 18u;
+  else if (p.dtype == 8u)
+    return (p.nin >> 5) * 24u;
+  return (p.nin >> 8) * 210u;
+}
+
+#ifdef COOPMAT
+
+// each invocation stages XC chunks of 16 activations and WC chunks of 8
+// weights per step
+#define XC (TM * TK / 16 / NINV)
+#define WC (TN * TK / 8 / NINV)
+#if (XC < 1) || (WC < 1) || (XC * 16 * NINV != TM * TK) || (WC * 8 * NINV != TN * TK)
+#error NSG, CK, CN, RPS: each invocation must stage whole chunks
+#endif
+
+vec4 xr[XC][4];
+float wr[WC][8];
+
+// the registers of step k0: global loads, issued before the products of the
+// step before them run
+void fetch(uint t, uint r0, uint o0, uint rowBytes, uint k0)
+{
+  [[unroll]] for (uint i = 0u; i < XC; i++)
+  {
+    uint c = t + i * NINV;
+    uint r = r0 + c / (TK / 16u);
+    uint lk = (c % (TK / 16u)) * 16u;
+    if ((r < p.rows) && (k0 < p.nin))
+    {
+      uint xi = (r * p.nin + k0 + lk) >> 2;
+      for (uint k = 0u; k < 4u; k++)
+        xr[i][k] = x[xi + k];
+    }
+    else
+      for (uint k = 0u; k < 4u; k++)
+        xr[i][k] = vec4(0.0);
+  }
+  [[unroll]] for (uint i = 0u; i < WC; i++)
+  {
+    uint c = t + i * NINV;
+    uint o = o0 + c / (TK / 8u);
+    uint lk = (c % (TK / 8u)) * 8u;
+    if ((o < p.nout) && (k0 < p.nin))
+      weights8(o * rowBytes, k0 + lk, wr[i]);
+    else
+      for (uint k = 0u; k < 8u; k++)
+        wr[i][k] = 0.0;
+  }
+}
+
+// the registers into shared memory, as half floats
+void stage(uint t)
+{
+  [[unroll]] for (uint i = 0u; i < XC; i++)
+  {
+    uint c = t + i * NINV;
+    uint d = (c / (TK / 16u)) * SK + (c % (TK / 16u)) * 16u;
+    for (uint k = 0u; k < 4u; k++)
+    {
+      xh[d + 4u * k] = float16_t(xr[i][k].x);
+      xh[d + 4u * k + 1u] = float16_t(xr[i][k].y);
+      xh[d + 4u * k + 2u] = float16_t(xr[i][k].z);
+      xh[d + 4u * k + 3u] = float16_t(xr[i][k].w);
+    }
+  }
+  [[unroll]] for (uint i = 0u; i < WC; i++)
+  {
+    uint c = t + i * NINV;
+    uint d = (c / (TK / 8u)) * SK + (c % (TK / 8u)) * 8u;
+    for (uint k = 0u; k < 8u; k++)
+      wh[d + k] = float16_t(wr[i][k]);
+  }
+}
+
 void main()
 {
   uint t = gl_LocalInvocationID.x;
   uint r0 = gl_WorkGroupID.y * TM;
   uint o0 = gl_WorkGroupID.x * TN;
-  uint rowBytes;
-  if (p.dtype == 1u)
-    rowBytes = p.nin * 4u;
-  else if (p.dtype == 2u)
-    rowBytes = (p.nin >> 5) * 34u;
-  else if (p.dtype == 3u)
-    rowBytes = (p.nin >> 8) * 144u;
-  else if (p.dtype == 5u)
-    rowBytes = (p.nin >> 5) * 22u;
-  else if (p.dtype == 6u)
-    rowBytes = (p.nin >> 5) * 17u;
-  else if (p.dtype == 7u)
-    rowBytes = (p.nin >> 5) * 18u;
-  else if (p.dtype == 8u)
-    rowBytes = (p.nin >> 5) * 24u;
-  else
-    rowBytes = (p.nin >> 8) * 210u;
+  uint rowBytes = rowBytesOf();
+  // RPS blocks of 16 rows of this subgroup, against the NB blocks of 16
+  // features: acc[i * NB + j]
+  uint sg = gl_SubgroupID;
+  uint sr = sg * 16u * RPS;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[RPS * NB];
+  [[unroll]] for (uint a = 0u; a < RPS * NB; a++)
+    acc[a] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  fetch(t, r0, o0, rowBytes, 0u);
+  for (uint k0 = 0u; k0 < p.nin; k0 += TK)
+  {
+    barrier(); // the previous step has read xh / wh
+    stage(t);
+    barrier();
+    // the next step's loads run while the matrix units sum this one
+    fetch(t, r0, o0, rowBytes, k0 + TK);
+    [[unroll]] for (uint kk = 0u; kk < TK; kk += 16u)
+    {
+      // A: rows of [row][k]; B (k x feature): [feature][k] is its
+      // column-major form
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[RPS];
+      [[unroll]] for (uint i = 0u; i < RPS; i++)
+        coopMatLoad(ma[i], xh, (sr + i * 16u) * SK + kk, SK,
+          gl_CooperativeMatrixLayoutRowMajor);
+      [[unroll]] for (uint j = 0u; j < NB; j++)
+      {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+        coopMatLoad(mb, wh, j * 16u * SK + kk, SK, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint i = 0u; i < RPS; i++)
+          acc[i * NB + j] = coopMatMulAdd(ma[i], mb, acc[i * NB + j]);
+      }
+    }
+  }
+  // a whole tile without a bias: straight from the matrix units - its rows
+  // 16-byte aligned, as their stores want (else through shared memory)
+  if ((p.hasBias == 0u) && ((p.nout & 3u) == 0u) && (r0 + TM <= p.rows) &&
+      (o0 + TN <= p.nout))
+  {
+    [[unroll]] for (uint a = 0u; a < RPS * NB; a++)
+      coopMatStore(acc[a], y, (r0 + sr + (a / NB) * 16u) * p.nout + o0 +
+        (a % NB) * 16u, p.nout, gl_CooperativeMatrixLayoutRowMajor);
+    return;
+  }
+  // else each block through the subgroup's 16 x 16 floats: the bias, the
+  // bounds
+  uint lane = gl_SubgroupInvocationID;
+  [[unroll]] for (uint a = 0u; a < RPS * NB; a++)
+  {
+    coopMatStore(acc[a], ys, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint i = lane; i < 256u; i += 32u)
+    {
+      uint r = r0 + sr + (a / NB) * 16u + (i >> 4);
+      uint o = o0 + (a % NB) * 16u + (i & 15u);
+      if ((r < p.rows) && (o < p.nout))
+      {
+        float b = 0.0;
+        if (p.hasBias != 0u)
+          b = bias[p.biasOff + o];
+        y[r * p.nout + o] = ys[sg * 256u + i] + b;
+      }
+    }
+    subgroupBarrier(); // read before the next block overwrites it
+  }
+}
+
+#else
+
+void main()
+{
+  uint t = gl_LocalInvocationID.x;
+  uint r0 = gl_WorkGroupID.y * TM;
+  uint o0 = gl_WorkGroupID.x * TN;
+  uint rowBytes = rowBytesOf();
   // staging: invocation t loads 8 consecutive inputs of row / feature t / 4
   uint ls = t >> 2;
   uint lk = (t & 3u) * 8u;
@@ -325,3 +527,5 @@ void main()
       }
   }
 }
+
+#endif

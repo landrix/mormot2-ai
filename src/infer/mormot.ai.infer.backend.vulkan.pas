@@ -51,13 +51,15 @@ type
   protected
     fVk: TInferVulkan;
     fLinear, fLinear8, fLinear8Sg, fGemm8: TInferVkPipeline;
+    // gemm8.comp on the matrix units (-DCOOPMAT, backlog B31)
+    fGemmCm: TInferVkPipeline;
     // linear8.comp for the experts chosen on the device (-DIDS), both builds
     fLinear8Ids, fLinear8IdsSg: TInferVkPipeline;
     // matvec8.comp with 1 or 2 features per 32 invocations, per LINEAR_DTYPE
     // (2 Q8_0, 3 Q4_K, 4 Q6_K, 5 Q5_0, 7 Q4_0, 8 Q5_1; none for 6 MXFP4),
     // plain and with subgroup reductions
     fMatvec, fMatvecSg: array[1..2, 2..8] of TInferVkPipeline;
-    fUseSubgroups, fUseMatvec, fUseGemm, fPlainLinear: boolean;
+    fUseSubgroups, fUseMatvec, fUseGemm, fUseCoopMat, fPlainLinear: boolean;
     fMatvecPairsFrom: PtrInt;
     fGpu: TLightLock;
     // the weight cache: parallel arrays, searched linearly (a model has a few
@@ -68,7 +70,7 @@ type
     fWeightBuffer: array of TInferVkBuffer;
     fWeightCount: PtrInt;
     fX, fY, fNoBias: TInferVkBuffer;
-    fGpuLinears: Int64;
+    fGpuLinears, fCoopMatLinears: Int64;
     fWeightEpoch: integer;
     fMaxLinearBytes: Int64;
     function Weight(aData: pointer; aType: TInferDType;
@@ -176,12 +178,23 @@ type
     /// many rows (prefill) through the tiled gemm8.comp instead of linear8.comp
     // - by default where the device runs work groups of 256 invocations
     property UseGemm: boolean read fUseGemm write fUseGemm;
+    /// many rows of COOPMAT_TYPES weights through gemm8.comp on the matrix
+    // units (backlog B31), together with UseGemm: activations and weights
+    // rounded to half floats, summed in floats - by default where
+    // TInferVulkan.CoopMat and the subgroups are 32 wide; F32 and MXFP4
+    // weights stay on gemm8.comp
+    // - half floats end at 65504: a larger activation or dequantized weight
+    // becomes infinite (and a product with it NaN), where gemm8.comp keeps it
+    property UseCoopMat: boolean read fUseCoopMat write fUseCoopMat;
     /// every Linear through the plain linear.comp (one feature per work group,
     // the weights dequantized one by one) - for tests only: by default
     // linear.comp runs only for F32 inputs that are no multiple of 8
     property PlainLinear: boolean read fPlainLinear write fPlainLinear;
     /// how many Linear calls ran on the device
     property GpuLinears: Int64 read fGpuLinears;
+    /// how many Linear dispatches were recorded for the matrix units
+    // (UseCoopMat) - for tests
+    property CoopMatLinears: Int64 read fCoopMatLinears;
     /// the bytes of a weight binding at most, below maxStorageBufferRange -
     // 0 (default): the device limit; for tests of LinearPart - change it,
     // then ClearWeights (a TQwen3Vulkan uploads in the new parts)
@@ -209,6 +222,22 @@ const
   /// the weight types matvec8.comp takes (backlog B8/B20; the 32-value
   // blocks Q4_0, Q5_0, Q5_1 since B2/B16 7b)
   MATVEC_TYPES = [idtQ8_0, idtQ4_0, idtQ5_0, idtQ5_1, idtQ4_K, idtQ6_K];
+  /// the weights gemm8.comp takes on the matrix units: not F32 (kept exact)
+  // nor MXFP4 (its subnormal scales are below the range of half floats)
+  COOPMAT_TYPES = MATVEC_TYPES;
+  /// gemm8.comp -DCOOPMAT as built by tools/vk/build-shaders.sh (its NSG,
+  // CK, CN, RPS): NSG subgroups of 32 per work group, each RPS blocks of 16
+  // rows against GEMM_CM_N features, GEMM_CM_K inputs per step - 128 rows x
+  // 64 features was the fastest tile measured on the RTX 5090 (backlog B31)
+  GEMM_CM_NSG = 8;
+  GEMM_CM_K = 32;
+  GEMM_CM_N = 64;
+  GEMM_CM_RPS = 1;
+  GEMM_CM_ROWS = 16 * GEMM_CM_NSG * GEMM_CM_RPS;
+  /// its shared memory: xh and wh in half floats, a 16 x 16 block of floats
+  // per subgroup
+  GEMM_CM_SHARED = 2 * (GEMM_CM_ROWS + GEMM_CM_N) * (GEMM_CM_K + 8) +
+    4 * 256 * GEMM_CM_NSG;
 
   /// from this many rows on a Linear runs the tiled gemm8.comp (UseGemm)
   GEMM_ROWS = 16;
@@ -279,6 +308,19 @@ begin
     fGemm8.Name := 'linear';
     fUseGemm := true;
   end;
+  // the matrix units: GEMM_CM_NSG subgroups of 32 per work group
+  if fVk.CoopMat and (fVk.SubgroupSize = 32) and
+     (fVk.SubgroupStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
+     (fVk.SubgroupOperations and VK_SUBGROUP_FEATURE_BASIC_BIT <> 0) and
+     (fVk.MaxInvocations >= 32 * GEMM_CM_NSG) and
+     (fVk.MaxGroupSizeX >= 32 * GEMM_CM_NSG) and
+     (fVk.MaxSharedMemory >= GEMM_CM_SHARED) then
+  begin
+    fGemmCm := TInferVkPipeline.Create(fVk, @SPV_GEMM8_CM, length(SPV_GEMM8_CM), 4,
+      SizeOf(TLinearPush), {fullsubgroups=}true);
+    fGemmCm.Name := 'linear';
+    fUseCoopMat := true;
+  end;
   if (fVk.ApiVersion >= VK_API_VERSION_1_1) and
      (fVk.SubgroupStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
      (fVk.SubgroupOperations and (VK_SUBGROUP_FEATURE_BASIC_BIT or
@@ -344,6 +386,7 @@ begin
     FreeAndNil(fY);
     FreeAndNil(fNoBias);
     FreeAndNil(fGemm8);
+    FreeAndNil(fGemmCm);
     for f := low(fMatvec) to high(fMatvec) do
       for i := low(fMatvec[f]) to high(fMatvec[f]) do
       begin
@@ -453,6 +496,18 @@ begin
       result := fMatvec[f, LINEAR_DTYPE[aType]];
     n := (aOut + 4 * f - 1) div (4 * f); // f features per 32 invocations
     aY := 1;
+  end
+  else if not fPlainLinear and fUseGemm and fUseCoopMat and (fGemmCm <> nil) and
+          (aType in COOPMAT_TYPES) and (aRows >= GEMM_ROWS) and
+          (aIn mod GEMM_CM_K = 0) and
+          ((aOut + GEMM_CM_N - 1) div GEMM_CM_N <= 65535) then
+  begin
+    // GEMM_CM_ROWS rows x GEMM_CM_N features on the matrix units
+    inc(fCoopMatLinears);
+    result := fGemmCm;
+    aX := (aOut + GEMM_CM_N - 1) div GEMM_CM_N;
+    aY := (aRows + GEMM_CM_ROWS - 1) div GEMM_CM_ROWS;
+    exit;
   end
   else if not fPlainLinear and fUseGemm and (fGemm8 <> nil) and (aRows >= GEMM_ROWS) and
           (aIn and 31 = 0) and

@@ -5460,6 +5460,48 @@ periods of the inputs (31 and 29) make a wrong row stride or swapped rows and co
 the result. Prefill is
 unchanged (pp512 16,214 tokens/s on the RTX); the kernel that uses the units is slice P1.
 
+**B31 P1, the prefill kernel (2026-12-14):** `gemm8.comp` built with `-DCOOPMAT`, same
+bindings, push constants and dequantization (`weights8`) as `gemm8.comp`.
+`TInferVulkanBackend.LinearShape` takes it for 16 rows or more of Q8_0, Q4_0, Q5_0, Q5_1, Q4_K
+and Q6_K weights (`COOPMAT_TYPES`) where `CoopMat` holds and the subgroups are 32 wide; F32
+stays exact on `gemm8.comp`, MXFP4 too (its subnormal scales are below the range of half
+floats). A work group of 8 subgroups computes 128 rows x 64 features: per step of 32 inputs
+every invocation converts its activations and dequantized weights to half floats in shared
+memory, then issues the next step's global loads before the 16 x 16 products of this one run,
+summed in floats. A whole tile without a bias is stored straight from the matrix units, any
+other block by block through shared memory (bias, bounds).
+
+| Qwen3-0.6B Q8_0, RTX 5090, Vulkan | pp512 tokens/s | linear in the profile |
+|---|---|---|
+| `gemm8.comp` | 16,220 | 24.0 ms of 30.2 |
+| on the matrix units | 23,700 | 14.1 ms of 20.4 |
+| llama.cpp b12977 | 51,843 | |
+
+Tiles measured (subgroups x inputs per step x features, pp512, single runs; repeated runs of
+one build differ by about 100 tokens/s): 8x32x64 23,800, 4x32x64
+21,200, 4x64x64 21,800, 8x64x64 22,500, 8x32x128 15,900, 4x32x128 13,400; two blocks of 16
+rows per subgroup 17,800-18,700. Wider tiles leave too few work groups for 512 rows, more work
+per invocation in the staging slows it: the limit is loading, dequantizing and converting, not
+the matrix units (backlog B31 P2). Every loop over the accumulators needs `[[unroll]]`: without
+it they went to local memory and the prefill ran at half the speed.
+
+Precision: `LinearMatchesReference` holds the units to 2e-3 relative error against the
+reference (largest 4.3e-4 over all shapes and types) and checks that exactly the eligible
+shapes ran on them (`CoopMatLinears`); the logits of a 160-token prompt of Qwen3-0.6B against
+the CPU keep their cosine (Q8_0 0.99979 / 0.99979 without the units, Q4_K_M 0.99918 / 0.99919,
+Q5_1 0.99982 / 0.99982). Tiny Gemma 4 and Qwen3.5 run on the units too, two of their checks
+were calibrated on float activations: the Gemma 4 test runs every variant without the units
+with all checks, then its quantized variants once more on the units, without the check of the
+decode steps against a prefill of the same tokens (2e-3, both in float activations; the decode
+steps follow a cache the prefill on the units wrote, up to 2.1e-2 on these random weights);
+the Qwen3.5 variant quantized to Q8_0 at load has a cosine bound of 0.99 for its prompt and
+decode logits against the CPU on the units (measured 0.9949; 0.995 without them; the Q8_0 GGUF
+keeps 0.98 either way). Both tests check that their prompt ran on the units (`CoopMatLinears`).
+
+Range: half floats end at 65504. An activation or a dequantized weight beyond that becomes
+infinite on the units (a product with it NaN), where `gemm8.comp` keeps it. Scaling the rows by a power of two would lift that limit (backlog B31
+P2).
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further

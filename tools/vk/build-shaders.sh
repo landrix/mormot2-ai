@@ -76,5 +76,10 @@ done
 # Vulkan memory model need SPIR-V 1.3 at least
 "$GLSLANG" -V --target-env vulkan1.1 -Os -o "$TMP/coopmat16.spv" coopmat16.comp > "$TMP/coopmat16.log" || { cat "$TMP/coopmat16.log"; exit 1; }
 ARGS+=("SPV_COOPMAT16=$TMP/coopmat16.spv")
+# gemm8.comp on the matrix units (backlog B31 P1), the same SPIR-V 1.3;
+# CM_FLAGS (e.g. '-DNSG=4 -DCK=64') tries other tiles - with GEMM_CM_* of
+# mormot.ai.infer.backend.vulkan.pas set to match
+"$GLSLANG" -V --target-env vulkan1.1 -Os -DCOOPMAT ${CM_FLAGS:-} -o "$TMP/gemm8_cm.spv" gemm8.comp > "$TMP/gemm8_cm.log" || { cat "$TMP/gemm8_cm.log"; exit 1; }
+ARGS+=("SPV_GEMM8_CM=$TMP/gemm8_cm.spv")
 python3 spv2pas.py "$OUT" "${ARGS[@]}"
 echo "written: $OUT (${#ARGS[@]} shaders)"

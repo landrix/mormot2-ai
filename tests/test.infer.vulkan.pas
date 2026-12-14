@@ -615,11 +615,14 @@ const
   // of rows and features; the last four not for the K-quants: whole blocks
   // of 32 but no multiple of 256 (Qwen2.5's 896), an odd number of blocks
   // (rows not 4-aligned for Q8_0, Q5_0 and Q4_0); one row of ten K-quant blocks
-  // (matvec8.comp: more units than invocations, an odd output count)
-  SHAPES: array[0..10, 0..2] of integer = (
+  // (matvec8.comp: more units than invocations, an odd output count); 130
+  // rows of 132 features without a bias: whole tiles of the matrix units
+  // stored straight from them (rows 16-byte aligned), the rest through
+  // shared memory (backlog B31; 70 x 130 has no aligned rows)
+  SHAPES: array[0..11, 0..2] of integer = (
     (1, 256, 1), (3, 512, 17), (37, 1024, 33), (5, 3072, 20), (1, 256, 70001),
     (70, 512, 130), (1, 32, 3), (3, 96, 17), (1, 896, 65), (20, 896, 33),
-    (1, 2560, 37));
+    (1, 2560, 37), (130, 256, 132));
   TYPES: array[0..7] of TInferDType = (idtF32, idtQ8_0, idtQ4_K, idtQ6_K,
     idtQ5_0, idtMXFP4, idtQ4_0, idtQ5_1);
 var
@@ -633,14 +636,22 @@ var
   b: PSingleArray;
   e: double;
   calls: Int64;
-  matvec, gemm: boolean;
-  pairs: PtrInt;
+  matvec, gemm, coop: boolean;
+  pairs, last: PtrInt;
+  tol, worst: double;
+  units: Int64;
 begin
   if not HasDevice then
     exit;
   gpu := TInferVulkanBackend.Create;
   ref := TInferCpuBackend.Create;
   try
+    // round 7: gemm8.comp on the matrix units (backlog B31), where the device
+    // has them - half-float inputs, so 2e-3 for its weights (COOPMAT_TYPES)
+    coop := gpu.UseCoopMat;
+    last := 6 + ord(coop);
+    worst := 0;
+    AddConsole('Vulkan matrix units for gemm8.comp: %', [coop]);
     // both builds of linear8.comp where the device has subgroups
     if gpu.SubgroupLinear then
       AddConsole('Vulkan subgroups: % invocations', [gpu.Vulkan.SubgroupSize])
@@ -653,12 +664,13 @@ begin
     matvec := gpu.UseMatvec;
     gemm := gpu.UseGemm;
     pairs := gpu.MatvecPairsFrom;
-    for s := ord(not gpu.SubgroupLinear) * 3 to 6 do
+    for s := ord(not gpu.SubgroupLinear) * 3 to last do
     begin
+      gpu.UseCoopMat := s = 7;
       gpu.PlainLinear := s = 6;
       gpu.UseSubgroups := s < 3;
       gpu.UseMatvec := s mod 3 <> 0;
-      gpu.UseGemm := s mod 3 = 0;
+      gpu.UseGemm := (s mod 3 = 0) or (s = 7);
       if s mod 3 = 2 then
         gpu.MatvecPairsFrom := 0
       else
@@ -726,12 +738,31 @@ begin
           SetLength(y2, rows * nout);
           ref.Linear(pointer(x), rows, nin, InferWeight(pointer(wd), idtF32), nout,
             b, pointer(y1));
+          // the cache knows a matrix by address, type and size: a new array
+          // of a former size may get a former address (130 x 256 x 132 and
+          // 37 x 1024 x 33 are as large in F32)
+          gpu.ClearWeights;
           calls := gpu.GpuLinears;
+          units := gpu.CoopMatLinears;
           gpu.Linear(pointer(x), rows, nin, InferWeight(data, kind), nout, b,
             pointer(y2));
           CheckUtf8(gpu.GpuLinears = calls + 1, '% on the device', [INFER_DTYPE_NAME[kind]]);
           e := RelError(pointer(y2), pointer(y1), rows * nout);
-          CheckUtf8(e <= 1e-5, '% % x % x % (kernels %): relative error %',
+          tol := 1e-5;
+          if (s = 7) and (rows >= 16) and (kind in [idtQ8_0, idtQ4_0, idtQ5_0,
+             idtQ5_1, idtQ4_K, idtQ6_K]) then
+          begin
+            // these on the matrix units, nothing else
+            CheckUtf8(gpu.CoopMatLinears > units, '% % x % x % on the matrix units',
+              [INFER_DTYPE_NAME[kind], rows, nin, nout]);
+            tol := 2e-3;
+            if e > worst then
+              worst := e;
+          end
+          else
+            CheckUtf8(gpu.CoopMatLinears = units, '% % x % x % (kernels %) not on ' +
+              'the matrix units', [INFER_DTYPE_NAME[kind], rows, nin, nout, s]);
+          CheckUtf8(e <= tol, '% % x % x % (kernels %): relative error %',
             [INFER_DTYPE_NAME[kind], rows, nin, nout, s, e]);
           // again, from the weight cache: the same bits
           SetLength(y3, rows * nout);
@@ -746,6 +777,9 @@ begin
     gpu.PlainLinear := false;
     gpu.UseMatvec := matvec;
     gpu.UseGemm := gemm;
+    if coop then
+      AddConsole('matrix units: largest relative error %', [worst]);
+    gpu.UseCoopMat := false; // the MXFP4 edges below: gemm8.comp
     gpu.MatvecPairsFrom := pairs;
     // MXFP4 with the exponents 0 and 1: the scale is subnormal (Vulkan may
     // flush it), the weights 4 * 2^-128 and 2 * 2^-127 are not - times
@@ -816,6 +850,7 @@ begin
   try
     vk := gpu.Vulkan;
     gpu.UseMatvec := true; // one row of Q8_0 / Q6_K: matvec8.comp
+    gpu.UseCoopMat := false; // 20 rows: gemm8.comp, exact to 1e-5
     for t := 0 to high(TYPES) do
     begin
       kind := TYPES[t];
@@ -1194,8 +1229,10 @@ var
   c2: TQwen3VkContext;
   l1, l2: TSingleDynArray;
   cmp: TInferCompare;
-  worst: double;
+  worst, cf: double;
   id: integer;
+  seq: TIntegerDynArray;
+  units: Int64;
 begin
   if not HasDevice then
     exit;
@@ -1270,6 +1307,39 @@ begin
         vk.UseDecodeAttention]);
       CheckUtf8(worst >= 0.99, '% logits cosine %', [FILES[f], worst]);
       CheckUtf8(agree >= STEPS - 2, '% argmax agrees % of %', [FILES[f], agree, STEPS]);
+      if gpu.UseCoopMat then
+      begin
+        // backlog B31: a prompt of 160 rows - the prompt repeated - through
+        // gemm8.comp on the matrix units (12 rows stay below GEMM_ROWS; a
+        // whole tile of 128 rows, then a partial one), the last row against
+        // the CPU, and the same without the units
+        SetLength(seq, 160);
+        for i := 0 to high(seq) do
+          seq[i] := PROMPT[i mod length(PROMPT)];
+        FreeAndNil(c1);
+        FreeAndNil(c2);
+        c1 := model.NewContext;
+        model.Forward(c1, pointer(seq), length(seq), pointer(l1));
+        c2 := vk.NewContext;
+        units := gpu.CoopMatLinears;
+        vk.Forward(c2, pointer(seq), length(seq), pointer(l2));
+        CheckUtf8(gpu.CoopMatLinears > units, '% prompt on the matrix units',
+          [FILES[f]]);
+        cmp := InferCompare(pointer(l2), pointer(l1), v, 0.05, 0.02);
+        gpu.UseCoopMat := false;
+        try
+          FreeAndNil(c2);
+          c2 := vk.NewContext;
+          vk.Forward(c2, pointer(seq), length(seq), pointer(l2));
+        finally
+          gpu.UseCoopMat := true;
+        end;
+        cf := InferCompare(pointer(l2), pointer(l1), v, 0.05, 0.02).Cosine;
+        AddConsole('% prompt of 160 on the matrix units: logits cosine % (gemm8 %)',
+          [FILES[f], cmp.Cosine, cf]);
+        CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= 0.99),
+          '% on the matrix units: %', [FILES[f], InferCompareText(cmp)]);
+      end;
     finally
       c2.Free;
       c1.Free;
@@ -3335,6 +3405,7 @@ var
   id: integer;
   quant: boolean;
   qcos: double;
+  units: Int64;
 begin
   if not HasDevice then
     exit;
@@ -3408,7 +3479,11 @@ begin
         // measured 2026-11-11 (lavapipe) decode cosine 0.985 .. 0.994
         qcos := 0.995;
         if k = 6 then
-          qcos := 0.98;
+          qcos := 0.98
+        else if gpu.UseCoopMat then
+          // the prompt on the matrix units (backlog B31): half-float
+          // activations, measured 2026-12-14 down to 0.9949 (RTX 5090)
+          qcos := 0.99;
         dev := TQwen3Vulkan.Create(model, gpu);
         dev.KvF16 := k in [1, 4];
         c1 := model.NewContext;
@@ -3417,7 +3492,12 @@ begin
         SetLength(l2, PROMPT * v);
         SetLength(l3, v);
         model.Forward(c1, pointer(ids), PROMPT, pointer(l1), true);
+        units := gpu.CoopMatLinears;
         dev.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
+        // the bound of 0.99 above holds the prompt on the units: it ran there
+        if (k = 2) and gpu.UseCoopMat then
+          CheckUtf8(gpu.CoopMatLinears > units, 'Qwen3.5 % prompt on the matrix units',
+            [k]);
         if quant then
         begin
           cmp := InferCompare(pointer(l2), pointer(l1), PROMPT * v, 0.5, 0.5);
@@ -5002,6 +5082,10 @@ var
   l4, steps, pre: TSingleDynArray;
   seq: TIntegerDynArray;
   cd, cc: double;
+  coop: boolean;
+  pass: PtrInt;
+  name: RawUtf8;
+  units: Int64;
 begin
   if not HasDevice then
     exit;
@@ -5012,7 +5096,13 @@ begin
   // the cache of an earlier one (the last 3 of 8: sliding ones on layer 3,
   // the full one on 4 - ple-k: other sources), twice as wide feed-forward
   // blocks in those (ple); P = 8 (ple) and 32 (ple32, also quantized)
-  for k := 0 to high(NAMES) do
+  // two passes: first without the matrix units of the GPU (backlog B31) with
+  // every check, then the quantized variants once more on them (activations
+  // as half floats) - without the check of a decode step against a prefill,
+  // which holds both to float activations (DTOL; a prefill on the units
+  // measured up to 2.1e-2 there on these random weights)
+  for pass := 0 to 1 do
+  for k := ord(pass = 1) * 5 to high(NAMES) do
   begin
     gpu := TInferVulkanBackend.Create;
     ref := TInferCpuFastBackend.Create;
@@ -5023,6 +5113,13 @@ begin
     c3 := nil;
     c4 := nil;
     try
+      coop := gpu.UseCoopMat and (pass = 1);
+      if (pass = 1) and not coop then
+        continue;
+      gpu.UseCoopMat := coop;
+      name := NAMES[k];
+      if coop then
+        name := name + ' on the matrix units';
       case k of
         0, 1:
           model := NewDecoderModel(MakePath([dir, 'ple']), ref);
@@ -5046,7 +5143,7 @@ begin
       end;
       CheckUtf8((model.Config.PerLayerInput > 0) and
         (model.Config.Spec[model.Config.Layers - 1].KvShare > 0),
-        '% per-layer inputs and shared layers', [NAMES[k]]);
+        '% per-layer inputs and shared layers', [name]);
       v := model.Config.VocabSize;
       SetLength(ids, PROMPT);
       seed := 61 + k;
@@ -5070,16 +5167,19 @@ begin
       SetLength(l2, PROMPT * v);
       SetLength(l3, v);
       model.Forward(c1, pointer(ids), PROMPT, pointer(l1), true);
+      units := gpu.CoopMatLinears;
       dev.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
+      CheckUtf8((gpu.CoopMatLinears > units) = coop, 'Gemma 4 % prompt on the ' +
+        'matrix units: %', [name, coop]);
       if quant then
       begin
         cmp := InferCompare(pointer(l2), pointer(l1), PROMPT * v, 0.5, 0.5);
-        AddConsole(FormatString('Gemma 4 % prompt: %', [NAMES[k], InferCompareText(cmp)]));
+        AddConsole(FormatString('Gemma 4 % prompt: %', [name, InferCompareText(cmp)]));
         CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= QCOS[false]),
-          'Gemma 4 % prompt logits: %', [NAMES[k], InferCompareText(cmp)]);
+          'Gemma 4 % prompt logits: %', [name, InferCompareText(cmp)]);
         // the size too (a cosine misses a factor; measured within 0.3 %)
         CheckUtf8(Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.02,
-          'Gemma 4 % prompt logits: norm % against %', [NAMES[k], cmp.NormActual,
+          'Gemma 4 % prompt logits: norm % against %', [name, cmp.NormActual,
           cmp.NormReference]);
         // the rows on both sides of the chunk border, each on its own
         for i := 255 to 256 do
@@ -5087,7 +5187,7 @@ begin
           cmp := InferCompare(@l2[i * v], @l1[i * v], v, 0.5, 0.5);
           CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= QCOS[true]) and
             (Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.1),
-            'Gemma 4 % prompt row %: %', [NAMES[k], i, InferCompareText(cmp)]);
+            'Gemma 4 % prompt row %: %', [name, i, InferCompareText(cmp)]);
         end;
         // against the F32 model on the CPU: the device (float activations) no
         // farther than the CPU (Q8_0 activations) - measured Q8_0 0.959 and
@@ -5104,13 +5204,13 @@ begin
         cd := InferCompare(pointer(l2), pointer(l4), PROMPT * v, 0.5, 0.5).Cosine;
         cc := InferCompare(pointer(l1), pointer(l4), PROMPT * v, 0.5, 0.5).Cosine;
         CheckUtf8(cd >= cc - 0.01, 'Gemma 4 % against F32: device % CPU %',
-          [NAMES[k], cd, cc]);
+          [name, cd, cc]);
       end
       else
       begin
         e := RelError(pointer(l2), pointer(l1), PROMPT * v);
         CheckUtf8(e <= TOL[dev.KvF16], 'Gemma 4 % prompt logits: relative error %',
-          [NAMES[k], e]);
+          [name, e]);
       end;
       // decoding: one batch per token (c2) against the same after the same
       // prompt in another context (c4)
@@ -5128,7 +5228,7 @@ begin
         dev.Forward(c4, @id, 1, pointer(l3));
         dev.Forward(c2, @id, 1, pointer(l2));
         CheckUtf8(CompareMem(pointer(l2), pointer(l3), v * 4),
-          'Gemma 4 % decode step %: the bits of another context', [NAMES[k], i]);
+          'Gemma 4 % decode step %: the bits of another context', [name, i]);
         SetLength(steps, 6 * v);
         MoveFast(l2[0], steps[i * v], v * 4);
         if quant then
@@ -5137,37 +5237,40 @@ begin
           // and its size (a cosine misses a factor): measured within 4 %
           CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= DCOS) and
             (Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.2),
-            'Gemma 4 % decode step %: %', [NAMES[k], i, InferCompareText(cmp)]);
+            'Gemma 4 % decode step %: %', [name, i, InferCompareText(cmp)]);
         end
         else
         begin
           e := RelError(pointer(l2), pointer(l1), v);
           CheckUtf8(e <= STEPTOL[dev.KvF16], 'Gemma 4 % decode step %: relative error %',
-            [NAMES[k], i, e]);
+            [name, i, e]);
         end;
       end;
       // the cache of the device in the format asked for
       CheckUtf8(c2.KvF16 = (k = 1), 'Gemma 4 % cache of half floats: %',
-        [NAMES[k], c2.KvF16]);
+        [name, c2.KvF16]);
       // the same 321 tokens as one prefill in another context of the device,
       // whose cache grew before (330 other tokens, then Reset): it copies no
       // rows - its last 6 rows those of the decode steps, row by row
-      SetLength(seq, 321);
-      MoveFast(ids[0], seq[0], PROMPT * SizeOf(integer));
-      MoveFast(ids[200], seq[PROMPT], 15 * SizeOf(integer));
-      MoveFast(ids[0], seq[PROMPT + 15], 6 * SizeOf(integer));
-      SetLength(pre, 321 * v);
-      c3 := dev.NewContext;
-      dev.Forward(c3, pointer(ids), PROMPT, nil);
-      dev.Forward(c3, @ids[100], 30, nil);
-      c3.Reset;
-      dev.Forward(c3, pointer(seq), 321, pointer(pre), true);
-      FreeAndNil(c3);
-      for i := 0 to 5 do
+      if not coop then
       begin
-        e := RelError(@pre[(315 + i) * v], @steps[i * v], v);
-        CheckUtf8(e <= DTOL, 'Gemma 4 % decode step % against a prefill: relative ' +
-          'error %', [NAMES[k], i, e]);
+        SetLength(seq, 321);
+        MoveFast(ids[0], seq[0], PROMPT * SizeOf(integer));
+        MoveFast(ids[200], seq[PROMPT], 15 * SizeOf(integer));
+        MoveFast(ids[0], seq[PROMPT + 15], 6 * SizeOf(integer));
+        SetLength(pre, 321 * v);
+        c3 := dev.NewContext;
+        dev.Forward(c3, pointer(ids), PROMPT, nil);
+        dev.Forward(c3, @ids[100], 30, nil);
+        c3.Reset;
+        dev.Forward(c3, pointer(seq), 321, pointer(pre), true);
+        FreeAndNil(c3);
+        for i := 0 to 5 do
+        begin
+          e := RelError(@pre[(315 + i) * v], @steps[i * v], v);
+          CheckUtf8(e <= DTOL, 'Gemma 4 % decode step % against a prefill: ' +
+            'relative error %', [name, i, e]);
+        end;
       end;
       // back to 3 tokens, far behind the window of 5: the device keeps every
       // row (the shared layers read those of their source), the CPU computes
@@ -5184,13 +5287,13 @@ begin
         cmp := InferCompare(pointer(l2), pointer(l1), 20 * v, 0.5, 0.5);
         CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= QCOS[false]) and
           (Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.05),
-          'Gemma 4 % branch at 3: %', [NAMES[k], InferCompareText(cmp)]);
+          'Gemma 4 % branch at 3: %', [name, InferCompareText(cmp)]);
       end
       else
       begin
         e := RelError(pointer(l2), pointer(l1), 20 * v);
         CheckUtf8(e <= TOL[dev.KvF16], 'Gemma 4 % branch at 3: relative error %',
-          [NAMES[k], e]);
+          [name, e]);
       end;
     finally
       c4.Free;
