@@ -1140,7 +1140,8 @@ Delphi 13 (Win64) and Delphi 7 (Win32). Source versions in `UPSTREAM_BASE`.
 - `LAI_VULKAN_DEVICE=<index>` selects a device, `LAI_REQUIRE_VULKAN=1` turns the SKIP
   without a device into an error.
 - Matrix units (backlog B31): `LAI_VULKAN_COOPMAT=0` skips their detection,
-  `LAI_REQUIRE_COOPMAT=1` makes the test `CoopMatProduct` fail on a device without them.
+  `LAI_REQUIRE_COOPMAT=1` makes the test `CoopMatProduct` fail on a device without them;
+  `llm-bench` with `LAI_FLASH_CM=0` keeps the prefill attention off them.
 
 **4b done (2026-10-16):** `TInferVulkanBackend` (`src/infer/mormot.ai.infer.backend.vulkan.pas`)
 is the fast CPU backend with `Linear` on the device for F32, Q8_0, Q4_K and Q6_K
@@ -5557,6 +5558,80 @@ and 400 tokens cover the borders of chunks. `TinyQwen3MatchesCpu` compares one c
 rows with two: in floats the rows differ by rounding from row 14 on (6.7e-7; the attention
 cuts the keys of a row into as many ranges as the rows of its chunk leave room for), on the
 matrix units that may tip the rounding of an activation to half floats (4.8e-4, bound 2e-3).
+
+**B31 P2, step 2: the prefill attention on the matrix units (2026-12-14).** `tools/vk/flashcm.comp`
+is flash attention on `VK_KHR_cooperative_matrix`, with the bindings and push constants of
+`flash.comp`: a work group of 4 subgroups holds 64 queries (16 per subgroup, the heads of
+a GQA group times rows), loads the scaled queries once as half floats, and walks the keys
+its rows see in tiles of 32. Per tile each subgroup computes its 16 x 32 scores as Q·Kᵀ on
+the units, then two lanes per query row take the online softmax in floats (maximum and sum
+exchanged through shared memory, basic subgroup operations only), and P·V is again a
+product on the units, added to the output in floats. Shared memory: 31,232 bytes.
+
+It runs on a device with matrix units (`CoopMat`) and subgroups of 32 that gives a work
+group 128 invocations and its 31,232 bytes (more than `gemm8.comp -DCOOPMAT` takes), for
+16 rows or more, heads of a multiple of 16 values up to 128, no attention scale of its own
+(`AttentionScale` 0; attention sinks as `flash.comp` takes them), and only with a KV cache
+of half floats (`KvF16`, the default): the cache then holds half floats already, while a
+cache of floats keeps the exact kernels, as F32 weights stay off the units. Layers with a
+sliding window keep `attention.comp` (one row per work group).
+
+Precision: the scaled queries become half floats too (the other kernels keep them in
+floats), each value clipped to 65504 so that a score cannot become infinite (with finite
+keys in the cache). A query with a larger value would then point elsewhere, and its scores
+could change order - the same range limit as the products on the units (`UseCoopMat`). The
+rows of a block of 64 queries share the tiles of values: a row multiplies the values of
+later rows by a weight of 0, so a value that is infinite in the cache of half floats
+(beyond 65504) makes NaN in more rows than with `attention.comp`'s blocks of 8 queries (the
+same limit as at the causal edge of a chunk there, described with the sliding windows
+above). The softmax weights are rounded to half floats before they are summed, so the sum
+matches what P·V multiplies. The two lanes of a query row exchange their maximum and sum
+through shared memory, indexed by subgroup and lane (the local index need not map to them
+in order), and the masking takes no branch per lane, so every lane of a subgroup reaches
+its subgroup barriers in the same control flow.
+
+Its key ranges have their own limits (`FlashCmSplitKeys` 256, `FlashCmSplitGroups` 1024):
+with the budget of `attention.comp` (2048 work groups, 64 keys) pp512 cut every row into 8
+ranges, and merging them cost more than the work groups gained. Tokens/s of Qwen3-0.6B Q8_0
+on the RTX 5090 per budget of work groups (keys per range 64):
+
+| budget | 256 | 512 | 1024 | 2048 | 4096 |
+|---|---|---|---|---|---|
+| pp512 | 41,061 | 40,503 | 37,350 | 37,405 | 37,383 |
+| pp1024 | 52,542 | 55,264 | 53,815 | 49,311 | 38,470 |
+| pp2048 | 44,308 | 49,151 | 49,867 | 46,832 | 37,264 |
+| pp4096 | 33,741 | 40,462 | 43,085 | 41,840 | 34,807 |
+
+Ranges of 256 keys within 1024 work groups give 2 ranges at pp512 and up to 4 per chunk of
+1024 rows. Tiles of 64 keys were slower (attention of pp512 3.28 instead of 2.83 ms, both
+with the old budget); 8 subgroups per work group need 62,464 bytes of shared memory, more
+than the 48 KB a work group gets on the RTX 5090.
+
+| tokens/s | flashcm.comp | without (`LAI_FLASH_CM=0`) | llama.cpp b12977 |
+|---|---|---|---|
+| pp512 | 41,090 | 35,674 | 52,037 |
+| pp1024 | 53,597 | 39,253 | 49,201 |
+| pp2048 | 50,095 | 27,147 | 51,453 |
+| pp4096 | 44,020 | 16,851 | 50,448 |
+
+pp512 in the profile: GPU 11.27 ms (13.15 before), linear 8.09 ms, `flashcm` 1.66 ms plus
+0.34 ms `attnmerge.comp` (3.56 ms before; llama.cpp 1.5 ms). The greedy tokens of `llm-bench`
+are the same with and without. Beyond 2048 tokens the cost of the attention grows with the
+keys each row sees, and the gap to llama.cpp widens again (pp4096 0.87). Two runs each
+(mean), after the review fixes; without: one run.
+
+`AttentionRangesMatchCpu` runs it on `tiny-qwen3` (prompt of 400 rows in chunks of 256
+against the CPU, one key range per row and as many as the budget of work groups allows - 64
+and 102 for the two chunks) and checks that `FlashCmRuns` grew by exactly one run per layer
+and chunk where it may run, and `FlashCmSplitRuns` (runs with more than one range) exactly
+where ranges were asked for: also on the full layers of the other callers (sliding windows,
+GQA groups of 4 and 16, SmolLM3, `tiny-gpt-oss/narrow` with sinks and heads of 16 values),
+never on layers with a window, on `tiny-gpt-oss` (heads of 24) or on heads of 256. A pass
+with `flash.comp` alone keeps that kernel covered where `flashcm.comp` would take
+precedence. Before that the test checks that the pipeline is there and on where the backend
+runs the matrix units and the device offers 32 KB of shared memory or more. A build whose
+plan never picks it, or that creates it switched off, fails these checks; so does a shader
+that ignores the sinks (`tiny-gpt-oss/narrow`).
 
 ### After that — as needed
 

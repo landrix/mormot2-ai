@@ -81,7 +81,7 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
 
 | Szenario | mormot2-ai | llama.cpp | Verhältnis |
 |---|---|---|---|
-| pp512 | 16.270 (23.700 nach B31 P1, 35.700 nach P2 Schritt 1) | 51.843 | 0,31 (0,46; 0,69) |
+| pp512 | 16.270 (23.700 nach B31 P1, 35.700 nach P2 Schritt 1, 41.100 nach Schritt 2) | 51.843 | 0,31 (0,46; 0,69; 0,79) |
 | tg128 @ d512 | 467 | 522 | 0,90 |
 | tg128 @ d0 | 461 (494 nach B32) | 563 | 0,82 (0,88) |
 
@@ -134,7 +134,17 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
     26.400 / 21.300, M5 Pro +6-15 % (Tabelle in `native-inference.md`, „B31 P2, step 1“).
     Auf Vulkan begrenzen breite FFN-Blöcke die Stückzeilen weiter über die 65535
     Arbeitsgruppen der elementweisen Dispatches (Qwen3.8-27B: 481 Zeilen; CUDA nicht) -
-    zweidimensionale Dispatches würden das aufheben. Nächster Schritt: Attention im Prefill.
+    zweidimensionale Dispatches würden das aufheben.
+  - *Offen nach Schritt 2 (Attention im Prefill auf den Matrix-Einheiten, `flashcm.comp`,
+    erledigt 2026-12-14 - siehe `CHANGELOG.md` und `native-inference.md`, „B31 P2, step 2“;
+    RTX Vulkan pp512/1024/2048/4096 jetzt 41.100 / 53.600 / 50.100 / 44.000, llama.cpp
+    52.000 / 49.200 / 51.500 / 50.400):* lange Prompts (pp4096 0,87 - die Kosten wachsen mit
+    den Schlüsseln je Zeile; Ideen: P·V ohne Umweg über Shared Memory, K/V-Laden überlappen,
+    Bereiche nach Arbeit statt gleich lang, 8 Subgruppen mit weniger Shared Memory) und
+    pp512: GPU 11,3 ms bei 12,5 ms Wandzeit gegen 9,8 ms Wandzeit bei llama.cpp - wo der
+    Abstand sitzt, ist nicht gemessen (größter Posten Linear 8,1 ms, llama.cpp mit Logger
+    ~8,5 ms für seine Matrixprodukte; Kandidaten: Rest und Fusionen, Host-Anteil zwischen
+    GPU- und Wandzeit). Nächster Schritt: Linear für große K (Plan (3)).
   - *Offen (Review 2026-12-14, nicht gemessen): Arbeit je Command-Buffer.* `BatchFlush` teilt
     einen Batch in höchstens 8 Command-Buffer (Flush nach Schicht 0 und jeder vierten), der
     letzte nimmt den Rest: bei 36 Schichten 12 Schichten plus Kopf. Größere Stücke
@@ -143,9 +153,8 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
     (Geräteverlust); das Risiko bestand bei 256 Zeilen schon in kleinerem Maß. Nächster
     Schritt: auf einer iGPU mit einem großen Modell messen; falls nötig nach Arbeit statt nach
     Schichten flushen oder die Stückzeilen nach Rechenleistung begrenzen.
-  - *Plan:* (1) je Matrixform messen (`linear-bench` mit 512 Zeilen) und gegen die Zeiten
-    oben stellen; (2) Attention im Prefill auf die Matrix-Einheiten (Flash-Stil, Q·Kᵀ und
-    P·V); (3) Linear nach Befund aus (1): Kachelform je Größe (heute 64 bzw. 128
+  - *Plan (offen; (1) und (2) erledigt, siehe oben):* (3) Linear nach Befund aus (1):
+    Kachelform je Größe (heute 64 bzw. 128
     Arbeitsgruppen für 1024 bzw. 2048 Ausgaben bei 512 Zeilen, die 5090 hat 170 SMs; kleinere
     Kacheln oder Split-K), 32×32 je Subgruppe statt 16×64 (weniger Shared-Memory-Lesen je
     MMA), Aktivierungen einmal je Eingabe nach F16 (Q/K/V und Gate/Up teilen sie), gepackte

@@ -196,6 +196,11 @@ type
     // attndec.comp -DFAST (NVIDIA, B22 2e): 2 queries, 4 keys per pass
     fDecode2, fDecode2_16: TInferVkPipeline;
     fDecodeRuns: Int64;
+    // flashcm.comp: the prefill attention on the matrix units (B31 P2), for a
+    // half-float cache
+    fFlashCm16: TInferVkPipeline;
+    fFlashCmRuns, fFlashCmSplitRuns: Int64;
+    fUseFlashCm: boolean;
     fUseFlash, fKvF16, fUseDecode: boolean;
     fDecodeKeys: integer;
     fEpoch: integer; // the backend's WeightEpoch of the uploaded weights
@@ -203,6 +208,7 @@ type
     // VocabSize, the head runs in parts
     fHeadPart: PtrInt;
     fSplitKeys, fSplitGroups, fDecodeGroups: integer;
+    fFlashCmSplitKeys, fFlashCmSplitGroups: integer;
     // Gemma 4: attention.comp for heads of up to 512, GeGLU, the layer scalar;
     // the widest query and KV rows and head of all layers, and the rotary
     // factors per row of the second set (Rope2HeadDim / 2, 0 without)
@@ -347,6 +353,31 @@ type
     /// the layers recorded through attndec.comp so far (for the tests)
     property DecodeRuns: Int64
       read fDecodeRuns;
+    /// the attention of FLASH_ROWS token rows or more (prefill) through
+    // flashcm.comp on the matrix units of the GPU (backlog B31 P2): queries
+    // and the weights of the softmax as half floats too, the products summed
+    // in floats - with a cache of half floats (KvF16; a float cache keeps
+    // its exact kernels), where the backend runs its products there
+    // (TInferVulkan.CoopMat, subgroups of 32), for heads of a multiple of 16
+    // up to 128 values; on by default there, before UseFlash
+    property UseFlashCm: boolean
+      read fUseFlashCm write fUseFlashCm;
+    /// true when the device runs flashcm.comp (UseFlashCm can take it)
+    function HasFlashCm: boolean;
+    /// the layers recorded through flashcm.comp so far (for the tests)
+    property FlashCmRuns: Int64
+      read fFlashCmRuns;
+    /// those of them with more than one key range (attnmerge.comp after)
+    property FlashCmSplitRuns: Int64
+      read fFlashCmSplitRuns;
+    /// flashcm.comp cuts the keys a row sees into ranges of about this many
+    // keys (256); 0 = one range - for tests and tuning, like SplitKeys
+    property FlashCmSplitKeys: integer
+      read fFlashCmSplitKeys write fFlashCmSplitKeys;
+    /// the budget of work groups for its key ranges in a call (1024): no more
+    // ranges than fit in it, but always one range per row
+    property FlashCmSplitGroups: integer
+      read fFlashCmSplitGroups write fFlashCmSplitGroups;
     /// true when the device runs attndec.comp: an Apple or NVIDIA GPU (a work
     // group of 32 is one subgroup there), subgroups of 32 with arithmetic
     // (TInferVulkanBackend.SubgroupLinear), a head dimension up to 128 - the
@@ -491,7 +522,28 @@ const
   /// the queries of one flash.comp work group at most (QN there)
   FLASH_QUERIES = 32;
   /// from this many token rows on the attention runs flash.comp (UseFlash)
+  // or flashcm.comp (UseFlashCm)
   FLASH_ROWS = 16;
+  /// flashcm.comp: subgroups of 32 per work group (NSG there), keys per tile
+  // (KT), the queries of a work group (16 per subgroup)
+  FLASH_CM_NSG = 4;
+  FLASH_CM_KT = 32;
+  FLASH_CM_QUERIES = 16 * FLASH_CM_NSG;
+  /// its key ranges (FlashCmSplitKeys, FlashCmSplitGroups): fewer than
+  // attention.comp takes - a work group of 64 queries has more to do, and
+  // each range more costs attnmerge.comp. On an RTX 5090 with Qwen3-0.6B
+  // Q8_0 (B31 P2) they give 2 ranges at 512 tokens, as the best budget of
+  // 256 groups did, and up to 4 per chunk of 1024 rows, as 1024 groups did
+  // (the best from 2048 tokens on; at 1024 tokens 2 ranges were 3 % faster)
+  FLASH_CM_SPLIT_KEYS = 256;
+  FLASH_CM_SPLIT_GROUPS = 1024;
+  /// its shared memory in bytes: the queries or a tile of keys or values as
+  // half floats (FLASH_CM_ROWS = KVROWS there, the larger of both: rows of
+  // 128 + 8), the scores of each subgroup, its weights
+  // as half floats (rows of KT + 8), a float per invocation
+  FLASH_CM_ROWS = (FLASH_CM_QUERIES + FLASH_CM_KT + abs(FLASH_CM_QUERIES - FLASH_CM_KT)) div 2;
+  FLASH_CM_SHARED = 2 * FLASH_CM_ROWS * 136 + 4 * FLASH_CM_NSG * 16 * FLASH_CM_KT +
+    2 * FLASH_CM_NSG * 16 * (FLASH_CM_KT + 8) + 4 * 32 * FLASH_CM_NSG;
   /// attndec.comp: the work groups of a decoded token's attention (head
   // blocks times key ranges), and the keys from which it is taken
   DECODE_GROUPS = 256;
@@ -794,6 +846,8 @@ begin
   fModel := aModel;
   fBackend := aBackend;
   fSplitKeys := SPLIT_KEYS;
+  fFlashCmSplitKeys := FLASH_CM_SPLIT_KEYS;
+  fFlashCmSplitGroups := FLASH_CM_SPLIT_GROUPS;
   fSplitGroups := SPLIT_GROUPS;
   fDecodeGroups := DECODE_GROUPS;
   fKvF16 := true;
@@ -838,6 +892,22 @@ begin
       length(SPV_FLASH_F16), 6, SizeOf(TAttentionPush));
     fFlash16.Name := 'flash';
     fUseFlash := fVk.VendorId = $106B; // Apple
+  end;
+  // flashcm.comp: the matrix units as the backend's gemm8.comp -DCOOPMAT
+  // (whole subgroups of 32), heads of up to 128 values and the scale of
+  // 1 / sqrt(headDim); a head of no multiple of 16 keeps the others (Plan)
+  if (fMaxHeadDim <= 128) and (aModel.Config.AttentionScale = 0) and
+     fVk.CoopMat and (fVk.SubgroupSize = 32) and
+     (fVk.SubgroupStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
+     (fVk.SubgroupOperations and VK_SUBGROUP_FEATURE_BASIC_BIT <> 0) and
+     (fVk.MaxInvocations >= 32 * FLASH_CM_NSG) and
+     (fVk.MaxGroupSizeX >= 32 * FLASH_CM_NSG) and
+     (fVk.MaxSharedMemory >= FLASH_CM_SHARED) then
+  begin
+    fFlashCm16 := TInferVkPipeline.Create(fVk, @SPV_FLASH_CM_F16,
+      length(SPV_FLASH_CM_F16), 6, SizeOf(TAttentionPush), {fullsubgroups=}true);
+    fFlashCm16.Name := 'flashcm';
+    fUseFlashCm := true;
   end;
   // attndec.comp needs a work group of 32 to be one subgroup: the hardware
   // makes it so on Apple and NVIDIA GPUs
@@ -951,6 +1021,11 @@ begin
   result := fFlash <> nil;
 end;
 
+function TQwen3Vulkan.HasFlashCm: boolean;
+begin
+  result := fFlashCm16 <> nil;
+end;
+
 function TQwen3Vulkan.ExpertBuffers(aLayer: PtrInt): PtrInt;
 var
   e, j: PtrInt;
@@ -1005,6 +1080,7 @@ begin
   fQkRope16.Free;
   fQkRope.Free;
   fAdd.Free;
+  fFlashCm16.Free;
   fFlash16.Free;
   fFlash.Free;
   fDecode2_16.Free;
@@ -1875,6 +1951,7 @@ procedure TQwen3Vulkan.Plan(aCtx: TQwen3VkContext; aGroup, aHeadDim, aWindow, aR
   aPast: PtrInt; out aPlan: TVkAttentionPlan);
 var
   queries, blocks, most, group, visible: PtrInt;
+  span: Int64;
   f16: boolean;
 begin
   f16 := aCtx.fKvF16;
@@ -1894,8 +1971,15 @@ begin
     if f16 then
       aPlan.Att := fAttention16;
     queries := ATTENTION_QUERIES;
-    // flash.comp for FLASH_ROWS rows or more
-    if fUseFlash and (fFlash <> nil) and (aRows >= FLASH_ROWS) then
+    // flashcm.comp (a cache of half floats) or flash.comp for FLASH_ROWS
+    // rows or more
+    if f16 and fUseFlashCm and (fFlashCm16 <> nil) and (aRows >= FLASH_ROWS) and
+       (aHeadDim and 15 = 0) then
+    begin
+      aPlan.Att := fFlashCm16;
+      queries := FLASH_CM_QUERIES;
+    end
+    else if fUseFlash and (fFlash <> nil) and (aRows >= FLASH_ROWS) then
     begin
       aPlan.Att := fFlash;
       if f16 then
@@ -1916,9 +2000,18 @@ begin
   if (aWindow > 0) and (visible > aWindow) then
     visible := aWindow;
   aPlan.Splits := 1;
-  if fSplitKeys > 0 then
-    aPlan.Splits := (visible + fSplitKeys - 1) div fSplitKeys;
-  most := fSplitGroups div ((fModel.Config.Heads div aPlan.Hb) * blocks);
+  if aPlan.Att = fFlashCm16 then
+  begin
+    if fFlashCmSplitKeys > 0 then
+      aPlan.Splits := (visible + fFlashCmSplitKeys - 1) div fFlashCmSplitKeys;
+    most := fFlashCmSplitGroups div ((fModel.Config.Heads div aPlan.Hb) * blocks);
+  end
+  else
+  begin
+    if fSplitKeys > 0 then
+      aPlan.Splits := (visible + fSplitKeys - 1) div fSplitKeys;
+    most := fSplitGroups div ((fModel.Config.Heads div aPlan.Hb) * blocks);
+  end;
   if aPlan.Splits > most then
     aPlan.Splits := most;
   if fUseDecode and (aRows = 1) and (visible >= fDecodeKeys) then
@@ -1954,6 +2047,12 @@ begin
     aPlan.Splits := visible;
   if aPlan.Splits > MAX_SPLITS then // the least maxComputeWorkGroupCount[2]
     aPlan.Splits := MAX_SPLITS;
+  // the parts of all ranges within one binding: SplitKeys, SplitGroups and
+  // the FlashCm ones may ask for more (and their size in floats then stays
+  // a PtrInt on 32-bit too - Codex review)
+  span := Int64(aRows) * fModel.Config.Heads * (aHeadDim + 2) * 4;
+  if Int64(aPlan.Splits) * span > fVk.MaxStorageRange then
+    aPlan.Splits := fVk.MaxStorageRange div span;
   if aPlan.Splits < 1 then
     aPlan.Splits := 1;
   // a layer with a sliding window: one token row per work group, so all its
@@ -1993,6 +2092,8 @@ begin
       aPlan.WSplits := visible;
     if aPlan.WSplits > MAX_SPLITS then
       aPlan.WSplits := MAX_SPLITS;
+    if Int64(aPlan.WSplits) * span > fVk.MaxStorageRange then
+      aPlan.WSplits := fVk.MaxStorageRange div span;
     if aPlan.WSplits < 1 then
       aPlan.WSplits := 1;
   end;
@@ -2154,7 +2255,12 @@ begin
       if nsplits > 1 then
       begin
         parts := true;
-        most := MaxPtrInt(most, m * PartRanges(nsplits, m) * (c.Spec[l].HeadDim + 2));
+        // the rounded ranges of one row within the binding too: Plan keeps
+        // nsplits there, PartRanges may round past it (Codex review)
+        w := PartRanges(nsplits, m);
+        if Int64(c.Heads) * m * w * (c.Spec[l].HeadDim + 2) * 4 > fVk.MaxStorageRange then
+          w := nsplits;
+        most := MaxPtrInt(most, m * w * (c.Spec[l].HeadDim + 2));
       end;
     end;
   if parts then
@@ -2366,7 +2472,13 @@ begin
             'floats sized', [self, att.Splits, m, l, most]);
         if (layerAtt = fDecode) or (layerAtt = fDecode16) or (layerAtt = fDecode2) or
            (layerAtt = fDecode2_16) then
-          inc(fDecodeRuns);
+          inc(fDecodeRuns)
+        else if layerAtt = fFlashCm16 then
+        begin
+          inc(fFlashCmRuns);
+          if att.Splits > 1 then
+            inc(fFlashCmSplitRuns);
+        end;
         qn := cs;
         kn := cs;
         if ly^.QNorm <> nil then

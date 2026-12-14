@@ -32,6 +32,10 @@
 //     (TInferVulkan.CoopMat, backlog B31)
 //   - LAI_CHUNK_ROWS=<n> (vulkan, cuda): token rows per chunk of the prefill
 //     at most (Qwen3VulkanChunkRows, Qwen3CudaChunkRows; default 1024)
+//   - LAI_FLASH_CM=0 (vulkan): the prefill attention without the matrix units
+//     (TQwen3Vulkan.UseFlashCm)
+//   - LAI_FLASH_CM_SPLIT_KEYS, LAI_FLASH_CM_SPLIT_GROUPS (vulkan): its key
+//     ranges (TQwen3Vulkan.FlashCmSplitKeys, FlashCmSplitGroups)
 //   - LAI_TELEMETRY=1: CPU and board readings during the timed prefill and
 //     decode (mormot.ai.telemetry, every LAI_TELEMETRY_MS = 100 ms), with
 //     the tokens per joule of the board running the model (cuda, vulkan: the
@@ -553,6 +557,10 @@ begin
           dev := TQwen3Vulkan.Create(model, gpu);
           TQwen3Vulkan(dev).KvF16 := GetEnvironmentVariable('LAI_KV_F32') <> '1';
           TQwen3Vulkan(dev).RouteOnDevice := GetEnvironmentVariable('LAI_ROUTE_HOST') <> '1';
+          if GetEnvironmentVariable('LAI_FLASH_CM') = '0' then
+            TQwen3Vulkan(dev).UseFlashCm := false;
+          TQwen3Vulkan(dev).FlashCmSplitKeys := EnvInt('LAI_FLASH_CM_SPLIT_KEYS', TQwen3Vulkan(dev).FlashCmSplitKeys);
+          TQwen3Vulkan(dev).FlashCmSplitGroups := EnvInt('LAI_FLASH_CM_SPLIT_GROUPS', TQwen3Vulkan(dev).FlashCmSplitGroups);
           TQwen3Vulkan(dev).SplitKeys := EnvInt('LAI_SPLIT_KEYS', TQwen3Vulkan(dev).SplitKeys);
           TQwen3Vulkan(dev).SplitGroups := EnvInt('LAI_SPLIT_GROUPS', TQwen3Vulkan(dev).SplitGroups);
           TQwen3Vulkan(dev).DecodeGroups := EnvInt('LAI_DECODE_GROUPS', TQwen3Vulkan(dev).DecodeGroups);
@@ -563,6 +571,9 @@ begin
             '(% groups, from % keys)', [TQwen3Vulkan(dev).SplitKeys,
             TQwen3Vulkan(dev).SplitGroups, TQwen3Vulkan(dev).UseDecodeAttention,
             TQwen3Vulkan(dev).DecodeGroups, TQwen3Vulkan(dev).DecodeKeys]);
+          ConsoleWrite('flashcm.comp available: %, enabled: % (split keys %, split groups %)',
+            [TQwen3Vulkan(dev).HasFlashCm, TQwen3Vulkan(dev).UseFlashCm,
+             TQwen3Vulkan(dev).FlashCmSplitKeys, TQwen3Vulkan(dev).FlashCmSplitGroups]);
           ConsoleWrite('KV cache in half floats: %, experts chosen on the device: %',
             [TQwen3Vulkan(dev).KvF16, TQwen3Vulkan(dev).RouteOnDevice and
              TQwen3Vulkan(dev).DeviceRoutable]);

@@ -1127,8 +1127,9 @@ var
   seed: cardinal;
   e: double;
   id: integer;
-  flash, f16: boolean;
-  runs: Int64;
+  flash, flashCm, f16: boolean;
+  runs, cmRuns, cmSplitRuns, cmWant: Int64;
+  cmKeys, full: PtrInt;
 begin
   if not HasDevice then
     exit;
@@ -1164,15 +1165,37 @@ begin
     SetLength(d2, v);
     model.Forward(c1, pointer(ids), PROMPT, pointer(l1), true);
     flash := vk.UseFlash;
+    flashCm := vk.UseFlashCm;
+    cmKeys := vk.FlashCmSplitKeys;
+    // where the backend computes on the matrix units, flashcm.comp is there
+    // and on by default for heads up to 128 values without a scale of their
+    // own (and the 31,232 bytes of shared memory it takes, more
+    // than gemm8.comp) - checked before the loop below switches it
+    if gpu.UseCoopMat and (gpu.Vulkan.MaxSharedMemory >= 32768) and
+       (model.Config.HeadDim <= 128) and (model.Config.AttentionScale = 0) then
+      CheckUtf8(vk.HasFlashCm and flashCm, '% flashcm.comp there and on', [aName]);
+    // the layers flashcm.comp may take: attention without a sliding window
+    full := 0;
+    for i := 0 to high(model.Config.Spec) do
+      if (model.Config.Spec[i].Mixer = dmAttention) and
+         (model.Config.Spec[i].Window = 0) then
+        inc(full);
     for f16 := false to true do
     begin
       vk.KvF16 := f16;
-      // flash.comp (where the device runs it) and attention.comp for the
-      // prompt; a Reset context takes the cache format of KvF16
-      for k := 0 to 3 do
+      // the prompt through flashcm.comp (a cache of half floats on matrix
+      // units) or flash.comp (k 0, 1), attention.comp (k 2, 3), flash.comp
+      // alone (k 4, 5: flashcm.comp takes precedence where it runs) - each
+      // where the device runs it; a Reset context takes the cache format of
+      // KvF16
+      for k := 0 to 5 do
       begin
         vk.SplitKeys := k and 1; // 0: one range per row, 1: a range per key
-        vk.UseFlash := vk.HasFlash and (k < 2);
+        vk.FlashCmSplitKeys := k and 1;
+        vk.UseFlash := vk.HasFlash and ((k < 2) or (k >= 4));
+        vk.UseFlashCm := vk.HasFlashCm and (k < 2);
+        cmRuns := vk.FlashCmRuns;
+        cmSplitRuns := vk.FlashCmSplitRuns;
         c2.Reset;
         if k = 0 then
         begin
@@ -1184,12 +1207,30 @@ begin
         else
           vk.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
         Check(c2.KvF16 = f16, 'the cache format of KvF16');
+        // flashcm.comp took the prompt exactly where it may: a cache of half
+        // floats, UseFlashCm (HasFlashCm: heads up to 128 values),
+        // heads of a multiple of 16 values, layers without a window - once
+        // each in both chunks of up to 256 rows (the 10 rows of k = 0 are
+        // fewer than FLASH_ROWS)
+        cmWant := 0;
+        if f16 and vk.UseFlashCm and (model.Config.HeadDim and 15 = 0) then
+          cmWant := 2 * full;
+        CheckUtf8(vk.FlashCmRuns - cmRuns = cmWant,
+          '% KvF16=% SplitKeys=% flashcm.comp ran % times, not %',
+          [aName, f16, k and 1, vk.FlashCmRuns - cmRuns, cmWant]);
+        // with more than one key range exactly where it was asked for them
+        // (one per key: as many as the budget of work groups allows)
+        CheckUtf8(vk.FlashCmSplitRuns - cmSplitRuns = cmWant * (k and 1),
+          '% KvF16=% SplitKeys=% flashcm.comp ran % times with ranges',
+          [aName, f16, k and 1, vk.FlashCmSplitRuns - cmSplitRuns]);
         e := RelError(pointer(l2), pointer(l1), PROMPT * v);
         CheckUtf8(e <= TOL[f16],
-          '% KvF16=% SplitKeys=% UseFlash=% prompt: relative error %',
-          [aName, f16, k and 1, vk.UseFlash, e]);
+          '% KvF16=% SplitKeys=% UseFlash=% UseFlashCm=% prompt: relative error %',
+          [aName, f16, k and 1, vk.UseFlash, vk.UseFlashCm, e]);
       end;
       vk.UseFlash := flash;
+      vk.UseFlashCm := flashCm;
+      vk.FlashCmSplitKeys := cmKeys;
       // decoding past the prompt, one range and many ranges in turn; steps 2
       // and 3 through attndec.comp where the device runs it
       vk.DecodeKeys := 0;
@@ -1265,7 +1306,7 @@ var
   worst, cf: double;
   id: integer;
   seq: TIntegerDynArray;
-  units: Int64;
+  units, cmRuns: Int64;
 begin
   if not HasDevice then
     exit;
@@ -1344,8 +1385,9 @@ begin
       begin
         // backlog B31: a prompt of 160 rows - the prompt repeated - through
         // gemm8.comp on the matrix units (12 rows stay below GEMM_ROWS; a
-        // whole tile of 128 rows, then a partial one), the last row against
-        // the CPU, and the same without the units
+        // whole tile of 128 rows, then a partial one) and its attention
+        // through flashcm.comp where the device runs it, the last row against
+        // the CPU, and the same without the units (neither)
         SetLength(seq, 160);
         for i := 0 to high(seq) do
           seq[i] := PROMPT[i mod length(PROMPT)];
@@ -1355,20 +1397,28 @@ begin
         model.Forward(c1, pointer(seq), length(seq), pointer(l1));
         c2 := vk.NewContext;
         units := gpu.CoopMatLinears;
+        cmRuns := vk.FlashCmRuns;
         vk.Forward(c2, pointer(seq), length(seq), pointer(l2));
         CheckUtf8(gpu.CoopMatLinears > units, '% prompt on the matrix units',
           [FILES[f]]);
+        CheckUtf8((vk.FlashCmRuns > cmRuns) = vk.HasFlashCm,
+          '% prompt attention through flashcm.comp', [FILES[f]]);
         cmp := InferCompare(pointer(l2), pointer(l1), v, 0.05, 0.02);
         gpu.UseCoopMat := false;
+        vk.UseFlashCm := false;
         try
           FreeAndNil(c2);
           c2 := vk.NewContext;
+          cmRuns := vk.FlashCmRuns;
           vk.Forward(c2, pointer(seq), length(seq), pointer(l2));
+          CheckUtf8(vk.FlashCmRuns = cmRuns, '% prompt without flashcm.comp',
+            [FILES[f]]);
         finally
           gpu.UseCoopMat := true;
+          vk.UseFlashCm := vk.HasFlashCm;
         end;
         cf := InferCompare(pointer(l2), pointer(l1), v, 0.05, 0.02).Cosine;
-        AddConsole('% prompt of 160 on the matrix units: logits cosine % (gemm8 %)',
+        AddConsole('% prompt of 160 on the matrix units: logits cosine % (without %)',
           [FILES[f], cmp.Cosine, cf]);
         CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= 0.99),
           '% on the matrix units: %', [FILES[f], InferCompareText(cmp)]);
@@ -3075,6 +3125,9 @@ begin
   // the sinks in every attention shader where the device runs it (flash.comp,
   // attndec.comp), one range and a range per key, both cache formats
   CheckAttentionRanges('tiny-gpt-oss');
+  // heads of 16 values: flashcm.comp takes its full layer (the sinks in the
+  // shader with one range, through attnmerge.comp with many)
+  CheckAttentionRanges('tiny-gpt-oss', 'narrow');
 end;
 
 procedure TTestInferVulkan.GptOss20bOnDevice;

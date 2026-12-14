@@ -1,0 +1,311 @@
+// LandrixAI - causal attention for many token rows (prefill) on the matrix
+// units of the GPU (VK_KHR_cooperative_matrix, backlog B31 P2): the tiled form
+// of flash.comp with the same bindings, push constants and output (y, or the
+// part[] ranges of attnmerge.comp)
+// - a work group of NSG subgroups of 32 holds QN = 16 NSG queries - headBlock
+//   heads of one KV head times rowBlock rows; subgroup sg takes the queries
+//   16 sg .. 16 sg + 15, as the A matrices (16 x 16 half floats) of its
+//   scores, scaled by 1 / sqrt(headDim) before the conversion
+// - per tile of KT keys: the keys as half floats in shared memory, the scores
+//   S = Q K^T summed in floats on the matrix units, then per row the online
+//   softmax (two invocations a row, KT / 2 keys each), the weights P as half
+//   floats; then the values of the tile, P V on the matrix units block by
+//   block of 16 dimensions, each block added in floats to the output rows
+//   the invocations keep (invocation l: row l / 2, dimensions 8 (l % 2) ..
+//   8 (l % 2) + 7 of every block), rescaled with the maximum as flash.comp
+// - a subgroup skips the products of a tile none of its queries sees (the
+//   causal rows of the first tiles): their weights would all be 0
+// - headDim a multiple of 16 up to 128; subgroups of 32 (full subgroups)
+// - -DKVF16 (SPV_FLASH_CM_F16, the build TQwen3Vulkan takes): keys and values
+//   as half floats, two to a word (qkrope.comp -DKVF16); without, a float
+//   cache rounded to half floats here
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef NSG
+#define NSG 4
+#endif
+#ifndef KT
+#define KT 32
+#endif
+#define QN (16 * NSG)
+#define NINV (32 * NSG)
+#define DM 128
+#define ND (DM / 16)
+#define KB (KT / 16)
+// the keys of a tile per invocation in the softmax (two a row)
+#define KH (KT / 2)
+// row strides of the half floats in shared memory (16-byte aligned rows)
+#define SD (DM + 8)
+#define SP (KT + 8)
+#define NEG -3.402823e38
+// the rows of the staging buffer: the queries first, then a tile of keys or
+// values
+#if QN > KT
+#define KVROWS QN
+#else
+#define KVROWS KT
+#endif
+
+layout(local_size_x = NINV) in;
+
+layout(std430, binding = 0) readonly buffer BufQ { vec4 q4[]; };
+#ifdef KVF16
+layout(std430, binding = 1) readonly buffer BufK { uvec2 keys4[]; };
+layout(std430, binding = 2) readonly buffer BufV { uvec2 vals4[]; };
+#define kv4(a) vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y))
+#else
+layout(std430, binding = 1) readonly buffer BufK { vec4 keys4[]; };
+layout(std430, binding = 2) readonly buffer BufV { vec4 vals4[]; };
+#define kv4(a) (a)
+#endif
+layout(std430, binding = 3) writeonly buffer BufY { vec4 y4[]; };
+// [heads, rows, splits, headDim + 2]: the sums, then max and sum of exp
+layout(std430, binding = 4) writeonly buffer BufP { float part[]; };
+// [heads]: the attention sinks when hasSinks (as flash.comp)
+layout(std430, binding = 5) readonly buffer BufS { float sinks[]; };
+
+layout(push_constant) uniform Push {
+  uint rows, heads, headDim, kvHeads, past, splits, headBlock, rowBlock;
+  uint window;
+  uint hasSinks;
+} p;
+
+shared float16_t kvh[KVROWS * SD]; // the queries, then keys or values
+shared float ss[NSG * 16 * KT];    // per subgroup: the scores, then a block of P V
+shared float16_t ph[NSG * 16 * SP]; // per subgroup: the weights of the tile
+shared float pm[NINV];             // the halves of a row exchange their parts
+
+uint nq;
+
+// the keys [j0, j1) of query i in split s, as flash.comp
+uvec2 keyRange(uint i, uint s)
+{
+  if (i >= nq)
+    return uvec2(0u);
+  uint total = p.past + gl_WorkGroupID.y * p.rowBlock + i / p.headBlock + 1u;
+  uint first = (p.window != 0u) && (total > p.window) ? total - p.window : 0u;
+  uint chunk = (total - first + p.splits - 1u) / p.splits;
+  uint j0 = min(total, first + s * chunk);
+  return uvec2(j0, min(total, j0 + chunk));
+}
+
+// a vec4 of the queries, keys or values to four half floats of kvh
+void stage(uint o, vec4 v)
+{
+  kvh[o] = float16_t(v.x);
+  kvh[o + 1u] = float16_t(v.y);
+  kvh[o + 2u] = float16_t(v.z);
+  kvh[o + 3u] = float16_t(v.w);
+}
+
+void main()
+{
+  uint t = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint ln = gl_SubgroupInvocationID;
+  uint hb = p.headBlock;
+  uint h0 = gl_WorkGroupID.x * hb;
+  uint r0 = gl_WorkGroupID.y * p.rowBlock;
+  uint s = gl_WorkGroupID.z;
+  uint d4 = p.headDim >> 2;
+  uint nd = p.headDim >> 4;
+  uint kvw4 = p.kvHeads * d4;
+  uint qw4 = p.heads * d4;
+  uint g = h0 / (p.heads / p.kvHeads);
+  nq = hb * min(p.rowBlock, p.rows - r0);
+  float scale = 1.0 / sqrt(float(p.headDim));
+  // the queries as half floats: query i is head h0 + i % hb, row r0 + i / hb
+  for (uint i = t; i < QN * 32u; i += NINV)
+  {
+    uint qi = i >> 5;
+    uint k = i & 31u;
+    vec4 v = vec4(0.0);
+    if ((qi < nq) && (k < d4))
+      v = q4[(r0 + qi / hb) * qw4 + (h0 + qi % hb) * d4 + k] * scale;
+    // a half float ends at 65504: beyond that a score would be infinite and
+    // its softmax NaN, so such a query is clipped (scores then saturate)
+    stage(qi * SD + k * 4u, clamp(v, vec4(-65504.0), vec4(65504.0)));
+  }
+  barrier();
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa[ND];
+  [[unroll]] for (uint c = 0u; c < ND; c++)
+    if (c < nd)
+      coopMatLoad(qa[c], kvh, sg * 16u * SD + c * 16u, SD,
+        gl_CooperativeMatrixLayoutRowMajor);
+  // the queries of this subgroup and the keys they see
+  uint q0 = sg * 16u;
+  bool busy = q0 < nq; // uniform in the subgroup
+  uint sgLo = keyRange(q0, s).x;
+  uint sgHi = keyRange(min(q0 + 15u, nq - 1u), s).y;
+  // the softmax of row ln / 2 over keys KH (ln % 2) .. KH (ln % 2) + KH - 1
+  uint row = ln >> 1;
+  uint half_ = ln & 1u;
+  // its slot in pm, and the partner's (pi ^ 1): by subgroup and lane, as the
+  // local index need not map to them in order
+  uint pi = sg * 32u + ln;
+  uvec2 range = keyRange(q0 + row, s);
+  float m = NEG;
+  float l = 0.0;
+  float o[ND][8];
+  [[unroll]] for (uint c = 0u; c < ND; c++)
+    [[unroll]] for (uint e = 0u; e < 8u; e++)
+      o[c][e] = 0.0;
+  // the keys read by the work group: the ranges grow with the query
+  uint lo = keyRange(0u, s).x;
+  uint hi = keyRange(nq - 1u, s).y;
+  barrier(); // every subgroup has its queries before kvh takes the keys
+  for (uint base = lo; base < hi; base += KT)
+  {
+    for (uint i = t; i < KT * 32u; i += NINV)
+    {
+      uint j = base + (i >> 5);
+      uint k = i & 31u;
+      vec4 v = vec4(0.0);
+      if ((j < hi) && (k < d4))
+        v = kv4(keys4[j * kvw4 + g * d4 + k]);
+      stage((i >> 5) * SD + k * 4u, v);
+    }
+    barrier();
+    bool seen = busy && (base < sgHi) && (base + KT > sgLo);
+    if (seen)
+    {
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sacc[KB];
+      [[unroll]] for (uint b = 0u; b < KB; b++)
+        sacc[b] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+      [[unroll]] for (uint c = 0u; c < ND; c++)
+        if (c < nd)
+          [[unroll]] for (uint b = 0u; b < KB; b++)
+          {
+            // K^T: the keys of the tile as columns
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kb;
+            coopMatLoad(kb, kvh, b * 16u * SD + c * 16u, SD,
+              gl_CooperativeMatrixLayoutColumnMajor);
+            sacc[b] = coopMatMulAdd(qa[c], kb, sacc[b]);
+          }
+      [[unroll]] for (uint b = 0u; b < KB; b++)
+        coopMatStore(sacc[b], ss, sg * 16u * KT + b * 16u, KT,
+          gl_CooperativeMatrixLayoutRowMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      // the online softmax of the row: a maximum of both halves first
+      float sv[KH];
+      float mt = NEG;
+      [[unroll]] for (uint e = 0u; e < KH; e++)
+      {
+        uint jj = half_ * KH + e;
+        uint j = base + jj;
+        // no branch on the lane: the subgroup barriers below must be reached
+        // by all its lanes in the same control flow
+        float v = ss[sg * 16u * KT + row * KT + jj];
+        v = mix(NEG, v, all(bvec2(j >= range.x, j < range.y)));
+        sv[e] = v;
+        mt = max(mt, v);
+      }
+      pm[pi] = mt;
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      mt = max(mt, pm[pi ^ 1u]);
+      float mn = max(m, mt);
+      float f = exp(m - mn);
+      float sum = 0.0;
+      [[unroll]] for (uint e = 0u; e < KH; e++)
+      {
+        // the weight as P.V takes it, in the sum too
+        float16_t w = float16_t(mix(0.0, exp(sv[e] - mn), sv[e] > NEG));
+        sum += float(w);
+        ph[sg * 16u * SP + row * SP + half_ * KH + e] = w;
+      }
+      subgroupBarrier(); // pm read by the partner before it is written again
+      pm[pi] = sum;
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      sum += pm[pi ^ 1u];
+      l = l * f + sum;
+      m = mn;
+      [[unroll]] for (uint c = 0u; c < ND; c++)
+        [[unroll]] for (uint e = 0u; e < 8u; e++)
+          o[c][e] *= f;
+    }
+    barrier(); // the keys are read: kvh takes the values
+    for (uint i = t; i < KT * 32u; i += NINV)
+    {
+      uint j = base + (i >> 5);
+      uint k = i & 31u;
+      vec4 v = vec4(0.0);
+      if ((j < hi) && (k < d4))
+        v = kv4(vals4[j * kvw4 + g * d4 + k]);
+      stage((i >> 5) * SD + k * 4u, v);
+    }
+    barrier();
+    if (seen)
+    {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa[KB];
+      [[unroll]] for (uint b = 0u; b < KB; b++)
+        coopMatLoad(pa[b], ph, sg * 16u * SP + b * 16u, SP,
+          gl_CooperativeMatrixLayoutRowMajor);
+      [[unroll]] for (uint c = 0u; c < ND; c++)
+        if (c < nd)
+        {
+          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> pv =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+          [[unroll]] for (uint b = 0u; b < KB; b++)
+          {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
+            coopMatLoad(vb, kvh, b * 16u * SD + c * 16u, SD,
+              gl_CooperativeMatrixLayoutRowMajor);
+            pv = coopMatMulAdd(pa[b], vb, pv);
+          }
+          coopMatStore(pv, ss, sg * 16u * KT, 16u, gl_CooperativeMatrixLayoutRowMajor);
+          subgroupMemoryBarrierShared();
+          subgroupBarrier();
+          [[unroll]] for (uint e = 0u; e < 8u; e++)
+            o[c][e] += ss[sg * 16u * KT + row * 16u + half_ * 8u + e];
+          subgroupBarrier(); // read before the next block is stored
+        }
+    }
+    barrier(); // the values are read: kvh takes the next keys
+  }
+  uint qi = q0 + row;
+  if (qi < nq)
+  {
+    uint h = h0 + qi % hb;
+    uint r = r0 + qi / hb;
+    if (p.splits == 1u)
+    {
+      float f = 1.0;
+      if (p.hasSinks != 0u)
+      {
+        float mm = max(m, sinks[h]);
+        f = exp(m - mm);
+        l = l * f + exp(sinks[h] - mm); // a share without a value
+      }
+      f /= l;
+      uint yb = r * qw4 + h * d4;
+      [[unroll]] for (uint c = 0u; c < ND; c++)
+        if (c < nd)
+        {
+          uint o4 = yb + c * 4u + half_ * 2u;
+          y4[o4] = vec4(o[c][0], o[c][1], o[c][2], o[c][3]) * f;
+          y4[o4 + 1u] = vec4(o[c][4], o[c][5], o[c][6], o[c][7]) * f;
+        }
+    }
+    else
+    {
+      uint pb = ((h * p.rows + r) * p.splits + s) * (p.headDim + 2u);
+      [[unroll]] for (uint c = 0u; c < ND; c++)
+        if (c < nd)
+          [[unroll]] for (uint e = 0u; e < 8u; e++)
+            part[pb + c * 16u + half_ * 8u + e] = o[c][e];
+      if (half_ == 0u)
+      {
+        part[pb + p.headDim] = m;
+        part[pb + p.headDim + 1u] = l;
+      }
+    }
+  }
+}

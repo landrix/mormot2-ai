@@ -21,6 +21,26 @@ the full reports of the inference engine are in
   `librosa.resample`, both log-mel front ends (Qwen3-ASR, Parakeet), the encoder and the
   text handling against transformers 5.19.0, the input gain against the `qwen-asr`
   package 0.0.6.
+- **Prefill attention on the matrix units of the GPU** (backlog B31, slice P2):
+  `tools/vk/flashcm.comp` computes the attention of 16 rows or more as flash attention on
+  `VK_KHR_cooperative_matrix` - 64 queries per work group, tiles of 32 keys, Q·Kᵀ and P·V
+  in half floats summed in floats, the softmax online in floats - on matrix units with
+  subgroups of 32 (31,232 bytes of shared memory per work group), where the KV cache holds
+  half floats (`KvF16`, the default; a cache of floats keeps the exact kernels) and the
+  heads have a multiple of 16 values up to 128 and no attention scale of their own (not
+  Gemma 4); layers with a sliding window keep `attention.comp`.
+  `TQwen3Vulkan.UseFlashCm` (on where the device has it, `HasFlashCm`), `FlashCmRuns`,
+  `FlashCmSplitRuns`, `FlashCmSplitKeys` (256) and `FlashCmSplitGroups` (1024) for its key
+  ranges; `llm-bench` takes `LAI_FLASH_CM=0`, `LAI_FLASH_CM_SPLIT_KEYS` and
+  `LAI_FLASH_CM_SPLIT_GROUPS`. Qwen3-0.6B Q8_0 on the RTX 5090: pp512 35,700 -> 41,100,
+  pp1024 39,200 -> 53,600, pp2048 27,200 -> 50,100, pp4096 16,900 -> 44,000 tokens/s
+  (llama.cpp b12977: 52,000 / 49,200 / 51,500 / 50,400); the attention of pp512 takes
+  1.66 ms plus 0.34 ms to merge the ranges instead of 3.56 ms. `AttentionRangesMatchCpu`
+  and `GptOssMatchesCpu` (its fixture `tiny-gpt-oss/narrow`: attention sinks) check that it
+  ran exactly once per layer and chunk where it may, in one key range and in many;
+  forcing `attention.comp` in its place, or ignoring the sinks in the shader, fails that.
+  `Qwen3GgufMatchesCpu` runs the real model with and without the matrix units, flashcm.comp
+  included.
 - **Prefill on the matrix units of the GPU** (backlog B31, slice P1): `gemm8.comp` built
   with `-DCOOPMAT` computes the Linear products of 16 rows or more on
   `VK_KHR_cooperative_matrix` - tiles of 128 rows x 64 features, activations and dequantized
