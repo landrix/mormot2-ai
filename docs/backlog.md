@@ -1,7 +1,7 @@
 # Backlog — native Inferenz und Umfeld
 
 Offene Themen, jedes so beschrieben, dass ein Agent ohne Vorwissen aus dieser Session
-loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-11.
+loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-14.
 
 Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md) unter
 „[Unreleased]“, bis zum Release; danach in der Datei des Release unter
@@ -70,6 +70,40 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr`.
   Nutzers, CC0 1.0 (2026-12-07, NOTICE).
 - **Offen beim Nutzer:** Live-Diktat (Streaming) erst nach A4/B3 entscheiden; Canary 1B v2 nach
   Phase B?
+
+## B31 — Prefill über die Matrix-Einheiten der GPU (aufgenommen 2026-12-14, flydevs Messung)
+
+flydev hat im Synopse-Forum (Thread zu mormot2-ai, Beitrag vom 2026-12-11) 0.1.0 gegen
+llama.cpp b12977 gemessen (RX 9060 XT, Vulkan, Qwen3-0.6B Q8_0): Prefill 512 Tokens 0,27 von
+llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5090 am
+2026-12-14 mit derselben Datei (SHA-256 `9465e63a…b031`) und demselben llama.cpp-Release
+(Vulkan, `-dev Vulkan1 -fa on -ctk f16 -ctv f16`, sonst nimmt es die Intel-iGPU mit):
+
+| Szenario | mormot2-ai | llama.cpp | Verhältnis |
+|---|---|---|---|
+| pp512 | 16.270 | 51.843 | 0,31 |
+| tg128 @ d512 | 467 | 522 | 0,90 |
+| tg128 @ d0 | 461 (494 nach B32) | 563 | 0,82 (0,88) |
+
+- **Befund:** Die Prefill-Lücke ist nicht AMD-spezifisch. Im Profil
+  (`LAI_VULKAN_PROFILE=1`) stehen die Linear-Kernel für 79 % der Prefill-Zeit. llama.cpp
+  meldet beim Start Matrix-Einheiten (`matrix cores: NV_coopmat2` auf der RTX); unsere
+  `gemm8`-Kernel rechnen ohne sie.
+- **Die Abweichung zwischen den Tiefen** war das Wachsen des KV-Caches während des Dekodierens
+  (erledigt als B32, siehe `CHANGELOG.md`).
+- **Vorschlag:** ein GEMM-Kernel über `VK_KHR_cooperative_matrix` (Kachel in F16 oder int8,
+  Akkumulator F32) für den Prefill, mit dem heutigen `gemm8` als Rückfall, wo ein Treiber die
+  Erweiterung nicht meldet. Welche unserer Geräte sie melden (RTX, MoltenVK auf dem Mac,
+  Adreno), ist noch nicht abgefragt - erster Schritt des Plans. Für CUDA dasselbe über
+  Tensor-Core-`mma` (Prefill dort heute etwa 90 % von Vulkan).
+- **Erst planen:** Welche Typen und Kachelgrößen die Treiber melden
+  (`vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR`), wie die Q8_0-Blöcke in die Kacheln
+  kommen (vorher entpacken oder im Kernel), welche Genauigkeit gegen die heutigen Kernel
+  gilt. Plan vor dem Bau dem Nutzer vorlegen.
+- **Messen:** pp512 gegen llama.cpp auf der RTX (Bench-Ordner `D:\Temp\ai-infer\flybench`
+  mit `llama-bench.exe` b12977 und der Modelldatei). Eine AMD-Karte haben wir nicht; flydev
+  bietet Nachmessungen an.
+- **Rückmeldung an flydev** im Forum steht noch aus (Nutzer antwortet selbst).
 
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 

@@ -330,6 +330,12 @@ const
   // (TDecoderContext.MaxCheckpoints)
   DECODER_CHECKPOINTS = 4;
 
+  /// the fewest tokens a KV cache is laid out for when it is first allocated
+  // (DecoderCacheRows): a short prompt and a short answer fit without growing
+  // - growing a device cache allocates new buffers for every layer and copies
+  // the rows, which costs several ms per growth on a GPU
+  DECODER_MIN_CACHE = 256;
+
   /// the extras of gpt-oss, which the GPU devices compute
   DECODER_EXTRAS_GPTOSS = [dxSinks, dxOutputBias, dxRouterBias, dxExpertBias,
     dxSwiGluLimit];
@@ -437,7 +443,7 @@ type
   TDecoderContext = class
   protected
     fDevice: TDecoderDevice; // nil: the keys and values are in the arrays below
-    fLength, fCapacity: PtrInt;
+    fLength, fCapacity, fReserve: PtrInt;
     fLayers: PtrInt;
     fKvW: array of PtrInt; // per layer: KV heads * head dim of the cache rows
     fOwner: integer; // serial of the model whose keys and values are cached
@@ -573,6 +579,20 @@ type
     // the old one
     property CheckpointId: integer
       read fCheckpointId write SetCheckpointId;
+    /// the tokens the KV cache is laid out for at least when it grows next
+    // (0, the default: DecoderCacheRows alone) - set it to the prompt plus the
+    // answer when both are known, so that decoding never stops to grow the
+    // cache (on a device: new buffers for every layer, the rows copied)
+    // - capped at MaxPositions (on Vulkan also at the buffer the device can
+    // bind); otherwise the cache is allocated in that size, and an allocation
+    // that fails raises as one for the tokens themselves would - a sliding
+    // window layer sizes its own rows
+    property Reserve: PtrInt
+      read fReserve write fReserve;
+    /// the tokens the KV cache has room for before it grows (0 before the
+    // first Forward)
+    property Capacity: PtrInt
+      read fCapacity;
     /// how many restore points are kept, the last ones (DECODER_CHECKPOINTS
     // by default; 0: none) - each one is a copy of every state: about 19 MiB
     // for Qwen3.5-0.8B
@@ -1085,6 +1105,14 @@ function DecoderModelClassOfArchitecture(const aArchitecture: RawUtf8): TDecoder
 /// the registered class for <aFolder>config.json, by its model_type
 // - raises EInferError when the file cannot be read or no family loads it
 function DecoderModelClassOfFolder(const aFolder: TFileName): TDecoderModelClass;
+
+/// the tokens a KV cache of aCapacity grows to for aTokens (> aCapacity):
+// twice aCapacity, and a quarter beyond aTokens (a prefill is followed by
+// decoding, which must not copy the whole cache at its first token), at least
+// aReserve (TDecoderContext.Reserve) and DECODER_MIN_CACHE, at most
+// aMaxPositions - the CPU and the devices size their caches with it
+function DecoderCacheRows(aCapacity, aTokens, aReserve,
+  aMaxPositions: PtrInt): PtrInt;
 
 /// load a Hugging Face folder with the family its config.json names
 // - see TDecoderModel.Create
@@ -2595,15 +2623,8 @@ begin
       end;
   if aTokens > aCtx.fCapacity then
   begin
-    // doubled, and a quarter beyond the tokens wanted: a prefill is followed
-    // by decoding, which must not copy the whole cache at its first token
-    cap := aCtx.fCapacity * 2;
-    if cap < aTokens + aTokens shr 2 then
-      cap := aTokens + aTokens shr 2;
-    if cap < 64 then
-      cap := 64;
-    if cap > fConfig.MaxPositions then
-      cap := fConfig.MaxPositions;
+    cap := DecoderCacheRows(aCtx.fCapacity, aTokens, aCtx.fReserve,
+      fConfig.MaxPositions);
     // the byte size must fit PtrInt (a 32-bit process): SetLength would wrap
     elem := SizeOf(single);
     if aCtx.fKvF16 then
@@ -4028,6 +4049,20 @@ begin
   if result = nil then
     EInferError.RaiseUtf8('DecoderModelClassOfFolder: model_type "%" of % is ' +
       'not supported', [doc.U['model_type'], fn]);
+end;
+
+function DecoderCacheRows(aCapacity, aTokens, aReserve,
+  aMaxPositions: PtrInt): PtrInt;
+begin
+  result := aCapacity * 2;
+  if result < aTokens + aTokens shr 2 then
+    result := aTokens + aTokens shr 2;
+  if result < aReserve then
+    result := aReserve;
+  if result < DECODER_MIN_CACHE then
+    result := DECODER_MIN_CACHE;
+  if result > aMaxPositions then
+    result := aMaxPositions;
 end;
 
 function NewDecoderModel(const aFolder: TFileName; aBackend: TInferBackend;

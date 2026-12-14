@@ -984,17 +984,12 @@ begin
   es := 4; // bytes per cached value
   if aCtx.fKvF16 then
     es := 2;
-  // the KV cache: doubled, a quarter beyond the tokens wanted (as on the CPU),
-  // the cached tokens copied into the new buffers
+  // the KV cache: sized as on the CPU (DecoderCacheRows), the cached tokens
+  // copied into the new buffers
   if aTokens > aCtx.fCapacity then
   begin
-    cap := aCtx.fCapacity * 2;
-    if cap < aTokens + aTokens shr 2 then
-      cap := aTokens + aTokens shr 2;
-    if cap < 64 then
-      cap := 64;
-    if cap > c.MaxPositions then
-      cap := c.MaxPositions;
+    cap := DecoderCacheRows(aCtx.fCapacity, aTokens, aCtx.fReserve,
+      c.MaxPositions);
     SetLength(keys, c.Layers);
     SetLength(values, c.Layers);
     try

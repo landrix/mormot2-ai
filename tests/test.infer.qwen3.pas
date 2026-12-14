@@ -105,8 +105,11 @@ type
     procedure TinyGreedyMatchesReference;
     /// wrong input and foreign configurations are refused
     procedure RefusesBadInput;
-    /// 130 tokens: the cache grows twice and stays bit-identical to one pass
+    /// 300 tokens: the cache grows with rows in it and stays bit-identical
+    // to one pass
     procedure TinyLongContext;
+    /// the size of a KV cache: DecoderCacheRows, Reserve and Capacity
+    procedure TinyCacheReserve;
     /// the context limit, Greedy edge cases, a context bound to its model
     procedure TinyLimitsAndContexts;
     /// Reuse: a cached prompt prefix gives the logits of a fresh pass, bit for
@@ -858,7 +861,7 @@ begin
   full := model.NewContext;
   step := model.NewContext;
   try
-    n := 130; // the cache starts at 64 tokens: it grows to 128, then 256
+    n := 300; // the cache starts at DECODER_MIN_CACHE (256): it grows to 512
     vocab := model.Config.VocabSize;
     ids := RandomIds(n, vocab);
     SetLength(all, n * vocab);
@@ -871,18 +874,63 @@ begin
       if not CompareMem(pointer(one), @all[i * vocab], vocab * SizeOf(single)) then
         same := false;
     end;
-    Check(same, 'token by token over 130 positions = one pass, bit for bit');
-    // a fresh context: the chunks themselves must grow the cache (64 -> 128 -> 256)
+    Check(same, 'token by token over 300 positions = one pass, bit for bit');
+    CheckEqual(step.Capacity, 512, 'the cache grew once');
+    // a fresh context: the last chunk must grow the cache (256 -> 512)
     FreeAndNil(step);
     step := model.NewContext;
-    model.Forward(step, pointer(ids), 50, nil);
-    model.Forward(step, @ids[50], 50, nil);
-    model.Forward(step, @ids[100], n - 100, pointer(one));
+    model.Forward(step, pointer(ids), 100, nil);
+    model.Forward(step, @ids[100], 100, nil);
+    CheckEqual(step.Capacity, DECODER_MIN_CACHE, 'no growth below the minimum');
+    model.Forward(step, @ids[200], n - 200, pointer(one));
+    CheckEqual(step.Capacity, 512, 'grown by the third chunk');
     Check(CompareMem(pointer(one), @all[(n - 1) * vocab], vocab * SizeOf(single)),
       'three prefill chunks across the growth');
   finally
     step.Free;
     full.Free;
+    model.Free;
+  end;
+end;
+
+procedure TTestInferQwen3.TinyCacheReserve;
+var
+  dir: TFileName;
+  model: TQwen3Model;
+  ctx: TQwen3Context;
+  ids: TIntegerDynArray;
+  one: TSingleDynArray;
+begin
+  // twice the capacity, a quarter beyond the tokens, the reserve, the
+  // minimum, the model's positions - in this order of precedence
+  CheckEqual(DecoderCacheRows(0, 1, 0, 512), DECODER_MIN_CACHE, 'minimum');
+  CheckEqual(DecoderCacheRows(0, 300, 0, 4096), 375, 'a quarter beyond');
+  CheckEqual(DecoderCacheRows(256, 257, 0, 4096), 512, 'doubled');
+  CheckEqual(DecoderCacheRows(512, 600, 0, 100000), 1024, 'doubled again');
+  CheckEqual(DecoderCacheRows(0, 1, 1000, 4096), 1000, 'the reserve');
+  CheckEqual(DecoderCacheRows(256, 257, 300, 4096), 512, 'doubling beats the reserve');
+  CheckEqual(DecoderCacheRows(0, 1, 1000, 512), 512, 'the reserve capped');
+  CheckEqual(DecoderCacheRows(0, 1, 0, 40), 40, 'the minimum capped');
+  dir := FindInferRefDir('tiny-qwen3');
+  if CheckFailed(dir <> '', 'tiny-qwen3 found') then
+    exit;
+  model := TQwen3Model.Create(dir, fCpu);
+  ctx := model.NewContext;
+  try
+    ids := RandomIds(300, model.Config.VocabSize);
+    SetLength(one, model.Config.VocabSize);
+    CheckEqual(ctx.Capacity, 0, 'no cache before the first Forward');
+    model.Forward(ctx, pointer(ids), 1, pointer(one));
+    CheckEqual(ctx.Capacity, DECODER_MIN_CACHE, 'a new cache');
+    FreeAndNil(ctx);
+    ctx := model.NewContext;
+    ctx.Reserve := 400;
+    model.Forward(ctx, pointer(ids), 1, pointer(one));
+    CheckEqual(ctx.Capacity, 400, 'a reserved cache');
+    model.Forward(ctx, @ids[1], 299, pointer(one));
+    CheckEqual(ctx.Capacity, 400, 'no growth within the reserve');
+  finally
+    ctx.Free;
     model.Free;
   end;
 end;

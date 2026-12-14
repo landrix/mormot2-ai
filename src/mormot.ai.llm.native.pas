@@ -623,8 +623,9 @@ type
   // whole conversation again, one turn longer: only the new turn is computed
   // - thread-safe; a context serves one request at a time (Acquire, Release)
   // - memory: a context keeps 2 x Layers x KvHeads x HeadDim singles per token
-  // of its capacity (its longest sequence, grown by doubling) - 224 KB per
-  // token for Qwen3-0.6B, 896 MB for 4096 - and scratch buffers for its
+  // of its capacity (its longest sequence, grown by doubling, at least
+  // DECODER_MIN_CACHE = 256 tokens) - 224 KB per token for Qwen3-0.6B, 57 MB
+  // for 256, 896 MB for 4096 - and scratch buffers for its
   // longest prompt (about 60 KB per token more)
   // tokens - so few slots, and none on a small device
   TNativePromptCache = class
@@ -747,8 +748,9 @@ type
       read fMaxTokens write fMaxTokens;
     /// the most tokens of a conversation, prompt and answer: 0 (the default)
     // for the model's MaxPositions (40960 for Qwen3), else the smaller one
-    // - the KV cache grows with the conversation, by doubling: the cap keeps
-    // it below about twice its size (Qwen3-0.6B: 224 KB per token in floats,
+    // - the KV cache grows with the conversation, by doubling from
+    // DECODER_MIN_CACHE (256) tokens: the cap keeps it below about twice its
+    // size, or 256 tokens for a smaller cap (Qwen3-0.6B: 224 KB per token in floats,
     // keys and values; half that on a GPU device with KvF16);
     // a longer prompt raises ELlmClient, a longer answer stops with finish
     // reason length

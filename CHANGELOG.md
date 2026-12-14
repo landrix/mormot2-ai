@@ -34,6 +34,17 @@ the full reports of the inference engine are in
 
 ### Fixed
 
+- **A KV cache no longer grows during a short decode** (B32; found with flydev's
+  comparison against llama.cpp b12977, see
+  [native-inference.md](docs/native-inference.md#comparison-with-llamacpp-b12977-2026-12-14)):
+  a new cache is laid out for at least `DECODER_MIN_CACHE` (256) tokens instead of 64, on
+  the CPU, Vulkan and CUDA alike (`DecoderCacheRows`). On a device every growth allocates
+  new buffers for every layer and copies the rows: 128 tokens decoded after a one-token
+  prompt grew the cache twice; on the RTX 5090 (Vulkan, Qwen3-0.6B Q8_0) they now take
+  about 18 ms less (494 instead of 461 tokens/s). New `TDecoderContext.Reserve` lays the
+  cache out for a known prompt and answer at once, `TDecoderContext.Capacity` reports its
+  size; `llm-bench` reserves prompt + new tokens.
+
 - `ChatStructured` (`mormot.ai.llm.structured`) and several tests and demos kept a
   `PDocVariantData` into the variant returned by a function (`_Json`, `_JsonFast`,
   `_JsonFastFloat`, `GetValueOrNull`) and used it in later statements, after that

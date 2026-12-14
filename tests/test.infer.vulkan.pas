@@ -922,6 +922,19 @@ begin
       out2 := vk.Greedy(c2, copy(ids, 0, 10), 6, []);
       Check((length(out2) = 6) and (c2.Length = 10 + 6), 'greedy cached its tokens');
       Check((length(out1) = 6) and (c1.Length = c2.Length), 'greedy lengths');
+      // the size of a new device cache: DECODER_MIN_CACHE, or Reserve where
+      // larger - decoding within it never grows the cache
+      FreeAndNil(c2);
+      c2 := vk.NewContext;
+      vk.Forward(c2, pointer(ids), 1, pointer(l2));
+      CheckEqual(c2.Capacity, DECODER_MIN_CACHE, 'a new device cache');
+      FreeAndNil(c2);
+      c2 := vk.NewContext;
+      c2.Reserve := 400;
+      vk.Forward(c2, pointer(ids), 1, pointer(l2));
+      CheckEqual(c2.Capacity, 400, 'a reserved device cache');
+      vk.Forward(c2, @ids[1], PROMPT - 1, pointer(l2));
+      CheckEqual(c2.Capacity, 400, 'no growth within the reserve');
     finally
       c2.Free;
       c1.Free;
@@ -1010,7 +1023,7 @@ begin
         c2.Reset;
         if k = 0 then
         begin
-          // a new cache (64 tokens: c2 is new, or its cache dropped for the
+          // a new cache (DECODER_MIN_CACHE: c2 is new, or its cache dropped for the
           // other format), grown to the prompt with FIRST in it
           vk.Forward(c2, pointer(ids), FIRST, pointer(l2), true);
           vk.Forward(c2, @ids[FIRST], PROMPT - FIRST, @l2[FIRST * v], true);

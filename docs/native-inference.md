@@ -5123,7 +5123,8 @@ point should be just as short with us.
 - *Context:* The KV cache has always grown only with the conversation (doubling, up to
   `MaxPositions`, on CPU and GPU). New is `TNativeLlmClient.MaxContext` (0 = the length of
   the model, 40960 for Qwen3): a longer prompt is rejected, a longer answer ends with
-  `lfrLength`; this keeps the cache below roughly double the cap. Below that
+  `lfrLength`; this keeps the cache below roughly double the cap (since B32 at least 256
+  tokens, `DECODER_MIN_CACHE`). Below that
   `NativeDecode` takes an `aMaxContext`. Tests: `DecodeOnTinyModel` (the same rules with cap
   100, a cap above `MaxPositions` extends nothing), `Qwen3ChatClientQ8` (cap below the prompt
   rejected, cap = prompt gives exactly one token).
@@ -5399,6 +5400,35 @@ all layers), rejection tests without a message and a buffer that did not shrink 
 large prefill; Codex found an enlargement that, when memory ran short, left keys and values
 of different sizes, a context choice in the prompt cache that counted the last token, and
 device tests that checked window and NoPE only together. All fixed, the fixes re-checked.
+
+### Comparison with llama.cpp b12977 (2026-12-14)
+
+flydev compared 0.1.0 with llama.cpp b12977 on an AMD RX 9060 XT (Vulkan, Qwen3-0.6B Q8_0,
+Synopse forum, 2026-12-11): prefill of 512 tokens at 0.27 of llama.cpp, decode at 0.96
+(depth 512) and 0.80 (depth 0), the decode faster at depth 512 than at depth 0. Measured
+again on the RTX 5090 with the same file (SHA-256 `9465e63a...b031`) and the official
+Vulkan build of the same release (`llama-bench -dev Vulkan1 -ngl 99 -fa on -b 2048 -ub 512
+-ctk f16 -ctv f16`; without `-dev` it also used the Intel iGPU of that computer); `llm-bench`
+built with Delphi 13, medians of five runs, tokens/s:
+
+| Scenario | mormot2-ai | llama.cpp | Ratio |
+|---|---|---|---|
+| pp512 | 16,270 | 51,843 | 0.31 |
+| tg128 @ d512 | 467 | 522 | 0.90 |
+| tg128 @ d0 (before B32) | 461 | 563 | 0.82 |
+| tg128 @ d0 (after B32) | 494 | 563 | 0.88 |
+
+- The depth anomaly was the KV cache: a context started with room for 64 tokens and grew
+  twice during the 128 decode steps (new buffers for every layer, the rows copied), about
+  18 ms per 128 tokens on the RTX. At depth 512 the prefill had already laid out 640 rows;
+  after B32 depth 0 decodes faster than depth 512 (494 against 462), as the shorter
+  attention leads one to expect.
+  B32 lays out at least `DECODER_MIN_CACHE` (256) rows and adds `TDecoderContext.Reserve`;
+  `llm-bench` reserves prompt + new tokens, as llama.cpp lays out its whole context.
+- The prefill gap is not specific to AMD. Linear products take 79 % of the prefill time
+  (`LAI_VULKAN_PROFILE=1`); llama.cpp reports matrix cores at start-up
+  (`matrix cores: NV_coopmat2` on the RTX), our `gemm8` kernels do not use them. Open as
+  backlog B31.
 
 ### After that — as needed
 

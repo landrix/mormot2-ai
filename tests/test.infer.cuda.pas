@@ -1940,17 +1940,27 @@ begin
       out2 := vk.Greedy(c2, copy(ids, 0, 10), 6, []);
       Check((length(out2) = 6) and (c2.Length = 10 + 6), 'greedy cached its tokens');
       Check((length(out1) = 6) and (c1.Length = c2.Length), 'greedy lengths');
-      // a fresh context (64 positions) grows with 10 tokens cached: they are
-      // copied into the larger cache
+      // a fresh context (DECODER_MIN_CACHE positions) grows with 10 tokens
+      // cached: they are copied into the larger cache
       FreeAndNil(c2);
       c2 := vk.NewContext;
       c1.Reset;
       model.Forward(c1, pointer(ids), 10, pointer(l1));
       vk.Forward(c2, pointer(ids), 10, pointer(l2));
-      model.Forward(c1, @ids[10], 100, pointer(l1));
-      vk.Forward(c2, @ids[10], 100, pointer(l2));
+      CheckEqual(c2.Capacity, DECODER_MIN_CACHE, 'a new device cache');
+      model.Forward(c1, @ids[10], PROMPT - 10, pointer(l1));
+      vk.Forward(c2, @ids[10], PROMPT - 10, pointer(l2));
+      Check(c2.Capacity > DECODER_MIN_CACHE, 'the device cache grew');
       cmp := InferCompare(pointer(l2), pointer(l1), v, 0.05, 0.02);
       CheckUtf8(cmp.Cosine >= 0.999, 'after the cache grew: %', [InferCompareText(cmp)]);
+      // Reserve: decoding within it never grows the cache
+      FreeAndNil(c2);
+      c2 := vk.NewContext;
+      c2.Reserve := 400;
+      vk.Forward(c2, pointer(ids), 1, pointer(l2));
+      CheckEqual(c2.Capacity, 400, 'a reserved device cache');
+      vk.Forward(c2, @ids[1], PROMPT - 1, pointer(l2));
+      CheckEqual(c2.Capacity, 400, 'no growth within the reserve');
     finally
       c2.Free;
       c1.Free;

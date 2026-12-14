@@ -26,6 +26,8 @@
 //     steps / all), to see that two settings decode alike
 //   - LAI_ROUTE_HOST=1: a model with experts chooses them on the host in
 //     every decode step too (RouteOnDevice false), for comparison
+//   - the KV cache is laid out for prompt + new tokens from the start
+//     (TDecoderContext.Reserve): the decode never stops to grow it
 //   - LAI_TELEMETRY=1: CPU and board readings during the timed prefill and
 //     decode (mormot.ai.telemetry, every LAI_TELEMETRY_MS = 100 ms), with
 //     the tokens per joule of the board running the model (cuda, vulkan: the
@@ -592,6 +594,8 @@ begin
         else
           board := ModelBoard(rec, cu.Cuda.PciBusId);
         dctx := dev.NewDeviceContext;
+        // the cache laid out for the whole run: decoding never grows it
+        dctx.Reserve := promptLen + newTokens;
         if gpu <> nil then
           gpu.Vulkan.Profile := GetEnvironmentVariable('LAI_VULKAN_PROFILE') = '1';
         // warm-up: pipelines, buffers sized for the prompt
@@ -666,6 +670,7 @@ begin
     end;
     ctx := model.NewContext;
     try
+      ctx.Reserve := promptLen + newTokens;
       timed.Reset;
       if rec <> nil then
         rec.BeginPhase;
