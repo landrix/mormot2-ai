@@ -36,6 +36,9 @@
 //     (TQwen3Vulkan.UseFlashCm)
 //   - LAI_FLASH_CM_SPLIT_KEYS, LAI_FLASH_CM_SPLIT_GROUPS (vulkan): its key
 //     ranges (TQwen3Vulkan.FlashCmSplitKeys, FlashCmSplitGroups)
+//   - LAI_CM_SPLIT_GROUPS, LAI_CM_SPLIT_MIN_K (vulkan): split-K of the
+//     products on the matrix units (TInferVulkanBackend.CmSplitGroups,
+//     CmSplitMinK; groups 0: no split)
 //   - LAI_TELEMETRY=1: CPU and board readings during the timed prefill and
 //     decode (mormot.ai.telemetry, every LAI_TELEMETRY_MS = 100 ms), with
 //     the tokens per joule of the board running the model (cuda, vulkan: the
@@ -553,6 +556,8 @@ begin
         begin
           gpu := TInferVulkanBackend.Create;
           backend := gpu;
+          gpu.CmSplitGroups := EnvInt('LAI_CM_SPLIT_GROUPS', gpu.CmSplitGroups);
+          gpu.CmSplitMinK := EnvInt('LAI_CM_SPLIT_MIN_K', gpu.CmSplitMinK);
           Qwen3VulkanChunkRows := EnvInt('LAI_CHUNK_ROWS', Qwen3VulkanChunkRows);
           dev := TQwen3Vulkan.Create(model, gpu);
           TQwen3Vulkan(dev).KvF16 := GetEnvironmentVariable('LAI_KV_F32') <> '1';

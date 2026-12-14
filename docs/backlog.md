@@ -81,7 +81,7 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
 
 | Szenario | mormot2-ai | llama.cpp | Verhältnis |
 |---|---|---|---|
-| pp512 | 16.270 (23.700 nach B31 P1, 35.700 nach P2 Schritt 1, 41.100 nach Schritt 2) | 51.843 | 0,31 (0,46; 0,69; 0,79) |
+| pp512 | 16.270 (23.700 nach B31 P1, 35.700 nach P2 Schritt 1, 41.100 nach Schritt 2, 50.200 nach Schritt 3) | 51.843 | 0,31 (0,46; 0,69; 0,79; 0,97) |
 | tg128 @ d512 | 467 | 522 | 0,90 |
 | tg128 @ d0 | 461 (494 nach B32) | 563 | 0,82 (0,88) |
 
@@ -144,7 +144,25 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
     pp512: GPU 11,3 ms bei 12,5 ms Wandzeit gegen 9,8 ms Wandzeit bei llama.cpp - wo der
     Abstand sitzt, ist nicht gemessen (größter Posten Linear 8,1 ms, llama.cpp mit Logger
     ~8,5 ms für seine Matrixprodukte; Kandidaten: Rest und Fusionen, Host-Anteil zwischen
-    GPU- und Wandzeit). Nächster Schritt: Linear für große K (Plan (3)).
+    GPU- und Wandzeit).
+  - *Offen nach Schritt 3 (Split-K für die Produkte auf den Matrix-Einheiten, erledigt
+    2026-12-14 - siehe `CHANGELOG.md` und `native-inference.md`, „B31 P2, step 3“; RTX Vulkan
+    pp512/1024/2048/4096 jetzt 50.200 / 57.700 / 53.500 / 46.400, llama.cpp 52.000 / 49.200 /
+    51.500 / 50.400):* pp512 GPU 8,97 ms (Linear 5,29 + `splitsum` 0,57, `flashcm` 1,61),
+    Wandzeit 10,2 gegen 9,8 ms. Die Vorgaben (256 Arbeitsgruppen, Bereiche ab 256 Eingängen, nur der letzte kürzer)
+    sind nur auf der RTX 5090 gemessen; auf kleineren GPUs können geteilte Produkte, die
+    vorher ohne Barriere nebeneinander liefen (Q/K/V, die vier DeltaNet-Projektionen), mehr
+    kosten als bringen (Claude-Review 2026-12-14). Nächster Schritt: auf einer anderen GPU
+    mit Matrix-Einheiten nachmessen (flydev bietet AMD an), ggf. das Budget an der Zahl der
+    Recheneinheiten ausrichten; `splitsum` ließe sich in den nachfolgenden Kernel falten.
+    Aus dem Codex-Review (2026-12-14, nicht behoben): (a) Die Zahl der Speicherreservierungen
+    wird nirgends gezählt; ist `maxMemoryAllocationCount` (unter Windows oft 4096) schon
+    erreicht, ist die Reservierung des Zwischenspeichers (32 MiB, einmal je Backend) ungültig
+    statt sicher abgefangen - dasselbe Risiko hat jede Reservierung schon vorher. (b) Kein Test
+    erzwingt eine gescheiterte Reservierung des Zwischenspeichers (Rückfall auf einen Dispatch,
+    `CmSplitGroups` 0). (c) Der Test prüft die Zahl der Bereiche je Produkt nicht direkt
+    (`CmSplits` ist protected). Nächster Schritt: Zähler der Reservierungen in `TInferVulkan`
+    mit Prüfung vor jedem `vkAllocateMemory`, dann (b) über ein Limit im Test.
   - *Offen (Review 2026-12-14, nicht gemessen): Arbeit je Command-Buffer.* `BatchFlush` teilt
     einen Batch in höchstens 8 Command-Buffer (Flush nach Schicht 0 und jeder vierten), der
     letzte nimmt den Rest: bei 36 Schichten 12 Schichten plus Kopf. Größere Stücke
@@ -153,10 +171,8 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
     (Geräteverlust); das Risiko bestand bei 256 Zeilen schon in kleinerem Maß. Nächster
     Schritt: auf einer iGPU mit einem großen Modell messen; falls nötig nach Arbeit statt nach
     Schichten flushen oder die Stückzeilen nach Rechenleistung begrenzen.
-  - *Plan (offen; (1) und (2) erledigt, siehe oben):* (3) Linear nach Befund aus (1):
-    Kachelform je Größe (heute 64 bzw. 128
-    Arbeitsgruppen für 1024 bzw. 2048 Ausgaben bei 512 Zeilen, die 5090 hat 170 SMs; kleinere
-    Kacheln oder Split-K), 32×32 je Subgruppe statt 16×64 (weniger Shared-Memory-Lesen je
+  - *Plan (offen; (1), (2) und Split-K aus (3) erledigt, siehe oben):* (3) Linear weiter:
+    32×32 je Subgruppe statt 16×64 (weniger Shared-Memory-Lesen je
     MMA), Aktivierungen einmal je Eingabe nach F16 (Q/K/V und Gate/Up teilen sie), gepackte
     Stores in den Shared Memory; (4) Fusionen für den Rest (~1 ms).
   - *Wertebereich:* f16 endet bei 65504 (größere Aktivierungen oder Gewichte werden

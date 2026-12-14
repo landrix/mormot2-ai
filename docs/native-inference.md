@@ -5633,6 +5633,70 @@ runs the matrix units and the device offers 32 KB of shared memory or more. A bu
 plan never picks it, or that creates it switched off, fails these checks; so does a shader
 that ignores the sinks (`tiny-gpt-oss/narrow`).
 
+**B31 P2, step 3: split-K for the products on the matrix units (2026-12-14).** After step 2,
+`linear-bench` (`LAI_ROWS=512`, Qwen3-0.6B Q8_0, RTX 5090) showed the time of a product on the
+matrix units growing with its inputs and hardly with its outputs: 1024 x 1024 (outputs x
+inputs) 32.8 µs, 2048 x 1024 33.3 µs, 1024 x 3072 99.1 µs. A matrix of 1024 outputs at 512 rows
+runs in tiles of 128 rows and 64 features as 16 x 4 = 64 work groups on 170
+multiprocessors, each walking all its inputs in steps of 32. Steps of 64 inputs instead of 32
+(less loop overhead) were slower: pp512 36,600 instead of 41,200.
+
+Split-K cuts the inputs of such a product into ranges: `gemm8.comp -DCOOPMAT` takes the inputs
+of work group z (`kSplit`), writes its partial sums without the bias into a scratch buffer of
+32 MiB (`fCmPart`, made at the first split and kept, since a recorded batch may still use it),
+and `tools/vk/splitsum.comp` adds the ranges in a fixed order plus the bias into y. Both
+dispatches end in a barrier, so the next split product may reuse the scratch. A product of n
+work groups takes at most `CmSplitGroups` div n ranges (rounded down: none above half the budget),
+each of at least `CmSplitMinK` inputs in whole steps of 32 (only the last one shorter), at most
+65535 and as many as the scratch holds. The experts (`RecordLinearAt`) and matrices in parts
+are never split, as their callers count their dispatches; the reserves of `TQwen3Vulkan.NeedRoom`
+grew where their margin did not hold a second dispatch per product that may split (dense and
+experts of Gemma 4, per-layer inputs). Where the device has no memory left for the scratch,
+split-K turns itself off (`CmSplitGroups` 0) and the product runs as one dispatch.
+
+Budget of work groups (ranges of at least 256 inputs; rounded up in the first rows, down
+in the last), µs per matrix at 512 rows and tokens/s:
+
+| budget | 1024 x 1024 | 1024 x 2048 | 2048 x 1024 | 1024 x 3072 | 3072 x 1024 | pp512 | pp2048 |
+|---|---|---|---|---|---|---|---|
+| none | 32.8 | 63.4 | 33.4 | 98.5 | 43.0 | 41,100 | 50,600 |
+| 128, up | 22.5 | 36.9 | 33.4 | 55.3 | 43.0 | 46,700 | 50,500 |
+| 256, up | 18.4 | 28.7 | 28.2 | 37.3 | 46.5 | 47,500 | 53,800 |
+| 384, up | 18.4 | 32.8 | 32.0 | 45.1 | 46.6 | 46,000 | 50,500 |
+| 512, up | 18.4 | 31.0 | 30.7 | 40.8 | 39.0 | 48,000 | 50,000 |
+| 192, down | 20.5 | 32.9 | 33.4 | 46.7 | 43.0 | 48,900 | 50,500 |
+| 256, down | 18.4 | 28.7 | 28.1 | 37.3 | 43.0 | 50,200 | 53,500 |
+| 384, down | 18.4 | 32.8 | 31.9 | 45.1 | 46.6 | 45,800 | 52,200 |
+| 512, down | 18.4 | 31.2 | 30.7 | 40.9 | 46.7 | 46,300 | 51,400 |
+
+Ranges of at least 128 or 512 inputs were slower than 256 (budget 512: pp512 47,000 and
+45,500). Two ranges for 3072 x 1024 (192 work groups) cost more than they gain, hence the
+rounding down. The defaults are tuned on the RTX 5090 alone (170 multiprocessors); other
+devices take them over the environment of the benchmarks (`LAI_CM_SPLIT_GROUPS`,
+`LAI_CM_SPLIT_MIN_K`).
+
+| tokens/s | step 2 | split-K | without (`LAI_CM_SPLIT_GROUPS=0`) | llama.cpp b12977 |
+|---|---|---|---|---|
+| pp512 | 41,090 | 50,190 | 41,100 | 52,037 |
+| pp1024 | 53,597 | 57,700 | 54,137 | 49,201 |
+| pp2048 | 50,095 | 53,520 | 50,555 | 51,453 |
+| pp4096 | 44,020 | 46,445 | 44,136 | 50,448 |
+
+pp512 in the profile: GPU 8.97 ms (11.27 after step 2), linear 5.29 ms (8.09) plus 0.57 ms
+`splitsum.comp` in 140 dispatches, `flashcm` 1.61 ms, `attnmerge` 0.34 ms; host recording
+0.50 ms, wall time 10.2 ms against 9.8 ms for llama.cpp. Two runs each (mean), without: one run.
+
+`LinearSplitK` runs Q8_0, Q4_K and Q6_K in four shapes - one whole tile in 4 ranges, partial
+tiles of rows and outputs in 3 uneven ranges across the 256 inputs of a K-quant block, 7 ranges
+with a last one of 32 inputs, 20 rows in 8 ranges - with a bias and without, against the
+reference and against the same product as one dispatch, and checks exactly one split product
+and one product on the units per run. Three split products in one batch (one without a barrier
+asked for, a new command buffer, the next two in one command buffer) share the scratch, each
+against the reference; a matrix in parts runs on the units in three parts, never split.
+Leaving out the last range in `splitsum.comp` fails it (relative error 0.27-0.68 for the Q8_0
+shapes), so does a bias added in every range (0.025-0.054 for the Q8_0 shapes with a bias; the
+K-quants have no shape of 800 inputs).
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further

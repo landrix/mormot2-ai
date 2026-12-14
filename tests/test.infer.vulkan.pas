@@ -53,6 +53,8 @@ type
     procedure CleanUp; override;
     /// false (and SKIP or a failure) without a device
     function HasDevice: boolean;
+    /// LinearSplitK: several split products in one batch
+    procedure CheckSharedScratch(gpu: TInferVulkanBackend; ref: TInferCpuBackend);
     /// AttentionRangesMatchCpu for the tiny model in tests/data/infer-ref/aName
     // (any family of NewDecoderModel; aSub: a model in a subfolder of it), then
     // a branch back to 3 tokens
@@ -92,6 +94,13 @@ type
     // (gemm8.comp), against the reference; without a buffer for the parts
     // it raises
     procedure LinearInParts;
+    /// backlog B31 P2: split-K of gemm8.comp on the matrix units - products
+    // of few work groups in ranges of their inputs, summed by splitsum.comp:
+    // ranges of whole and of partial tiles, uneven ranges, ranges across the
+    // blocks of Q4_K, with a bias and without, against the reference and
+    // against the same product without split-K; a matrix in parts is never
+    // split (its dispatches are counted by the callers)
+    procedure LinearSplitK;
     /// phases 4c/4d: the tiny Qwen3 forward on the device against the CPU
     // reference - every row of a prompt longer than one chunk, decoding, a
     // reused prefix; F32 from safetensors (relative error), Q8_0 from GGUF
@@ -936,6 +945,280 @@ begin
           [INFER_DTYPE_NAME[kind], rows, e]);
       end;
     end;
+  finally
+    ref.Free;
+    gpu.Free;
+  end;
+end;
+
+procedure TTestInferVulkan.CheckSharedScratch(gpu: TInferVulkanBackend;
+  ref: TInferCpuBackend);
+const
+  ROWS: array[0..1] of integer = (128, 130);
+  NIN: array[0..1] of integer = (1024, 800);
+  NOUT: array[0..1] of integer = (64, 70);
+var
+  vk: TInferVulkan;
+  j, o: PtrInt;
+  x, y1, y2, wd, bias: array[0..1] of TSingleDynArray;
+  y3: TSingleDynArray;
+  wq: array[0..1] of RawByteString;
+  xb, yb: array[0..1] of TInferVkBuffer;
+  yb3: TInferVkBuffer;
+  splits: Int64;
+  e: double;
+begin
+  vk := gpu.Vulkan;
+  gpu.CmSplitMinK := 64;
+  for j := 0 to 1 do
+  begin
+    Fill(x[j], ROWS[j] * NIN[j], 131 + j, 3);
+    Fill(bias[j], NOUT[j], 133 + j, 1);
+    wq[j] := RandomQ8(NOUT[j], NIN[j], 135 + j);
+    SetLength(wd[j], NOUT[j] * NIN[j]);
+    for o := 0 to NOUT[j] - 1 do
+      InferRowToF32(pointer(wq[j]), idtQ8_0, o, NIN[j], @wd[j][o * NIN[j]]);
+    SetLength(y1[j], ROWS[j] * NOUT[j]);
+    SetLength(y2[j], ROWS[j] * NOUT[j]);
+    ref.Linear(pointer(x[j]), ROWS[j], NIN[j], InferWeight(pointer(wd[j]), idtF32),
+      NOUT[j], pointer(bias[j]), pointer(y1[j]));
+  end;
+  SetLength(y3, ROWS[0] * NOUT[0]);
+  FillCharFast(xb, SizeOf(xb), 0);
+  FillCharFast(yb, SizeOf(yb), 0);
+  yb3 := nil;
+  // before the lock: ClearWeights takes it too (not reentrant)
+  gpu.ClearWeights;
+  gpu.GpuLock;
+  try
+    for j := 0 to 1 do
+    begin
+      gpu.UploadLinear(InferWeight(pointer(wq[j]), idtQ8_0), NIN[j], NOUT[j]);
+      gpu.DeviceWeight(pointer(bias[j]), idtF32, Int64(NOUT[j]) * 4);
+      xb[j] := TInferVkBuffer.Create(vk, ROWS[j] * NIN[j] * 4, true);
+      yb[j] := TInferVkBuffer.Create(vk, ROWS[j] * NOUT[j] * 4, true);
+      vk.Upload(xb[j], 0, pointer(x[j]), ROWS[j] * NIN[j] * 4);
+    end;
+    yb3 := TInferVkBuffer.Create(vk, ROWS[0] * NOUT[0] * 4, true);
+    splits := gpu.CmSplitLinears;
+    vk.BatchBegin;
+    try
+      gpu.RecordLinear(xb[0], ROWS[0], NIN[0], InferWeight(pointer(wq[0]), idtQ8_0),
+        NOUT[0], yb[0], false, nil, pointer(bias[0]));
+      vk.BatchFlush;
+      gpu.RecordLinear(xb[1], ROWS[1], NIN[1], InferWeight(pointer(wq[1]), idtQ8_0),
+        NOUT[1], yb[1], false, nil, pointer(bias[1]));
+      gpu.RecordLinear(xb[0], ROWS[0], NIN[0], InferWeight(pointer(wq[0]), idtQ8_0),
+        NOUT[0], yb3, true, nil, pointer(bias[0]));
+    except
+      vk.BatchAbort;
+      raise;
+    end;
+    vk.BatchSubmit;
+    for j := 0 to 1 do
+      vk.Download(yb[j], 0, pointer(y2[j]), ROWS[j] * NOUT[j] * 4);
+    vk.Download(yb3, 0, pointer(y3), ROWS[0] * NOUT[0] * 4);
+  finally
+    yb3.Free;
+    for j := 0 to 1 do
+    begin
+      yb[j].Free;
+      xb[j].Free;
+    end;
+    gpu.GpuUnLock;
+  end;
+  CheckUtf8(gpu.CmSplitLinears = splits + 3, 'three products in input ranges (%)',
+    [gpu.CmSplitLinears - splits]);
+  for j := 0 to 1 do
+  begin
+    e := RelError(pointer(y2[j]), pointer(y1[j]), ROWS[j] * NOUT[j]);
+    CheckUtf8(e <= 2e-3, 'shared scratch, product %: relative error %', [j, e]);
+  end;
+  e := RelError(pointer(y3), pointer(y1[0]), ROWS[0] * NOUT[0]);
+  CheckUtf8(e <= 2e-3, 'shared scratch, product 0 again: relative error %', [e]);
+end;
+
+procedure TTestInferVulkan.LinearSplitK;
+const
+  // rows, inputs, outputs, CmSplitMinK: one whole tile in 4 ranges of 256;
+  // partial tiles of rows and outputs in 3 ranges of 352, 352 and 320 (across
+  // the 256 inputs of a Q4_K block); 7 ranges of 128, the last of 32 (Q8_0
+  // only: 800 inputs are no row of a K-quant); 20 rows in 8 ranges of 64
+  SHAPES: array[0..3, 0..3] of integer = ((128, 1024, 64, 256),
+    (130, 1024, 70, 288), (130, 800, 70, 96), (20, 512, 33, 64));
+  TYPES: array[0..2] of TInferDType = (idtQ8_0, idtQ4_K, idtQ6_K);
+var
+  gpu: TInferVulkanBackend;
+  ref: TInferCpuBackend;
+  vk: TInferVulkan;
+  t, i, o, rows, nin, nout, part: PtrInt;
+  kind: TInferDType;
+  x, bias, wd, y1, y2, y3: TSingleDynArray;
+  wq: RawByteString;
+  b: PSingleArray;
+  xb, yb, tb: TInferVkBuffer;
+  splits, units: Int64;
+  groups: integer;
+  e, e0: double;
+
+  // RecordLinear in a batch of its own, its result into y (aTemp: the buffer
+  // of the parts)
+  procedure Run(var y: TSingleDynArray; aTemp: TInferVkBuffer);
+  begin
+    SetLength(y, rows * nout);
+    vk.BatchBegin;
+    try
+      gpu.RecordLinear(xb, rows, nin, InferWeight(pointer(wq), kind), nout, yb,
+        true, aTemp, b);
+    except
+      vk.BatchAbort;
+      raise;
+    end;
+    vk.BatchSubmit;
+    vk.Download(yb, 0, pointer(y), rows * nout * 4);
+  end;
+
+begin
+  if not HasDevice then
+    exit;
+  gpu := TInferVulkanBackend.Create;
+  ref := TInferCpuBackend.Create;
+  try
+    if not gpu.UseCoopMat then
+    begin
+      AddConsole('SKIP split-K: no matrix units on %', [gpu.Vulkan.DeviceName]);
+      exit;
+    end;
+    CheckUtf8(gpu.CmSplitGroups > 0, 'split-K on by default (%)',
+      [gpu.CmSplitGroups]);
+    vk := gpu.Vulkan;
+    groups := gpu.CmSplitGroups;
+    for t := 0 to high(TYPES) do
+    begin
+      kind := TYPES[t];
+      for i := 0 to high(SHAPES) do
+      begin
+        rows := SHAPES[i, 0];
+        nin := SHAPES[i, 1];
+        nout := SHAPES[i, 2];
+        if nin mod INFER_DTYPE_BLOCK[kind] <> 0 then
+          continue;
+        Fill(x, rows * nin, 81 + i, 3);
+        Fill(bias, nout, 91 + i, 1);
+        b := nil;
+        if not odd(i) then
+          b := pointer(bias);
+        if kind = idtQ8_0 then
+          wq := RandomQ8(nout, nin, 101 + i)
+        else
+          wq := RandomK(kind, nout, nin, 111 + i + 10 * t);
+        SetLength(wd, nout * nin);
+        for o := 0 to nout - 1 do
+          InferRowToF32(pointer(wq), kind, o, nin, @wd[o * nin]);
+        SetLength(y1, rows * nout);
+        ref.Linear(pointer(x), rows, nin, InferWeight(pointer(wd), idtF32), nout,
+          b, pointer(y1));
+        xb := nil;
+        yb := nil;
+        // before the lock: ClearWeights takes it too (not reentrant)
+        gpu.ClearWeights;
+        gpu.GpuLock;
+        try
+          gpu.UploadLinear(InferWeight(pointer(wq), kind), nin, nout);
+          // a batch cannot upload: the bias beforehand (Codex review)
+          if b <> nil then
+            gpu.DeviceWeight(b, idtF32, Int64(nout) * 4);
+          xb := TInferVkBuffer.Create(vk, rows * nin * 4, true);
+          yb := TInferVkBuffer.Create(vk, rows * nout * 4, true);
+          vk.Upload(xb, 0, pointer(x), rows * nin * 4);
+          // in ranges of at least CmSplitMinK inputs (the last may be shorter)
+          gpu.CmSplitMinK := SHAPES[i, 3];
+          splits := gpu.CmSplitLinears;
+          units := gpu.CoopMatLinears;
+          Run(y2, nil);
+          CheckUtf8((gpu.CmSplitLinears = splits + 1) and
+            (gpu.CoopMatLinears = units + 1), '% % x % x % in input ranges',
+            [INFER_DTYPE_NAME[kind], rows, nin, nout]);
+          // the same without split-K: one dispatch, the same sum but for its
+          // order
+          gpu.CmSplitGroups := 0;
+          try
+            Run(y3, nil);
+          finally
+            gpu.CmSplitGroups := groups;
+          end;
+          CheckUtf8((gpu.CmSplitLinears = splits + 1) and
+            (gpu.CoopMatLinears = units + 2), '% % x % x % without split-K',
+            [INFER_DTYPE_NAME[kind], rows, nin, nout]);
+        finally
+          yb.Free;
+          xb.Free;
+          gpu.GpuUnLock;
+        end;
+        e := RelError(pointer(y2), pointer(y1), rows * nout);
+        e0 := RelError(pointer(y3), pointer(y1), rows * nout);
+        AddConsole('split-K % % x % x %: relative error % (without %)',
+          [INFER_DTYPE_NAME[kind], rows, nin, nout, e, e0]);
+        CheckUtf8(e <= 2e-3, '% % x % x % in input ranges: relative error %',
+          [INFER_DTYPE_NAME[kind], rows, nin, nout, e]);
+        CheckUtf8(RelError(pointer(y2), pointer(y3), rows * nout) <= 1e-4,
+          '% % x % x %: input ranges against one dispatch',
+          [INFER_DTYPE_NAME[kind], rows, nin, nout]);
+      end;
+    end;
+    // several split products in one batch share the scratch of the partial
+    // sums: A (no barrier asked for), a new command buffer, B (no barrier
+    // asked for), A again in the same command buffer as B - in 16 ranges of 64
+    // and 9 ranges of 96 (the last of 32); B to A again relies on the barrier
+    // RecordProduct puts after splitsum.comp alone (a new command buffer
+    // starts with one anyway); each against the reference
+    CheckSharedScratch(gpu, ref);
+    // a matrix in parts of 32 features (32, 32, 6): on the matrix units, but
+    // never in input ranges
+    kind := idtQ8_0;
+    rows := 130;
+    nin := 1024;
+    nout := 70;
+    part := 32;
+    b := nil;
+    Fill(x, rows * nin, 121, 3);
+    wq := RandomQ8(nout, nin, 122);
+    SetLength(wd, nout * nin);
+    for o := 0 to nout - 1 do
+      InferRowToF32(pointer(wq), kind, o, nin, @wd[o * nin]);
+    SetLength(y1, rows * nout);
+    ref.Linear(pointer(x), rows, nin, InferWeight(pointer(wd), idtF32), nout, nil,
+      pointer(y1));
+    gpu.MaxLinearBytes := part * (nin div 32) * 34;
+    CheckUtf8(gpu.LinearPart(kind, nin, nout) = part, 'parts of %',
+      [gpu.LinearPart(kind, nin, nout)]);
+    gpu.CmSplitMinK := 32;
+    xb := nil;
+    yb := nil;
+    tb := nil;
+    // before the lock: ClearWeights takes it too (not reentrant)
+    gpu.ClearWeights;
+    gpu.GpuLock;
+    try
+      gpu.UploadLinear(InferWeight(pointer(wq), kind), nin, nout);
+      xb := TInferVkBuffer.Create(vk, rows * nin * 4, true);
+      yb := TInferVkBuffer.Create(vk, rows * nout * 4, true);
+      tb := TInferVkBuffer.Create(vk, rows * part * 4, true);
+      vk.Upload(xb, 0, pointer(x), rows * nin * 4);
+      splits := gpu.CmSplitLinears;
+      units := gpu.CoopMatLinears;
+      Run(y2, tb);
+      CheckUtf8((gpu.CmSplitLinears = splits) and (gpu.CoopMatLinears = units + 3),
+        'parts on the matrix units, not in input ranges (% split, % on the units)',
+        [gpu.CmSplitLinears - splits, gpu.CoopMatLinears - units]);
+    finally
+      tb.Free;
+      yb.Free;
+      xb.Free;
+      gpu.GpuUnLock;
+    end;
+    e := RelError(pointer(y2), pointer(y1), rows * nout);
+    CheckUtf8(e <= 2e-3, 'parts on the matrix units: relative error %', [e]);
   finally
     ref.Free;
     gpu.Free;

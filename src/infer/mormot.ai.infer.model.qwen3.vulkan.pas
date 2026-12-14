@@ -565,21 +565,26 @@ const
   /// the shared memory of flash.comp in bytes: queries, a tile of keys or
   // values, the scores and three floats per query
   FLASH_SHARED = 32 * 32 * 16 + 16 * 32 * 16 + 32 * 16 * 4 + 3 * 32 * 4;
-  /// the dispatches of a layer (13 for attention and a dense block), and of
-  // one expert of a mixture of experts (6), with a margin: a batch with less
+  /// the dispatches of a layer (up to 15 for attention with a gate or a
+  // DeltaNet block, and a dense block - plus one for each of its 7 or 8
+  // products the backend splits over the inputs, split-K of RecordLinear:
+  // about 23 at most), and of one expert of a mixture of experts (6, never split:
+  // RecordLinearAt), with a margin: a batch with less
   // room left is submitted first - a model of hundreds of experts fills the
   // 4096 descriptor sets of a batch within one layer
   LAYER_ROOM = 32;
   /// the dispatches of the feed-forward half of a Gemma 4 layer with the
-  // dense block beside the experts (routed on the device: about 20), checked
+  // dense block beside the experts (routed on the device: about 20, plus one
+  // for each of the 4 products that may be split over the inputs), checked
   // again before it
-  DENSEMOE_ROOM = 24;
+  DENSEMOE_ROOM = 28;
   /// the dispatches after its experts: their norm, the sum, the FFN norm,
   // the residual, the layer scalar and the next input norm
   DENSEMOE_TAIL = 8;
   /// the dispatches of the per-layer input of a layer (Gemma 4 E2B / E4B):
-  // gate, GeGLU, projection, norm, residual
-  PLE_ROOM = 5;
+  // gate, GeGLU, projection, norm, residual - plus one for each of the 2
+  // products that may be split over the inputs
+  PLE_ROOM = 7;
   EXPERT_ROOM = 8;
 
 /// the key ranges fPart holds for aMost ranges of aRows rows: a decoded
@@ -1908,7 +1913,8 @@ begin
   h := c.Hidden;
   cd := fModel.LinChannels;
   vd := c.LinValueHeads * c.LinValueDim;
-  // the four projections of the normed rows side by side
+  // the four projections of the normed rows side by side (a product split
+  // over its inputs brings two barriers)
   fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.LinQkv, cd, aCtx.fDevQkv, false);
   fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.LinZ, vd, aCtx.fDevZ, false);
   fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.LinB, c.LinValueHeads,
@@ -2121,7 +2127,8 @@ begin
   ly := @fModel.Layers[aLayer];
   h := fModel.Config.Hidden;
   f := fModel.FfnWidth(aLayer); // Gemma 4 E2B: twice as wide in some layers
-  // gate and up side by side, the activation, down
+  // gate and up side by side (a product split over its inputs brings two
+  // barriers), the activation, down
   fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.Gate, f, aCtx.fDevGate, false);
   fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.Up, f, aCtx.fDevUp);
   RecordGlu(aCtx.fDevGate, aCtx.fDevUp, aRows * f);
@@ -2343,8 +2350,9 @@ begin
     at := past;
     aCtx.fTailRows := 0;
     // the input norm of layer 0; every later one comes with the residual of
-    // the layer before (addnorm) - the zeroing may have filled the batch
-    NeedRoom(3);
+    // the layer before (addnorm) - the zeroing may have filled the batch; the
+    // projection of the per-layer inputs may take two dispatches (split-K)
+    NeedRoom(4);
     // the per-layer inputs of every layer, from the embeddings
     if w > 0 then
       RecordPerLayerInputs(aCtx, n);
@@ -2403,7 +2411,8 @@ begin
         share := c.Spec[l].KvShare > 0;
         src := fModel.KvLayer(l);
         // attention block: the three projections side by side (no barrier
-        // between them: they only read fDevH), then per head the norms, rotary
+        // between them: they only read fDevH - but a product split over its
+        // inputs brings two), then per head the norms, rotary
         // positions and the store of k and v into the cache
         // (a shared layer: no K and V after it, the barrier comes with Q)
         if c.Spec[l].OutputGate then
@@ -2588,7 +2597,8 @@ begin
     if (outRows > 0) or (aNormed <> nil) then
     begin
       // the norm, then one dispatch per part of the head (the copies take no
-      // descriptor set)
+      // descriptor set; a head in one part may take two, split-K - within
+      // the margin of 4)
       NeedRoom((c.VocabSize + fHeadPart - 1) div fHeadPart + 4);
       if outRows <= 1 then
       begin

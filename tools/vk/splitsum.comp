@@ -1,0 +1,30 @@
+// LandrixAI - y[i] = part[i] + part[n + i] + ... + bias[biasOff + i % nout]:
+// the partial sums of a split-K product of gemm8.comp -DCOOPMAT (backlog B31
+// P2), in a fixed order (the result does not depend on the work groups)
+// - n = rows * nout values, splits partial sums of each one after another in
+//   part; the work groups loop over the values (at most 65535 of them)
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer BufP { float part[]; };
+layout(std430, binding = 1) readonly buffer BufB { float bias[]; };
+layout(std430, binding = 2) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform Push {
+  uint n, nout, splits, hasBias, biasOff;
+} p;
+
+void main()
+{
+  uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint i = gl_GlobalInvocationID.x; i < p.n; i += stride)
+  {
+    float s = part[i];
+    for (uint k = 1u; k < p.splits; k++)
+      s += part[k * p.n + i];
+    if (p.hasBias != 0u)
+      s += bias[p.biasOff + i % p.nout];
+    y[i] = s;
+  }
+}

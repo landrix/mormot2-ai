@@ -51,8 +51,14 @@ type
   protected
     fVk: TInferVulkan;
     fLinear, fLinear8, fLinear8Sg, fGemm8: TInferVkPipeline;
-    // gemm8.comp on the matrix units (-DCOOPMAT, backlog B31)
-    fGemmCm: TInferVkPipeline;
+    // gemm8.comp on the matrix units (-DCOOPMAT, backlog B31), and
+    // splitsum.comp for its split-K form
+    fGemmCm, fSplitSum: TInferVkPipeline;
+    // the partial sums of split-K: GEMM_CM_PART_BYTES, made on first use and
+    // never resized (a recorded batch may still point at it)
+    fCmPart: TInferVkBuffer;
+    fCmSplitGroups, fCmSplitMinK: integer;
+    fCmSplitLinears: Int64;
     // linear8.comp for the experts chosen on the device (-DIDS), both builds
     fLinear8Ids, fLinear8IdsSg: TInferVkPipeline;
     // matvec8.comp with 1 or 2 features per 32 invocations, per LINEAR_DTYPE
@@ -83,6 +89,19 @@ type
     // allow it, else linear.comp - the subgroup builds when UseSubgroups
     function LinearShape(aType: TInferDType; aIn, aRows, aOut: PtrInt;
       out aX, aY: cardinal): TInferVkPipeline;
+    // split-K of gemm8.comp -DCOOPMAT: how many input ranges for aGroups work
+    // groups (1: none), and the inputs of each in aK
+    function CmSplits(aIn, aRows, aOut: PtrInt; aGroups: Int64;
+      out aK: cardinal): integer;
+    // record a product through pipe - fGemmCm in key ranges and splitsum.comp
+    // where CmSplits says so (then always followed by a barrier: fCmPart is
+    // reused), else as one dispatch; aBuffers = weights, x, bias, y, the
+    // weights from byte aOffset (aBytes, 0: the whole buffer), aPush a
+    // TLinearPush; aSplit false keeps one dispatch (for callers that count
+    // their dispatches: the experts and the matrices in parts)
+    procedure RecordProduct(pipe: TInferVkPipeline;
+      const aBuffers: array of TInferVkBuffer; aOffset, aBytes: Int64;
+      var aPush; gx, gy: cardinal; aBarrier, aSplit: boolean);
   public
     /// the CPU part as TInferCpuFastBackend.Create, plus the Vulkan device
     // (TInferVulkan.Create: raises EInferVulkan without one)
@@ -114,8 +133,10 @@ type
     // (DeviceWeight), as a batch cannot upload; no bias for a matrix in parts
     // - a matrix larger than one binding (LinearPart < aOut) goes part by
     // part into aTemp - at least [aRows, LinearPart] floats, given by the
-    // caller (no buffer is made or freed while a batch is recorded) - whose
-    // rows are then copied into y; the weights uploaded by UploadLinear
+    // caller (no buffer of the caller's is made or freed while a batch is
+    // recorded; the scratch of split-K is made once, at the first split, and
+    // kept) - whose rows are then copied into y; the weights uploaded by
+    // UploadLinear
     procedure RecordLinear(x: TInferVkBuffer; aRows, aIn: PtrInt;
       const w: TInferWeight; aOut: PtrInt; y: TInferVkBuffer;
       aBarrier: boolean = true; aTemp: TInferVkBuffer = nil;
@@ -195,6 +216,18 @@ type
     /// how many Linear dispatches were recorded for the matrix units
     // (UseCoopMat) - for tests
     property CoopMatLinears: Int64 read fCoopMatLinears;
+    /// split-K on the matrix units (backlog B31 P2): the budget of work groups
+    // (GEMM_CM_SPLIT_GROUPS) - a product of n work groups cuts its inputs into
+    // budget div n ranges at most (none above half the budget),
+    // summed by splitsum.comp - a matrix of few outputs then fills the GPU;
+    // 0 = never (also set when the device has no memory left for the scratch
+    // of the partial sums)
+    property CmSplitGroups: integer read fCmSplitGroups write fCmSplitGroups;
+    /// the inputs of one such range at least (GEMM_CM_SPLIT_MIN_K) - but the
+    // last range of a product, which may be shorter
+    property CmSplitMinK: integer read fCmSplitMinK write fCmSplitMinK;
+    /// how many products ran in input ranges - for tests
+    property CmSplitLinears: Int64 read fCmSplitLinears;
     /// the bytes of a weight binding at most, below maxStorageBufferRange -
     // 0 (default): the device limit; for tests of LinearPart - change it,
     // then ClearWeights (a TQwen3Vulkan uploads in the new parts)
@@ -239,6 +272,14 @@ const
   GEMM_CM_SHARED = 2 * (GEMM_CM_ROWS + GEMM_CM_N) * (GEMM_CM_K + 8) +
     4 * 256 * GEMM_CM_NSG;
 
+  /// split-K (CmSplitGroups, CmSplitMinK): a product of n work groups is cut
+  // into GEMM_CM_SPLIT_GROUPS div n ranges of its inputs at most (none
+  // above half the budget), of GEMM_CM_SPLIT_MIN_K inputs or more but the
+  // last, the partial sums within GEMM_CM_PART_BYTES
+  GEMM_CM_SPLIT_GROUPS = 256;
+  GEMM_CM_SPLIT_MIN_K = 256;
+  GEMM_CM_PART_BYTES = 32 shl 20;
+
   /// from this many rows on a Linear runs the tiled gemm8.comp (UseGemm)
   GEMM_ROWS = 16;
 
@@ -247,6 +288,12 @@ type
   TLinearPush = record
     Rows, InCount, OutCount, DType, HasBias: cardinal;
     BiasOff: cardinal; // the first bias of the matrix in the bias binding
+    KSplit: cardinal; // gemm8.comp -DCOOPMAT: the inputs of work group z (0: all)
+  end;
+
+  /// the push constants of tools/vk/splitsum.comp
+  TSplitSumPush = record
+    N, NOut, Splits, HasBias, BiasOff: cardinal;
   end;
 
   /// the push constants of linear8.comp built with -DIDS
@@ -319,8 +366,13 @@ begin
     fGemmCm := TInferVkPipeline.Create(fVk, @SPV_GEMM8_CM, length(SPV_GEMM8_CM), 4,
       SizeOf(TLinearPush), {fullsubgroups=}true);
     fGemmCm.Name := 'linear';
+    fSplitSum := TInferVkPipeline.Create(fVk, @SPV_SPLITSUM, length(SPV_SPLITSUM), 3,
+      SizeOf(TSplitSumPush));
+    fSplitSum.Name := 'splitsum';
     fUseCoopMat := true;
   end;
+  fCmSplitGroups := GEMM_CM_SPLIT_GROUPS;
+  fCmSplitMinK := GEMM_CM_SPLIT_MIN_K;
   if (fVk.ApiVersion >= VK_API_VERSION_1_1) and
      (fVk.SubgroupStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
      (fVk.SubgroupOperations and (VK_SUBGROUP_FEATURE_BASIC_BIT or
@@ -387,6 +439,8 @@ begin
     FreeAndNil(fNoBias);
     FreeAndNil(fGemm8);
     FreeAndNil(fGemmCm);
+    FreeAndNil(fSplitSum);
+    FreeAndNil(fCmPart);
     for f := low(fMatvec) to high(fMatvec) do
       for i := low(fMatvec[f]) to high(fMatvec[f]) do
       begin
@@ -596,6 +650,7 @@ begin
   push.DType := LINEAR_DTYPE[w.DType];
   push.HasBias := ord(aBias <> nil);
   push.BiasOff := 0;
+  push.KSplit := 0;
   part := LinearPart(w.DType, aIn, aOut);
   if part >= aOut then
   begin
@@ -605,8 +660,8 @@ begin
       bias := fNoBias
     else
       bias := DeviceWeight(aBias, idtF32, Int64(aOut) * 4);
-    fVk.BatchDispatch(pipe, [DeviceWeight(w.Data, w.DType, aOut * rowBytes), x,
-      bias, y], @push, gx, gy, 1, aBarrier);
+    RecordProduct(pipe, [DeviceWeight(w.Data, w.DType, aOut * rowBytes), x,
+      bias, y], 0, 0, push, gx, gy, aBarrier, true);
     exit;
   end;
   if aBias <> nil then
@@ -625,12 +680,110 @@ begin
       n := part;
     push.OutCount := n;
     pipe := LinearShape(w.DType, aIn, aRows, n, gx, gy);
-    fVk.BatchDispatch(pipe, [DeviceWeight(PAnsiChar(w.Data) + Int64(o) * rowBytes,
-      w.DType, n * rowBytes), x, fNoBias, aTemp], @push, gx, gy, 1, true);
+    RecordProduct(pipe, [DeviceWeight(PAnsiChar(w.Data) + Int64(o) * rowBytes,
+      w.DType, n * rowBytes), x, fNoBias, aTemp], 0, 0, push, gx, gy, true, false);
     fVk.BatchCopyRows(aTemp, 0, Int64(n) * 4, y, Int64(o) * 4, Int64(aOut) * 4,
       Int64(n) * 4, aRows);
     inc(o, n);
   end;
+end;
+
+function TInferVulkanBackend.CmSplits(aIn, aRows, aOut: PtrInt; aGroups: Int64;
+  out aK: cardinal): integer;
+var
+  s, most: Int64;
+  k: PtrInt;
+begin
+  result := 1;
+  aK := 0;
+  if (fCmSplitGroups <= 0) or (aGroups >= fCmSplitGroups) or (aGroups < 1) then
+    exit;
+  // rounded down: a product near the budget gains less from two ranges than
+  // their sum costs (3072 outputs of 512 rows, 192 groups, on an RTX 5090)
+  s := fCmSplitGroups div aGroups;
+  // the work groups of one dispatch along z (maxComputeWorkGroupCount[2] is
+  // at least 65535)
+  if s > 65535 then
+    s := 65535;
+  // ranges of CmSplitMinK inputs or more
+  if fCmSplitMinK > GEMM_CM_K then
+    most := aIn div fCmSplitMinK
+  else
+    most := aIn div GEMM_CM_K;
+  if s > most then
+    s := most;
+  // the partial sums within fCmPart (and one binding)
+  most := GEMM_CM_PART_BYTES;
+  if fVk.MaxStorageRange < most then
+    most := fVk.MaxStorageRange;
+  most := most div (Int64(aRows) * aOut * 4);
+  if s > most then
+    s := most;
+  if s <= 1 then
+    exit;
+  // whole steps of GEMM_CM_K per range, the last one shorter - down to
+  // GEMM_CM_K inputs, below CmSplitMinK (the rounding up of the others)
+  k := (aIn + s - 1) div s;
+  k := (k + GEMM_CM_K - 1) div GEMM_CM_K * GEMM_CM_K;
+  s := (aIn + k - 1) div k;
+  if s <= 1 then
+    exit;
+  result := s;
+  aK := k;
+end;
+
+procedure TInferVulkanBackend.RecordProduct(pipe: TInferVkPipeline;
+  const aBuffers: array of TInferVkBuffer; aOffset, aBytes: Int64;
+  var aPush; gx, gy: cardinal; aBarrier, aSplit: boolean);
+var
+  push: TLinearPush absolute aPush;
+  gp: TLinearPush;
+  sp: TSplitSumPush;
+  s: integer;
+  k: cardinal;
+  n, groups: Int64;
+begin
+  s := 1;
+  if aSplit and (pipe = fGemmCm) then
+    s := CmSplits(push.InCount, push.Rows, push.OutCount, Int64(gx) * gy, k);
+  if (s > 1) and (fCmPart = nil) then
+    try
+      fCmPart := TInferVkBuffer.Create(fVk, GEMM_CM_PART_BYTES, true);
+    except
+      on EInferVulkan do
+      begin
+        // no device memory left for the scratch: no split-K from now on, the
+        // product as one dispatch (Codex review) - for the lifetime of the
+        // backend; any other error of the device shows at the next submit
+        fCmSplitGroups := 0;
+        s := 1;
+      end;
+    end;
+  if s <= 1 then
+  begin
+    fVk.BatchDispatchAt(pipe, aBuffers, [aOffset, 0, 0, 0], [aBytes, 0, 0, 0],
+      @push, gx, gy, 1, aBarrier);
+    exit;
+  end;
+  // the partial sums of each range into fCmPart, then their sum (and the
+  // bias) into y
+  inc(fCmSplitLinears);
+  gp := push;
+  gp.KSplit := k;
+  gp.HasBias := 0; // the bias once, in splitsum.comp
+  fVk.BatchDispatchAt(pipe, [aBuffers[0], aBuffers[1], fNoBias, fCmPart],
+    [aOffset, 0, 0, 0], [aBytes, 0, 0, 0], @gp, gx, gy, s, true);
+  n := Int64(push.Rows) * push.OutCount;
+  sp.N := cardinal(n);
+  sp.NOut := push.OutCount;
+  sp.Splits := s;
+  sp.HasBias := push.HasBias;
+  sp.BiasOff := push.BiasOff;
+  groups := (n + 255) shr 8;
+  if groups > 65535 then
+    groups := 65535; // splitsum.comp loops over the values
+  fVk.BatchDispatch(fSplitSum, [fCmPart, aBuffers[2], aBuffers[3]], @sp, cardinal(groups),
+    1, 1, true);
 end;
 
 procedure TInferVulkanBackend.RecordLinearAt(x: TInferVkBuffer; aRows,
@@ -672,9 +825,10 @@ begin
     push.BiasOff := aBiasFirst;
     bias := aBias;
   end;
+  push.KSplit := 0;
   pipe := LinearShape(aType, aIn, aRows, aOut, gx, gy);
-  fVk.BatchDispatchAt(pipe, [aWeight, x, bias, y], [aOffset, 0, 0, 0],
-    [bytes, 0, 0, 0], @push, gx, gy, 1, aBarrier);
+  RecordProduct(pipe, [aWeight, x, bias, y], aOffset, bytes, push, gx, gy, aBarrier,
+    false);
 end;
 
 function TInferVulkanBackend.GpuLinearIds(aType: TInferDType; aIn: PtrInt;
@@ -818,6 +972,7 @@ begin
     push.BiasOff := 0;
     push.DType := LINEAR_DTYPE[w.DType];
     push.HasBias := ord(bias <> nil);
+    push.KSplit := 0; // one dispatch: no split-K outside a batch
     pipe := LinearShape(w.DType, aIn, aRows, aOut, gx, gy);
     fVk.Run(pipe, [wb, xb, bb, yb], @push, gx, gy);
     fVk.Download(yb, 0, y, Int64(aRows) * aOut * 4);

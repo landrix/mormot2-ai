@@ -21,6 +21,25 @@ the full reports of the inference engine are in
   `librosa.resample`, both log-mel front ends (Qwen3-ASR, Parakeet), the encoder and the
   text handling against transformers 5.19.0, the input gain against the `qwen-asr`
   package 0.0.6.
+- **Split-K for the products on the matrix units of the GPU** (backlog B31, slice P2): a
+  product on the matrix units (`gemm8.comp -DCOOPMAT`) of n work groups cuts its inputs
+  into at most `TInferVulkanBackend.CmSplitGroups` div n ranges (a budget of 256 work groups; none
+  above half the budget) of at least `CmSplitMinK` (256) inputs, only the last one
+  shorter: one work group per tile and range, the partial sums in a
+  scratch buffer of 32 MiB (made at the first split), summed with the bias by the new
+  `tools/vk/splitsum.comp`. Before, a matrix of 1024 outputs at 512 rows ran in 64 work
+  groups on the 170 multiprocessors of an RTX 5090, and its time grew with the inputs.
+  `CmSplitLinears` counts the split products; `llm-bench` and `linear-bench` take
+  `LAI_CM_SPLIT_GROUPS` (0: no split) and `LAI_CM_SPLIT_MIN_K`. The experts and matrices in
+  parts are never split (their callers count their dispatches); the dispatch reserves of
+  `TQwen3Vulkan` grew where their margin did not hold a second dispatch per product that
+  may split. Without device memory for the scratch, split-K turns itself off. Qwen3-0.6B Q8_0 on the RTX 5090:
+  pp512 41,100 -> 50,200, pp1024 53,600 -> 57,700, pp2048 50,100 -> 53,500, pp4096
+  44,000 -> 46,400 tokens/s (llama.cpp b12977: 52,000 / 49,200 / 51,500 / 50,400); 1024 x
+  3072 (outputs x inputs) at 512 rows 99 -> 37 µs, GPU time of pp512 11.3 -> 9.0 ms. `LinearSplitK` checks
+  uneven ranges, ranges across K-quant blocks, partial tiles and the bias against the
+  reference and against one dispatch, three split products sharing the scratch in one
+  batch, and that a matrix in parts stays whole.
 - **Prefill attention on the matrix units of the GPU** (backlog B31, slice P2):
   `tools/vk/flashcm.comp` computes the attention of 16 rows or more as flash attention on
   `VK_KHR_cooperative_matrix` - 64 queries per work group, tiles of 32 keys, Q·Kᵀ and P·V

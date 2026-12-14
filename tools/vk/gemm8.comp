@@ -19,6 +19,10 @@
 //   loads issued before this step's products; a whole tile without a bias is
 //   stored straight from the matrix units, any other one block by block
 //   through shared memory; its pipeline requires full subgroups (SPIR-V 1.3)
+// - split-K (backlog B31 P2): with kSplit > 0 the work group z sums the
+//   inputs z * kSplit .. (z + 1) * kSplit - 1 alone and writes its partial
+//   sums, without a bias, at z * rows * nout of y - splitsum.comp adds them
+//   up; a matrix of few outputs then fills more of the GPU
 // - NSG, CK, CN and RPS must match GEMM_CM_* of the backend; on the RTX 5090
 //   (Qwen3-0.6B Q8_0, pp512) 8, 32, 64, 1 was the fastest of those measured -
 //   larger tiles leave too few work groups for 512 rows, more products per
@@ -75,6 +79,7 @@ layout(std430, binding = 3) writeonly buffer BufY { float y[]; };
 layout(push_constant) uniform Push {
   uint rows, nin, nout, dtype, hasBias;
   uint biasOff; // the first bias of the matrix (slice D5d2: an expert's row)
+  uint kSplit; // COOPMAT: the inputs of work group z (0: all of them)
 } p;
 
 #ifdef COOPMAT
@@ -326,14 +331,14 @@ float wr[WC][8];
 
 // the registers of step k0: global loads, issued before the products of the
 // step before them run
-void fetch(uint t, uint r0, uint o0, uint rowBytes, uint k0)
+void fetch(uint t, uint r0, uint o0, uint rowBytes, uint k0, uint kEnd)
 {
   [[unroll]] for (uint i = 0u; i < XC; i++)
   {
     uint c = t + i * NINV;
     uint r = r0 + c / (TK / 16u);
     uint lk = (c % (TK / 16u)) * 16u;
-    if ((r < p.rows) && (k0 < p.nin))
+    if ((r < p.rows) && (k0 < kEnd))
     {
       uint xi = (r * p.nin + k0 + lk) >> 2;
       for (uint k = 0u; k < 4u; k++)
@@ -348,7 +353,7 @@ void fetch(uint t, uint r0, uint o0, uint rowBytes, uint k0)
     uint c = t + i * NINV;
     uint o = o0 + c / (TK / 8u);
     uint lk = (c % (TK / 8u)) * 8u;
-    if ((o < p.nout) && (k0 < p.nin))
+    if ((o < p.nout) && (k0 < kEnd))
       weights8(o * rowBytes, k0 + lk, wr[i]);
     else
       for (uint k = 0u; k < 8u; k++)
@@ -393,14 +398,27 @@ void main()
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[RPS * NB];
   [[unroll]] for (uint a = 0u; a < RPS * NB; a++)
     acc[a] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-  fetch(t, r0, o0, rowBytes, 0u);
-  for (uint k0 = 0u; k0 < p.nin; k0 += TK)
+  // the inputs of this work group, and where its sums go (split-K: the
+  // partial sums of range z, without a bias)
+  uint kBeg = 0u;
+  uint kEnd = p.nin;
+  uint yOff = 0u;
+  bool hasBias = p.hasBias != 0u;
+  if (p.kSplit != 0u)
+  {
+    kBeg = gl_WorkGroupID.z * p.kSplit;
+    kEnd = min(p.nin, kBeg + p.kSplit);
+    yOff = gl_WorkGroupID.z * p.rows * p.nout;
+    hasBias = false;
+  }
+  fetch(t, r0, o0, rowBytes, kBeg, kEnd);
+  for (uint k0 = kBeg; k0 < kEnd; k0 += TK)
   {
     barrier(); // the previous step has read xh / wh
     stage(t);
     barrier();
     // the next step's loads run while the matrix units sum this one
-    fetch(t, r0, o0, rowBytes, k0 + TK);
+    fetch(t, r0, o0, rowBytes, k0 + TK, kEnd);
     [[unroll]] for (uint kk = 0u; kk < TK; kk += 16u)
     {
       // A: rows of [row][k]; B (k x feature): [feature][k] is its
@@ -420,11 +438,11 @@ void main()
   }
   // a whole tile without a bias: straight from the matrix units - its rows
   // 16-byte aligned, as their stores want (else through shared memory)
-  if ((p.hasBias == 0u) && ((p.nout & 3u) == 0u) && (r0 + TM <= p.rows) &&
+  if (!hasBias && ((p.nout & 3u) == 0u) && (r0 + TM <= p.rows) &&
       (o0 + TN <= p.nout))
   {
     [[unroll]] for (uint a = 0u; a < RPS * NB; a++)
-      coopMatStore(acc[a], y, (r0 + sr + (a / NB) * 16u) * p.nout + o0 +
+      coopMatStore(acc[a], y, yOff + (r0 + sr + (a / NB) * 16u) * p.nout + o0 +
         (a % NB) * 16u, p.nout, gl_CooperativeMatrixLayoutRowMajor);
     return;
   }
@@ -443,9 +461,9 @@ void main()
       if ((r < p.rows) && (o < p.nout))
       {
         float b = 0.0;
-        if (p.hasBias != 0u)
+        if (hasBias)
           b = bias[p.biasOff + o];
-        y[r * p.nout + o] = ys[sg * 256u + i] + b;
+        y[yOff + r * p.nout + o] = ys[sg * 256u + i] + b;
       }
     }
     subgroupBarrier(); // read before the next block overwrites it
