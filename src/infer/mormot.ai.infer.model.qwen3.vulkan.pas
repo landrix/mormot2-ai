@@ -392,6 +392,15 @@ type
       read fRouteMaxDiff;
   end;
 
+var
+  /// token rows per recorded batch of a Forward at most - fewer where a
+  // dispatch would have more than 65535 work groups or a binding would be too
+  // large (TQwen3Vulkan.ChunkRows); 1024 measured fastest on an RTX 5090
+  // (backlog B31 P2: a matrix product of 256 rows took about as long as one of
+  // 512, pp1024 20,900 -> 39,200 tokens/s against 256) - the tests lower it to
+  // cover the borders of chunks
+  Qwen3VulkanChunkRows: PtrInt = 1024;
+
 
 implementation
 
@@ -465,9 +474,10 @@ type
   end;
 
 const
-  /// token rows per recorded batch at most: every dispatch dimension stays
-  // below 65535 work groups (rows * Intermediate / 128 for SwiGLU)
-  CHUNK_MAX = 256;
+  /// the logits of every row of a chunk (rows * vocabulary floats, on the
+  // device and again to read back): the chunk rows are halved down to this
+  // size, as TQwen3Cuda does
+  LOGITS_MAX = 256 shl 20;
   /// the queries of one attention.comp work group at most (MAXQ there): the
   // heads of one KV head times rows, which share every key and value read
   ATTENTION_QUERIES = 8;
@@ -1334,8 +1344,11 @@ var
 begin
   c := fModel.Config;
   result := aCount;
-  if result > CHUNK_MAX then
-    result := CHUNK_MAX;
+  if (Qwen3VulkanChunkRows > 0) and (result > Qwen3VulkanChunkRows) then
+    result := Qwen3VulkanChunkRows;
+  // RecordLinear takes at most 65535 rows (whatever Qwen3VulkanChunkRows says)
+  if result > 65535 then
+    result := 65535;
   // an element-wise dispatch (one invocation per value, 128 per work group)
   // has at most 65535 work groups
   widest := fModel.MaxFfnWidth;
@@ -1358,13 +1371,19 @@ begin
   // gatednorm.comp: one per row and value head of a DeltaNet layer
   if fRecurrent and (Int64(result) * c.LinValueHeads > 65535) then
     result := 65535 div c.LinValueHeads;
+  // the projected q, k and v of every row of a DeltaNet layer in one binding
+  // (the widest scratch the element-wise limit above leaves out)
+  if fRecurrent and (Int64(result) * fModel.LinChannels * 4 > fVk.MaxStorageRange) then
+    result := fVk.MaxStorageRange div (Int64(fModel.LinChannels) * 4);
   // the per-layer inputs of every layer of the rows in one binding
   if (c.PerLayerInput > 0) and (Int64(result) * c.Layers * c.PerLayerInput * 4 >
      fVk.MaxStorageRange) then
     result := fVk.MaxStorageRange div (Int64(c.Layers) * c.PerLayerInput * 4);
-  // the logits of every row of the chunk in one buffer
+  // the logits of every row of the chunk in one buffer, and as much to read
+  // back: no larger than the device binds, nor than LOGITS_MAX
   if aAllLogits then
-    while (result > 1) and (Int64(result) * c.VocabSize * 4 > fVk.MaxStorageRange) do
+    while (result > 1) and ((Int64(result) * c.VocabSize * 4 > fVk.MaxStorageRange) or
+          (Int64(result) * c.VocabSize * 4 > LOGITS_MAX)) do
       result := result shr 1;
 end;
 

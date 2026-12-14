@@ -336,12 +336,17 @@ type
       read fRouteMaxDiff;
   end;
 
+var
+  /// token rows per chunk of a Forward at most - fewer for the logits of
+  // every row (TQwen3Cuda.ChunkRows); 1024 measured fastest on an RTX 5090
+  // (backlog B31 P2: pp1024 14,200 -> 26,400 tokens/s against 256) - the
+  // tests lower it to cover the borders of chunks
+  Qwen3CudaChunkRows: PtrInt = 1024;
+
 
 implementation
 
 const
-  /// token rows per chunk at most
-  CHUNK_MAX = 256;
   /// the logits of every row of a chunk (rows * vocabulary floats): the
   // chunk rows are halved down to this size
   LOGITS_MAX = 256 shl 20;
@@ -936,8 +941,11 @@ var
 begin
   c := fModel.Config;
   result := aCount;
-  if result > CHUNK_MAX then
-    result := CHUNK_MAX;
+  if (Qwen3CudaChunkRows > 0) and (result > Qwen3CudaChunkRows) then
+    result := Qwen3CudaChunkRows;
+  // EnqueueLinear takes at most 65535 rows (whatever Qwen3CudaChunkRows says)
+  if result > 65535 then
+    result := 65535;
   // the logits of every row of the chunk in one buffer
   if aAllLogits then
     while (result > 1) and (Int64(result) * c.VocabSize * 4 > LOGITS_MAX) do

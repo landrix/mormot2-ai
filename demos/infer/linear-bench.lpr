@@ -21,6 +21,11 @@
 //   features per warp (MatvecPairsFrom of either backend; 999999: never);
 //   LAI_MATVEC=0 / 1: one-row products through linear8 / matvec8 (UseMatvec;
 //   unset: the backend's default)
+// - LAI_ROWS=<n>: n rows through every matrix as a prefill does (default 1),
+//   reported with the GFLOP/s of the products (Vulkan leaves out a matrix
+//   whose n rows of inputs or outputs exceed one binding); LAI_COOPMAT=0 / 1: Vulkan
+//   prefill products on the matrix units or not (UseCoopMat; unset: the
+//   backend's default)
 //
 //   usage: linear-bench file.gguf [vulkan | cuda] [rounds=5]
 //   e.g.   linear-bench qwen3.8-27b-q4_k_m.gguf cuda
@@ -71,6 +76,8 @@ var
   groups: TGroupDynArray;
   mode: RawUtf8;
   rounds: integer;
+  /// rows per product: 1 as a decode step, more as a prefill (LAI_ROWS)
+  rows: integer;
 
 procedure Collect(aVulkan: TInferVulkanBackend; aCuda: TInferCudaBackend);
 var
@@ -125,7 +132,7 @@ procedure FillX(var aX: TSingleDynArray);
 var
   i: PtrInt;
 begin
-  SetLength(aX, MaxOf(true));
+  SetLength(aX, rows * MaxOf(true));
   for i := 0 to high(aX) do
     aX[i] := ((i * 7919) mod 2001 - 1000) / 1000;
 end;
@@ -152,7 +159,7 @@ begin
     Collect(nil, be);
     FillX(host);
     x := TInferCuBuffer.Create(be.Cuda, length(host) * 4);
-    y := TInferCuBuffer.Create(be.Cuda, MaxOf(false) * 4);
+    y := TInferCuBuffer.Create(be.Cuda, rows * MaxOf(false) * 4);
     be.GpuLock;
     try
       x.Upload(0, pointer(host), length(host) * 4);
@@ -169,7 +176,7 @@ begin
             for i := 0 to high(groups[g].Data) do
             begin
               w.Data := groups[g].Data[i];
-              be.EnqueueLinear(x, 1, groups[g].InCount, w, groups[g].OutCount, y);
+              be.EnqueueLinear(x, rows, groups[g].InCount, w, groups[g].OutCount, y);
             end;
           be.Cuda.CaptureEnd(groups[g].Exec); // and runs it once
         except
@@ -225,18 +232,39 @@ begin
     be.MatvecPairsFrom := StrToInt(GetEnvironmentVariable('LAI_PAIRS'));
   if GetEnvironmentVariable('LAI_MATVEC') <> '' then
     be.UseMatvec := GetEnvironmentVariable('LAI_MATVEC') = '1';
+  if GetEnvironmentVariable('LAI_COOPMAT') <> '' then
+    be.UseCoopMat := GetEnvironmentVariable('LAI_COOPMAT') = '1';
   x := nil;
   y := nil;
   temp := nil;
   try
     vk := be.Vulkan;
-    ConsoleWrite('vulkan: % (type %)', [vk.DeviceName, vk.DeviceType]);
+    ConsoleWrite('vulkan: % (type %), % rows, matrix units % (asked %)',
+      [vk.DeviceName, vk.DeviceType, rows, vk.CoopMat, be.UseCoopMat]);
     if not vk.HasTimestamps then
       raise EInferError.Create('linear-bench: no timestamps on this device');
     Collect(be, nil);
+    // the input and the output of a product are bound whole: a group whose
+    // rows of inputs or outputs exceed one binding is left out
+    g := 0;
+    while g < length(groups) do
+      if (Int64(rows) * groups[g].OutCount * 4 > vk.MaxStorageRange) or
+         (Int64(rows) * groups[g].InCount * 4 > vk.MaxStorageRange) then
+      begin
+        ConsoleWrite('skipped: % % x %, % rows exceed one binding',
+          [INFER_DTYPE_NAME[groups[g].DType], groups[g].OutCount,
+           groups[g].InCount, rows]);
+        for i := g to high(groups) - 1 do
+          groups[i] := groups[i + 1];
+        SetLength(groups, length(groups) - 1);
+      end
+      else
+        inc(g);
+    if groups = nil then
+      raise EInferError.Create('linear-bench: no matrix fits these rows');
     FillX(host);
     x := TInferVkBuffer.Create(vk, length(host) * 4, true);
-    y := TInferVkBuffer.Create(vk, MaxOf(false) * 4, true);
+    y := TInferVkBuffer.Create(vk, rows * MaxOf(false) * 4, true);
     be.GpuLock;
     try
       vk.Upload(x, 0, pointer(host), length(host) * 4);
@@ -249,12 +277,13 @@ begin
           w.Data := groups[g].Data[i];
           be.UploadLinear(w, groups[g].InCount, groups[g].OutCount);
         end;
+        // only a matrix split into parts needs temp
         r := be.LinearPart(w.DType, groups[g].InCount, groups[g].OutCount);
-        if r > part then
+        if (r < groups[g].OutCount) and (r > part) then
           part := r;
       end;
       // a matrix larger than one binding goes part by part through temp
-      temp := TInferVkBuffer.Create(vk, part * 4, true);
+      temp := TInferVkBuffer.Create(vk, rows * part * 4, true);
       vk.Profile := true;
       // pass 0 warms the GPU up, pass 1 counts
       for pass := 0 to 1 do
@@ -283,7 +312,7 @@ begin
                   vk.BatchBegin;
                 end;
                 w.Data := groups[g].Data[r mod length(groups[g].Data)];
-                be.RecordLinear(x, 1, groups[g].InCount, w, groups[g].OutCount, y,
+                be.RecordLinear(x, rows, groups[g].InCount, w, groups[g].OutCount, y,
                   true, temp);
               end;
               vk.BatchSubmit;
@@ -303,6 +332,7 @@ begin
     finally
       be.GpuUnLock;
     end;
+    ConsoleWrite('products on the matrix units: %', [be.CoopMatLinears]);
   finally
     temp.Free;
     y.Free;
@@ -322,11 +352,12 @@ begin
   bytes := 0;
   for g := 0 to high(groups) do
   begin
-    ConsoleWrite('% % x % (% x %): % us per matrix, % GB/s', [
+    ConsoleWrite('% % x % (% x %): % us per matrix, % GB/s, % GFLOP/s', [
       INFER_DTYPE_NAME[groups[g].DType], groups[g].OutCount, groups[g].InCount,
       length(groups[g].Data), KB(groups[g].Bytes), groups[g].Ns / 1000 /
       length(groups[g].Data), groups[g].Bytes * length(groups[g].Data) /
-      groups[g].Ns]);
+      groups[g].Ns, 2.0 * rows * groups[g].InCount * groups[g].OutCount *
+      length(groups[g].Data) / groups[g].Ns]);
     inc(total, groups[g].Ns);
     inc(bytes, groups[g].Bytes * length(groups[g].Data));
   end;
@@ -348,6 +379,9 @@ begin
     rounds := StrToIntDef(ParamStr(3), 5);
   if rounds < 1 then
     rounds := 1;
+  rows := StrToIntDef(GetEnvironmentVariable('LAI_ROWS'), 1);
+  if rows < 1 then
+    rows := 1;
   try
     gguf := TGgufFile.Create(ParamStr(1));
     try
@@ -361,6 +395,9 @@ begin
     end;
   except
     on E: Exception do
+    begin
       ConsoleWrite('% %', [E.ClassType, E.Message]);
+      ExitCode := 1;
+    end;
   end;
 end.

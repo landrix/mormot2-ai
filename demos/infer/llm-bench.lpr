@@ -30,6 +30,8 @@
 //     (TDecoderContext.Reserve): the decode never stops to grow it
 //   - LAI_VULKAN_COOPMAT=0: the Vulkan device without its matrix units
 //     (TInferVulkan.CoopMat, backlog B31)
+//   - LAI_CHUNK_ROWS=<n> (vulkan, cuda): token rows per chunk of the prefill
+//     at most (Qwen3VulkanChunkRows, Qwen3CudaChunkRows; default 1024)
 //   - LAI_TELEMETRY=1: CPU and board readings during the timed prefill and
 //     decode (mormot.ai.telemetry, every LAI_TELEMETRY_MS = 100 ms), with
 //     the tokens per joule of the board running the model (cuda, vulkan: the
@@ -547,6 +549,7 @@ begin
         begin
           gpu := TInferVulkanBackend.Create;
           backend := gpu;
+          Qwen3VulkanChunkRows := EnvInt('LAI_CHUNK_ROWS', Qwen3VulkanChunkRows);
           dev := TQwen3Vulkan.Create(model, gpu);
           TQwen3Vulkan(dev).KvF16 := GetEnvironmentVariable('LAI_KV_F32') <> '1';
           TQwen3Vulkan(dev).RouteOnDevice := GetEnvironmentVariable('LAI_ROUTE_HOST') <> '1';
@@ -568,6 +571,7 @@ begin
         begin
           cu := TInferCudaBackend.Create;
           backend := cu;
+          Qwen3CudaChunkRows := EnvInt('LAI_CHUNK_ROWS', Qwen3CudaChunkRows);
           dev := TQwen3Cuda.Create(model, cu);
           TQwen3Cuda(dev).KvF16 := GetEnvironmentVariable('LAI_KV_F32') <> '1';
           TQwen3Cuda(dev).RouteOnDevice := GetEnvironmentVariable('LAI_ROUTE_HOST') <> '1';

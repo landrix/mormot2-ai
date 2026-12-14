@@ -81,7 +81,7 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
 
 | Szenario | mormot2-ai | llama.cpp | Verhältnis |
 |---|---|---|---|
-| pp512 | 16.270 (23.700 nach B31 P1) | 51.843 | 0,31 (0,46) |
+| pp512 | 16.270 (23.700 nach B31 P1, 35.700 nach P2 Schritt 1) | 51.843 | 0,31 (0,46; 0,69) |
 | tg128 @ d512 | 467 | 522 | 0,90 |
 | tg128 @ d0 | 461 (494 nach B32) | 563 | 0,82 (0,88) |
 
@@ -109,11 +109,50 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   15.900, 4×32×128 13.400; zwei Zeilenblöcke je Subgruppe 17.800-18.700. Breitere Kacheln
   lassen für 512 Zeilen zu wenige Arbeitsgruppen, mehr Arbeit je Invocation beim Bereitstellen
   bremst - die Grenze ist das Laden, Entpacken und Umwandeln, nicht die Matrix-Einheiten.
-  Ansätze: Aktivierungen einmal je Linear nach F16 wandeln statt je Kachel, gepackte
-  Stores in den Shared Memory, Kachelform je Matrixgröße (große Modelle), Attention im
-  Prefill (4,2 ms); der f16-Bereich endet bei 65504 (größere Aktivierungen oder Gewichte
-  werden unendlich) - Zeilen mit einer Zweierpotenz skalieren. Ohne `[[unroll]]` fielen die Akkumulatoren in den lokalen Speicher
-  (halbe Geschwindigkeit). Große Modelle fehlen auf der RTX (neu laden).
+  Ohne `[[unroll]]` fielen die Akkumulatoren in den lokalen Speicher (halbe Geschwindigkeit).
+  Große Modelle fehlen auf der RTX (neu laden).
+  - *Vergleich llama.cpp b12977 (2026-12-14, RTX, dieselbe Datei, `llama-bench -p 512 -n 0`):*
+    51.555 Tokens/s mit NV_coopmat2 (Vorgabe), 52.020 mit `GGML_VK_DISABLE_COOPMAT2=1`, also
+    nur KHR_coopmat wie bei uns, 23.917 ohne Matrix-Einheiten (`GGML_VK_DISABLE_COOPMAT=1`).
+    Das Ziel ist mit derselben Erweiterung erreichbar. GPU-Zeit je Operation
+    (`GGML_VK_PERF_LOGGER=1`, nur KHR_coopmat, zweiter Lauf, 11,3 ms gesamt mit Logger):
+    Matrixprodukte ~8,5 ms (m×n×k: 1024×512×1024 56× 45 µs, 1024×512×2048 28× 35 µs,
+    1024×512×3072 27× 43 µs, 2048×512×1024 28× 47 µs, 3072×512×1024 54× 47 µs),
+    Flash-Attention 1,5 ms (28× 53 µs), Normen/RoPE/GLU/Add/Set-Rows zusammen ~1,2 ms
+    (Norm+Mul+RoPE+Cache-Schreiben fusioniert). Wir: Linear 14,1, Attention 4,2, Rest ~2,1 ms.
+  - *Schritt 1 gemessen (2026-12-14, `linear-bench` mit `LAI_ROWS`, Ausgänge × Eingänge, µs je
+    Matrix bei 512 / 256 Zeilen):* 1024×1024 32,8 / 32,8, 1024×2048 63,8 / 63,1, 2048×1024
+    32,8 / 32,8, 1024×3072 98,9 / 99,9, 3072×1024 43,0 / 34,9 (ohne Einheiten 48-149).
+    Die Zeit wächst mit K und kaum mit den Zeilen: die K-Schleife einer Arbeitsgruppe ist
+    latenzgebunden (~1 µs je 32er-Schritt), zu wenige Arbeitsgruppen verdecken das nicht.
+    Bei K = 1024 sind wir schneller als llama.cpp, bei K = 2048/3072 1,8-2,3× langsamer.
+    Der Prefill lief in Stücken von `CHUNK_MAX = 256` Zeilen (Grenze der 65535
+    Arbeitsgruppen, die `ChunkRows` ohnehin je Modell rechnet): Versuch mit 512 ergab pp512
+    35.700 statt 23.700, GPU 13,15 ms (Linear 8,1 ms in 113 Profil-Intervallen - ein Stempel je Barriere, Q/K/V und Gate/Up teilen sich eines -, Attention 3,56 ms).
+    Erledigt: Stückgröße 1024 (`Qwen3VulkanChunkRows`, `Qwen3CudaChunkRows`; Tests bleiben
+    bei 256), pp512/1024/2048 auf der RTX Vulkan 35.700 / 39.200 / 27.200, CUDA 24.000 /
+    26.400 / 21.300, M5 Pro +6-15 % (Tabelle in `native-inference.md`, „B31 P2, step 1“).
+    Auf Vulkan begrenzen breite FFN-Blöcke die Stückzeilen weiter über die 65535
+    Arbeitsgruppen der elementweisen Dispatches (Qwen3.8-27B: 481 Zeilen; CUDA nicht) -
+    zweidimensionale Dispatches würden das aufheben. Nächster Schritt: Attention im Prefill.
+  - *Offen (Review 2026-12-14, nicht gemessen): Arbeit je Command-Buffer.* `BatchFlush` teilt
+    einen Batch in höchstens 8 Command-Buffer (Flush nach Schicht 0 und jeder vierten), der
+    letzte nimmt den Rest: bei 36 Schichten 12 Schichten plus Kopf. Größere Stücke
+    vervielfachen die Arbeit darin (Qwen3-8B: 682 statt 256 Zeilen). Auf einer schwachen
+    iGPU unter Windows könnte ein Command-Buffer über die 2 s der TDR-Erkennung kommen
+    (Geräteverlust); das Risiko bestand bei 256 Zeilen schon in kleinerem Maß. Nächster
+    Schritt: auf einer iGPU mit einem großen Modell messen; falls nötig nach Arbeit statt nach
+    Schichten flushen oder die Stückzeilen nach Rechenleistung begrenzen.
+  - *Plan:* (1) je Matrixform messen (`linear-bench` mit 512 Zeilen) und gegen die Zeiten
+    oben stellen; (2) Attention im Prefill auf die Matrix-Einheiten (Flash-Stil, Q·Kᵀ und
+    P·V); (3) Linear nach Befund aus (1): Kachelform je Größe (heute 64 bzw. 128
+    Arbeitsgruppen für 1024 bzw. 2048 Ausgaben bei 512 Zeilen, die 5090 hat 170 SMs; kleinere
+    Kacheln oder Split-K), 32×32 je Subgruppe statt 16×64 (weniger Shared-Memory-Lesen je
+    MMA), Aktivierungen einmal je Eingabe nach F16 (Q/K/V und Gate/Up teilen sie), gepackte
+    Stores in den Shared Memory; (4) Fusionen für den Rest (~1 ms).
+  - *Wertebereich:* f16 endet bei 65504 (größere Aktivierungen oder Gewichte werden
+    unendlich) - Zeilen mit einer Zweierpotenz skalieren. Einheiten bleiben per Vorgabe an
+    (Nutzerentscheidung 2026-12-14).
 - **Offen P3:** CUDA über Tensor-Core-`mma`.
 - **Messen:** pp512 gegen llama.cpp auf der RTX (Bench-Ordner `D:\Temp\ai-infer\flybench`
   mit `llama-bench.exe` b12977 und der Modelldatei). Eine AMD-Karte haben wir nicht; flydev

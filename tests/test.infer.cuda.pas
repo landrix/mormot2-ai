@@ -45,6 +45,8 @@ type
   TTestInferCuda = class(TSynTestCase)
   protected
     fCu: TInferCuda;
+    /// Qwen3CudaChunkRows as before Setup (the tests run with 256)
+    fChunkRows: PtrInt;
     procedure Setup; override;
     procedure CleanUp; override;
     /// false (and SKIP or a failure) without a device
@@ -223,6 +225,10 @@ end;
 
 procedure TTestInferCuda.Setup;
 begin
+  // chunks of 256 rows: the prompts of 300 and 400 tokens cover the borders
+  // of chunks (TinyQwen3MatchesCpu compares one chunk of 1024 rows)
+  fChunkRows := Qwen3CudaChunkRows;
+  Qwen3CudaChunkRows := 256;
   if TInferCuda.Available then
   begin
     fCu := TInferCuda.Create;
@@ -234,6 +240,7 @@ end;
 
 procedure TTestInferCuda.CleanUp;
 begin
+  Qwen3CudaChunkRows := fChunkRows;
   FreeAndNil(fCu);
 end;
 
@@ -1827,6 +1834,9 @@ var
   cmp: TInferCompare;
   id: integer;
   out1, out2: TIntegerDynArray;
+  c3: TQwen3CuContext;
+  l3: TSingleDynArray;
+  chunk: PtrInt;
   runs: Int64;
 begin
   if not HasDevice then
@@ -1867,6 +1877,22 @@ begin
       model.Forward(c1, pointer(ids), PROMPT, pointer(l1), true);
       vk.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
       Check(c2.Length = PROMPT, 'context length');
+      // the same prompt in one chunk of 1024 rows (Qwen3CudaChunkRows; the
+      // tests run with 256): every row as in two chunks
+      SetLength(l3, PROMPT * v);
+      chunk := Qwen3CudaChunkRows;
+      Qwen3CudaChunkRows := 1024;
+      c3 := vk.NewContext;
+      try
+        vk.Forward(c3, pointer(ids), PROMPT, pointer(l3), true);
+      finally
+        Qwen3CudaChunkRows := chunk;
+        c3.Free;
+      end;
+      e := RelError(pointer(l3), pointer(l2), PROMPT * v);
+      AddConsole('one chunk of % rows against two: relative error %', [PROMPT, e]);
+      CheckUtf8(e <= TOL[vk.KvF16] / 10, 'one chunk of % rows as two: relative error %',
+        [PROMPT, e]);
       Check(c2.KvF16 = vk.KvF16, 'the cache format of KvF16');
       if k and 1 = 0 then
       begin

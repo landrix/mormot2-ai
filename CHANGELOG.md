@@ -50,6 +50,18 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **The GPU prefill takes chunks of up to 1024 tokens instead of 256** (backlog B31, slice
+  P2): a matrix product of 256 rows took about as long as one of 512, so pp512 paid every
+  product twice. `Qwen3VulkanChunkRows` and `Qwen3CudaChunkRows` hold the limit (fewer rows
+  where a dispatch or a binding would be too large, as before; all the logits of a chunk
+  within 256 MiB on Vulkan too); `llm-bench` takes
+  `LAI_CHUNK_ROWS`, `linear-bench` measures prefill shapes with `LAI_ROWS` (and
+  `LAI_COOPMAT`). Qwen3-0.6B Q8_0 on the RTX 5090, 256 -> 1024 rows: Vulkan pp512 23,600 ->
+  35,700, pp1024 20,900 -> 39,200, pp2048 16,800 -> 27,200 tokens/s; CUDA pp512 15,100 ->
+  24,000, pp1024 14,200 -> 26,400, pp2048 12,600 -> 21,300; on the M5 Pro (MoltenVK) pp1024
+  2,780 -> 3,190. The tests keep chunks of 256 to cover their borders;
+  `TinyQwen3MatchesCpu` compares one chunk of 300 rows with two.
+
 - `tests/test.net.asyncstream.pas` asserts what it only measured before, now that mORMot2
   fixed both Linux findings (#870, #871): `AsyncResponseEnd` returns within a second with
   unread data, and every start attempted inside `Request()` is answered `acrBackpressure`.

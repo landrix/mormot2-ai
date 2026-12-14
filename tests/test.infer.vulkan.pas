@@ -47,6 +47,8 @@ type
   TTestInferVulkan = class(TSynTestCase)
   protected
     fVk: TInferVulkan;
+    /// Qwen3VulkanChunkRows as before Setup (the tests run with 256)
+    fChunkRows: PtrInt;
     procedure Setup; override;
     procedure CleanUp; override;
     /// false (and SKIP or a failure) without a device
@@ -241,6 +243,10 @@ type
 
 procedure TTestInferVulkan.Setup;
 begin
+  // chunks of 256 rows: the prompts of 300 and 400 tokens cover the borders
+  // of chunks (TinyQwen3MatchesCpu compares one chunk of 1024 rows)
+  fChunkRows := Qwen3VulkanChunkRows;
+  Qwen3VulkanChunkRows := 256;
   if TInferVulkan.Available then
   begin
     fVk := TInferVulkan.Create;
@@ -251,6 +257,7 @@ end;
 
 procedure TTestInferVulkan.CleanUp;
 begin
+  Qwen3VulkanChunkRows := fChunkRows;
   FreeAndNil(fVk);
 end;
 
@@ -938,6 +945,8 @@ end;
 procedure TTestInferVulkan.TinyQwen3MatchesCpu;
 const
   PROMPT = 300; // more than one chunk of the device forward pass (256)
+  /// one chunk against two: in floats, on the matrix units
+  TOL1: array[boolean] of double = (1e-5, 2e-3);
 var
   dir: TFileName;
   gpu: TInferVulkanBackend;
@@ -954,6 +963,9 @@ var
   cmp: TInferCompare;
   id: integer;
   out1, out2: TIntegerDynArray;
+  c3: TQwen3VkContext;
+  l3: TSingleDynArray;
+  chunk: PtrInt;
 begin
   if not HasDevice then
     exit;
@@ -992,6 +1004,27 @@ begin
       model.Forward(c1, pointer(ids), PROMPT, pointer(l1), true);
       vk.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
       Check(c2.Length = PROMPT, 'context length');
+      // the same prompt in one chunk of 1024 rows (Qwen3VulkanChunkRows; the
+      // tests run with 256): every row as in two chunks
+      SetLength(l3, PROMPT * v);
+      chunk := Qwen3VulkanChunkRows;
+      Qwen3VulkanChunkRows := 1024;
+      c3 := vk.NewContext;
+      try
+        vk.Forward(c3, pointer(ids), PROMPT, pointer(l3), true);
+      finally
+        Qwen3VulkanChunkRows := chunk;
+        c3.Free;
+      end;
+      e := RelError(pointer(l3), pointer(l2), PROMPT * v);
+      AddConsole('one chunk of % rows against two: relative error %', [PROMPT, e]);
+      // in floats the rows differ by rounding (measured 6.7e-7 from row 14 on:
+      // the attention cuts the keys of a row into as many ranges as the rows
+      // of its chunk leave room for, SplitGroups); on the matrix units (Q8_0)
+      // that may tip the rounding of an activation to half floats, a step of
+      // 2^-11: measured 4.8e-4 (LinearMatchesReference: 2e-3)
+      CheckUtf8(e <= TOL1[(k = 1) and gpu.UseCoopMat], 'one chunk of % rows as ' +
+        'two: relative error %', [PROMPT, e]);
       if k = 0 then
       begin
         e := RelError(pointer(l2), pointer(l1), PROMPT * v);

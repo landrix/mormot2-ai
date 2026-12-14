@@ -5502,6 +5502,62 @@ Range: half floats end at 65504. An activation or a dequantized weight beyond th
 infinite on the units (a product with it NaN), where `gemm8.comp` keeps it. Scaling the rows by a power of two would lift that limit (backlog B31
 P2).
 
+**B31 P2, step 1: shapes and chunks (2026-12-14).** llama.cpp b12977 on the same RTX and file
+(`llama-bench -p 512 -n 0`): 51,555 tokens/s with NV_coopmat2 (its default), 52,020 with
+`GGML_VK_DISABLE_COOPMAT2=1` - only `VK_KHR_cooperative_matrix`, as here - and 23,917 without
+matrix units (`GGML_VK_DISABLE_COOPMAT=1`): the goal is within reach of the same extension.
+Its GPU time per operation (`GGML_VK_PERF_LOGGER=1`, second run, 11.3 ms with the logger):
+matrix products about 8.5 ms, flash attention 1.5 ms, norms, RoPE, GLU, adds and cache writes
+together about 1.2 ms (norm, multiply, RoPE and the cache write fused).
+
+`linear-bench` with `LAI_ROWS` times every matrix of the model as a prefill does (outputs x
+inputs, microseconds per matrix at 512 / 256 rows; llama.cpp at 512 for comparison):
+
+| shape | 512 rows | 256 rows | llama.cpp |
+|---|---|---|---|
+| 1024 x 1024 | 32.8 | 32.8 | 45.3 |
+| 2048 x 1024 | 32.8 | 32.8 | 46.9 |
+| 3072 x 1024 | 43.0 | 34.9 | 46.7 |
+| 1024 x 2048 | 63.8 | 63.1 | 35.0 |
+| 1024 x 3072 | 98.9 | 99.9 | 43.3 |
+
+The time grows with the inputs and hardly with the rows: the loop of a work group over the
+inputs is bound by latency (about 1 microsecond per step of 32), and these shapes give too few
+work groups to hide it (64 for 1024 outputs at 512 rows on 170 SMs). At 1024 inputs the
+kernel is faster than llama.cpp's, at 2048 and 3072 1.8 to 2.3 times slower.
+
+The forward pass of the device ran in chunks of at most 256 rows (`CHUNK_MAX`, from the limit
+of 65535 work groups that `ChunkRows` computes per model anyway), so pp512 paid every product
+twice. The limit is now 1024 (`Qwen3VulkanChunkRows`, `Qwen3CudaChunkRows`; `llm-bench`
+takes `LAI_CHUNK_ROWS`), tokens/s of Qwen3-0.6B Q8_0, two runs each:
+
+| chunk rows | 256 | 512 | 1024 |
+|---|---|---|---|
+| RTX 5090 Vulkan pp512 | 23,600 | 35,700 | 35,700 |
+| RTX 5090 Vulkan pp1024 | 20,900 | 29,900 | 39,200 |
+| RTX 5090 Vulkan pp2048 | 16,800 | 22,300 | 27,200 |
+| RTX 5090 CUDA pp512 | 15,100 | 24,000 | 24,000 |
+| RTX 5090 CUDA pp1024 | 14,200 | 21,800 | 26,400 |
+| RTX 5090 CUDA pp2048 | 12,600 | 18,300 | 21,300 |
+| M5 Pro Vulkan (MoltenVK) pp512 | 3,210 | 3,400 | 3,400 |
+| M5 Pro Vulkan (MoltenVK) pp1024 | 2,780 | 2,980 | 3,190 |
+| M5 Pro Vulkan (MoltenVK) pp2048 | 2,230 | 2,390 | 2,520 |
+
+Vulkan pp512 at 1024 rows: GPU 13.15 ms, linear 8.1 ms (about llama.cpp's; 113 profile intervals:
+a stamp follows each barrier, Q/K/V and gate/up share one),
+attention 3.56 ms (llama.cpp 1.5 ms) - the attention is the larger gap now. On Vulkan a model
+with wide feed-forward blocks keeps fewer rows per chunk (Qwen3.8-27B: 17,408 values, 481
+rows), as the element-wise dispatches stay below 65535 work groups; CUDA has no such limit.
+All the logits of a chunk (perplexity, scoring) stay within 256 MiB on both, as on CUDA
+before (Vulkan was limited by the binding range alone: 622 MB at 1024 rows of a 151,936-token
+vocabulary, and as much again to read back).
+
+The tests keep chunks of 256 rows (`TTestInferVulkan`, `TTestInferCuda`): their prompts of 300
+and 400 tokens cover the borders of chunks. `TinyQwen3MatchesCpu` compares one chunk of 300
+rows with two: in floats the rows differ by rounding from row 14 on (6.7e-7; the attention
+cuts the keys of a row into as many ranges as the rows of its chunk leave room for), on the
+matrix units that may tip the rounding of an activation to half floats (4.8e-4, bound 2e-3).
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further
