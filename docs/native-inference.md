@@ -1139,6 +1139,8 @@ Delphi 13 (Win64) and Delphi 7 (Win32). Source versions in `UPSTREAM_BASE`.
   (not from memory); 32-bit layout verified on the RTX 5090 with Delphi 7.
 - `LAI_VULKAN_DEVICE=<index>` selects a device, `LAI_REQUIRE_VULKAN=1` turns the SKIP
   without a device into an error.
+- Matrix units (backlog B31): `LAI_VULKAN_COOPMAT=0` skips their detection,
+  `LAI_REQUIRE_COOPMAT=1` makes the test `CoopMatProduct` fail on a device without them.
 
 **4b done (2026-10-16):** `TInferVulkanBackend` (`src/infer/mormot.ai.infer.backend.vulkan.pas`)
 is the fast CPU backend with `Linear` on the device for F32, Q8_0, Q4_K and Q6_K
@@ -5429,6 +5431,34 @@ built with Delphi 13, medians of five runs, tokens/s:
   (`LAI_VULKAN_PROFILE=1`); llama.cpp reports matrix cores at start-up
   (`matrix cores: NV_coopmat2` on the RTX), our `gemm8` kernels do not use them. Open as
   backlog B31.
+
+**B31 P0, detection (2026-12-14):** `TInferVulkan.Open` reads the products through
+`vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR` whenever the device lists
+`VK_KHR_cooperative_matrix` (Vulkan 1.1 or later). It enables that extension together with
+`VK_KHR_shader_float16_int8`, `VK_KHR_vulkan_memory_model` and `VK_EXT_subgroup_size_control`
+only when a 16x16x16 product f16 x f16 -> f32 with subgroup scope and without saturation is
+listed, compute shaders may use them (`cooperativeMatrixSupportedStages`), and
+`vkGetPhysicalDeviceFeatures2` reports `cooperativeMatrix`, `shaderFloat16`,
+`vulkanMemoryModel` with `vulkanMemoryModelDeviceScope` (enabled device-wide, the model would
+otherwise forbid Device scope in every shader) and `computeFullSubgroups`. The last one is there because the Vulkan
+specification (VUID-RuntimeSpirv-OpTypeCooperativeMatrixKHR-10770) requires a pipeline with
+cooperative matrices to require full subgroups unless its SPIR-V is 1.6 or later; ours is
+1.3, built for Vulkan 1.1. What the devices report: `CoopMatProduct` prints the
+products, `llm-bench` their number:
+
+| Device | Driver | Matrix units |
+|---|---|---|
+| RTX 5090 | NVIDIA 616.64 | yes, 15 products: f16, bf16, s8/u8 and float8 (e4m3, e5m2) inputs |
+| M5 Pro | MoltenVK 1.4.2 | no |
+| Adreno X1-85 | Qualcomm | no |
+| llvmpipe | Mesa 25.2.8 (WSL) | no |
+
+The test shader `coopmat16.comp` multiplies one 16x16 tile with small integers whose partial
+sums stay within 627, exact even where the units sum in halves, so the result must equal the
+CPU sums; the
+periods of the inputs (31 and 29) make a wrong row stride or swapped rows and columns change
+the result. Prefill is
+unchanged (pp512 16,214 tokens/s on the RTX); the kernel that uses the units is slice P1.
 
 ### After that — as needed
 

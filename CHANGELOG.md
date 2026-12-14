@@ -21,6 +21,16 @@ the full reports of the inference engine are in
   `librosa.resample`, both log-mel front ends (Qwen3-ASR, Parakeet), the encoder and the
   text handling against transformers 5.19.0, the input gain against the `qwen-asr`
   package 0.0.6.
+- **Matrix units of the GPU are detected** (backlog B31, slice P0):
+  `TInferVulkan.CoopMat` is true when the device offers `VK_KHR_cooperative_matrix` with
+  half floats, the Vulkan memory model, pipelines that require full subgroups and a
+  16x16x16 product f16 x f16 -> f32; the device is then created with these features, and
+  `TInferVkPipeline.Create` takes `aFullSubgroups`. `CoopMatShapes`/`CoopMatText` list all
+  products the driver reports, `llm-bench` prints the detection and their number,
+  `LAI_VULKAN_COOPMAT=0` switches the detection off. Test `CoopMatProduct`
+  (`tools/vk/coopmat16.comp`, one 16x16 tile) must match the CPU exactly; on the RTX 5090
+  it does (FPC and Delphi 13), a shader with the wrong layout of B fails it. Nothing computes on the matrix
+  units yet; that is slice P1.
 - Test `SilentClientDisconnectIsReported`: a client that closes while the stream is silent
   is seen by polling `AsyncResponsePending()` alone, within a second (Linux 7-14 ms, Windows
   16 ms).

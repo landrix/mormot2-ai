@@ -16,6 +16,8 @@ for f in *.comp; do
   # matvec8.comp, attndec.comp: only the builds below
   [ "$n" = matvec8 ] && continue
   [ "$n" = attndec ] && continue
+  # coopmat16.comp: the matrix units, only the build below
+  [ "$n" = coopmat16 ] && continue
   # Vulkan 1.0 SPIR-V: every driver takes it; -Os keeps the constants small
   "$GLSLANG" -V --target-env vulkan1.0 -Os -o "$TMP/$n.spv" "$f" > "$TMP/$n.log" ||
     { cat "$TMP/$n.log"; exit 1; }
@@ -70,5 +72,9 @@ for t in 2:Q8 3:Q4K 4:Q6K 5:Q50 7:Q40 8:Q51; do
     ARGS+=("SPV_MATVEC8_$n=$TMP/mv_$n.spv" "SPV_MATVEC8_${n}_SG=$TMP/mv_${n}_sg.spv")
   done
 done
+# coopmat16.comp (backlog B31 P0): cooperative matrices, half floats and the
+# Vulkan memory model need SPIR-V 1.3 at least
+"$GLSLANG" -V --target-env vulkan1.1 -Os -o "$TMP/coopmat16.spv" coopmat16.comp > "$TMP/coopmat16.log" || { cat "$TMP/coopmat16.log"; exit 1; }
+ARGS+=("SPV_COOPMAT16=$TMP/coopmat16.spv")
 python3 spv2pas.py "$OUT" "${ARGS[@]}"
 echo "written: $OUT (${#ARGS[@]} shaders)"

@@ -1,0 +1,42 @@
+// LandrixAI - c = a * b for one 16 x 16 tile on the matrix units (backlog B31,
+// step P0): a check that the device was created for such shaders
+// (TInferVulkan.CoopMat), not a kernel of the forward pass
+// - a and b: 16 x 16 floats, row-major, rounded to halves in shared memory;
+//   c: 16 x 16 floats, row-major, summed in floats
+// - one subgroup of 32 invocations: dispatch one work group on a device whose
+//   subgroups are 32 wide, in a pipeline that requires full subgroups (SPIR-V
+//   1.3 with cooperative matrices, TInferVkPipeline.Create aFullSubgroups)
+// - built for Vulkan 1.1 (tools/vk/build-shaders.sh): the SPIR-V declares
+//   CooperativeMatrixKHR, Float16 and VulkanMemoryModelKHR
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer BufA { float a[]; };
+layout(std430, binding = 1) readonly buffer BufB { float b[]; };
+layout(std430, binding = 2) writeonly buffer BufC { float c[]; };
+
+shared float16_t sa[256];
+shared float16_t sb[256];
+
+void main()
+{
+  uint t = gl_LocalInvocationID.x;
+  for (uint i = t; i < 256u; i += 32u)
+  {
+    sa[i] = float16_t(a[i]);
+    sb[i] = float16_t(b[i]);
+  }
+  barrier();
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mc =
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopMatLoad(ma, sa, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(mb, sb, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+  mc = coopMatMulAdd(ma, mb, mc);
+  coopMatStore(mc, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+}

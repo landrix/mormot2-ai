@@ -19,6 +19,10 @@
 //   VK_KHR_portability_enumeration when the loader lists it (else MoltenVK
 //   reports no device) and the device enables VK_KHR_portability_subset when
 //   it lists it; the loader comes from the system (Vulkan SDK or Homebrew)
+// - the matrix units (backlog B31): where the device lists
+//   VK_KHR_cooperative_matrix with an f16 x f16 -> f32 product of 16 x 16 x 16
+//   and the features its shaders and their pipelines need, the device is
+//   created with them (TInferVulkan.CoopMat); LAI_VULKAN_COOPMAT=0 leaves them off
 // - not yet: 32-bit FPC (the record layout relies on Int64 fields aligned
 //   to 8 as MSVC does: Delphi's {$A8} does that, FPC i386 is no target)
 unit mormot.ai.infer.vulkan;
@@ -107,6 +111,66 @@ type
     pNext: pointer;
     properties: array[0..1023] of byte;
   end;
+
+  /// VkPhysicalDeviceFeatures2 (Vulkan 1.1): features is a
+  // VkPhysicalDeviceFeatures (55 VkBool32), not read here - only its chain
+  TVkPhysicalDeviceFeatures2 = record
+    sType: integer;
+    pNext: pointer;
+    features: array[0..54] of TVkBool32;
+  end;
+
+  /// VkPhysicalDeviceCooperativeMatrixFeaturesKHR (VK_KHR_cooperative_matrix),
+  // chained to TVkPhysicalDeviceFeatures2 (to query) or TVkDeviceCreateInfo
+  // (to enable), as the two feature records below
+  TVkPhysicalDeviceCooperativeMatrixFeatures = record
+    sType: integer;
+    pNext: pointer;
+    cooperativeMatrix, cooperativeMatrixRobustBufferAccess: TVkBool32;
+  end;
+
+  /// VkPhysicalDeviceShaderFloat16Int8Features (VK_KHR_shader_float16_int8)
+  TVkPhysicalDeviceShaderFloat16Int8Features = record
+    sType: integer;
+    pNext: pointer;
+    shaderFloat16, shaderInt8: TVkBool32;
+  end;
+
+  /// VkPhysicalDeviceVulkanMemoryModelFeatures (VK_KHR_vulkan_memory_model)
+  TVkPhysicalDeviceVulkanMemoryModelFeatures = record
+    sType: integer;
+    pNext: pointer;
+    vulkanMemoryModel, vulkanMemoryModelDeviceScope,
+      vulkanMemoryModelAvailabilityVisibilityChains: TVkBool32;
+  end;
+
+  /// VkPhysicalDeviceCooperativeMatrixPropertiesKHR: the shader stages that may
+  // use cooperative matrices
+  TVkPhysicalDeviceCooperativeMatrixProperties = record
+    sType: integer;
+    pNext: pointer;
+    cooperativeMatrixSupportedStages: TVkFlags;
+  end;
+
+  /// VkPhysicalDeviceSubgroupSizeControlFeatures (VK_EXT_subgroup_size_control)
+  TVkPhysicalDeviceSubgroupSizeControlFeatures = record
+    sType: integer;
+    pNext: pointer;
+    subgroupSizeControl, computeFullSubgroups: TVkBool32;
+  end;
+
+  /// VkCooperativeMatrixPropertiesKHR: one product the matrix units compute,
+  // M x K times K x N into M x N, with the component types of A, B, C and the
+  // result (VK_COMPONENT_TYPE_*_KHR) and the scope of the invocations sharing it
+  TVkCooperativeMatrixProperties = record
+    sType: integer;
+    pNext: pointer;
+    MSize, NSize, KSize: cardinal;
+    AType, BType, CType, ResultType: integer;
+    saturatingAccumulation: TVkBool32;
+    scope: integer;
+  end;
+  TVkCooperativeMatrixPropertiesDynArray = array of TVkCooperativeMatrixProperties;
 
   /// VkExtensionProperties: extensionName[VK_MAX_EXTENSION_NAME_SIZE = 256]
   TVkExtensionProperties = record
@@ -398,6 +462,26 @@ const
   /// the device extension which tells the PCI address of the device
   VK_EXT_PCI_BUS_INFO = 'VK_EXT_pci_bus_info';
   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT = 1000212000;
+  /// the device extensions a shader on the matrix units needs: its SPIR-V
+  // declares the capabilities CooperativeMatrixKHR, Float16 and
+  // VulkanMemoryModelKHR (tools/vk/coopmat16.comp, built for Vulkan 1.1), and
+  // below SPIR-V 1.6 its pipeline must require full subgroups
+  // (computeFullSubgroups of VK_EXT_subgroup_size_control)
+  VK_KHR_COOPERATIVE_MATRIX = 'VK_KHR_cooperative_matrix';
+  VK_KHR_SHADER_FLOAT16_INT8 = 'VK_KHR_shader_float16_int8';
+  VK_KHR_VULKAN_MEMORY_MODEL = 'VK_KHR_vulkan_memory_model';
+  VK_EXT_SUBGROUP_SIZE_CONTROL = 'VK_EXT_subgroup_size_control';
+  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000;
+  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES = 1000082000;
+  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES = 1000211000;
+  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES = 1000225002;
+  VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT = 2;
+  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR = 1000506000;
+  VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR = 1000506001;
+  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR = 1000506002;
+  VK_COMPONENT_TYPE_FLOAT16_KHR = 0;
+  VK_COMPONENT_TYPE_FLOAT32_KHR = 1;
+  VK_SCOPE_SUBGROUP_KHR = 3;
   VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT = 1000496000;
   VK_LAYER_SETTING_TYPE_BOOL32_EXT = 0;
   /// MoltenVK as a driver layer (kMVKMoltenVKDriverLayerName of mvk_vulkan.h)
@@ -518,12 +602,16 @@ type
     fOwner: TInferVulkan;
     fModule, fSetLayout, fLayout, fPipeline, fPool, fSet: TVkHandle;
     fBuffers, fPushSize: integer;
+    fFullSubgroups: boolean;
     fName: RawUtf8;
     procedure Open(aSpirv: PCardinal; aWords: PtrInt);
     procedure Close;
   public
+    /// aFullSubgroups creates the pipeline with
+    // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT, which the
+    // shaders on the matrix units need (SPIR-V 1.3); only with TInferVulkan.CoopMat
     constructor Create(aOwner: TInferVulkan; aSpirv: PCardinal; aWords: PtrInt;
-      aBuffers, aPushSize: integer);
+      aBuffers, aPushSize: integer; aFullSubgroups: boolean = false);
     destructor Destroy; override;
     property Buffers: integer read fBuffers;
     property PushSize: integer read fPushSize;
@@ -549,6 +637,12 @@ type
     EnumerateInstanceVersion: function(var aVersion: cardinal): TVkResult;
       {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
     GetPhysicalDeviceProperties2: procedure(aPhysical: TVkDispatch; aProps: pointer);
+      {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
+    GetPhysicalDeviceFeatures2: procedure(aPhysical: TVkDispatch; aFeatures: pointer);
+      {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
+    // VK_KHR_cooperative_matrix - nil without it
+    GetPhysicalDeviceCooperativeMatrixProperties: function(aPhysical: TVkDispatch;
+      var aCount: cardinal; aProps: pointer): TVkResult;
       {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
     EnumerateInstanceExtensionProperties: function(aLayer: PAnsiChar;
       var aCount: cardinal; aProps: pointer): TVkResult;
@@ -722,6 +816,9 @@ type
     fMinStorageAlign: TVkDeviceSize;
     fApiVersion, fSubgroupSize, fSubgroupStages, fSubgroupOperations: cardinal;
     fPortability: boolean;
+    // the matrix units (B31): enabled, and the products the device lists
+    fCoopMat: boolean;
+    fCoopShapes: TVkCooperativeMatrixPropertiesDynArray;
     // a Run whose work may still be pending on the device (its wait failed):
     // the command buffer and descriptor sets must not be touched any more
     fBroken: boolean;
@@ -885,6 +982,23 @@ type
     /// true on a portability implementation such as MoltenVK: the device lists
     // VK_KHR_portability_subset, which is then enabled
     property Portability: boolean read fPortability;
+    /// true when the device was created for shaders on its matrix units (backlog
+    // B31): it lists VK_KHR_cooperative_matrix with an f16 x f16 -> f32 product
+    // of 16 x 16 x 16 on a subgroup without saturation, usable in compute
+    // shaders, and the features
+    // cooperativeMatrix, shaderFloat16, vulkanMemoryModel (with its device
+    // scope) and computeFullSubgroups, which are then enabled with their extensions (a
+    // SPIR-V 1.3 shader with cooperative matrices needs a pipeline that requires
+    // full subgroups, see TInferVkPipeline.Create) - false otherwise, or with LAI_VULKAN_COOPMAT=0 (nothing
+    // enabled, as before)
+    property CoopMat: boolean read fCoopMat;
+    /// the products of VkCooperativeMatrixPropertiesKHR the device lists, also
+    // when CoopMat is false for other reasons (empty without the extension, or
+    // with LAI_VULKAN_COOPMAT=0)
+    property CoopMatShapes: TVkCooperativeMatrixPropertiesDynArray read fCoopShapes;
+    /// the shapes of CoopMatShapes as text, one per line, as
+    // 'M16 N16 K16 f16 f16 f32 f32 subgroup' - '' when there are none
+    function CoopMatText: RawUtf8;
     /// true: every batch writes a GPU timestamp after each operation and sums
     // the time per pipeline name (needs timestamp support on the queue; MoltenVK
     // on Apple GPUs samples only between Metal encoders: one value for a whole
@@ -938,6 +1052,60 @@ begin
   result := true;
   for i := 0 to length(aList) - 1 do
     if StrComp(@aList[i].extensionName, aName) = 0 then
+      exit;
+  result := false;
+end;
+
+/// the products the matrix units of aPhysical compute
+// (vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR), nil when the query fails
+function VkCoopMatShapes(const aApi: TInferVkApi;
+  aPhysical: TVkDispatch): TVkCooperativeMatrixPropertiesDynArray;
+var
+  count, i: cardinal;
+  tries: integer;
+  res: TVkResult;
+begin
+  result := nil;
+  for tries := 1 to 4 do // again on VK_INCOMPLETE: the list grew in between
+  begin
+    count := 0;
+    if aApi.GetPhysicalDeviceCooperativeMatrixProperties(aPhysical, count,
+         nil) <> VK_SUCCESS then
+      break;
+    SetLength(result, count);
+    if count = 0 then
+      exit;
+    FillCharFast(result[0], count * SizeOf(result[0]), 0);
+    for i := 0 to count - 1 do
+      result[i].sType := VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    res := aApi.GetPhysicalDeviceCooperativeMatrixProperties(aPhysical, count,
+      pointer(result));
+    if res = VK_SUCCESS then
+    begin
+      SetLength(result, count); // count = the entries written
+      exit;
+    end;
+    if res <> VK_INCOMPLETE then
+      break;
+  end;
+  result := nil;
+end;
+
+/// true when aShapes holds an M x K times K x N product of aIn inputs into an
+// aAcc accumulator and result on a subgroup
+function VkHasCoopShape(const aShapes: TVkCooperativeMatrixPropertiesDynArray;
+  aM, aN, aK: cardinal; aIn, aAcc: integer): boolean;
+var
+  i: PtrInt;
+begin
+  result := true;
+  for i := 0 to length(aShapes) - 1 do
+    if (aShapes[i].MSize = aM) and (aShapes[i].NSize = aN) and
+       (aShapes[i].KSize = aK) and (aShapes[i].AType = aIn) and
+       (aShapes[i].BType = aIn) and (aShapes[i].CType = aAcc) and
+       (aShapes[i].ResultType = aAcc) and
+       (aShapes[i].saturatingAccumulation = 0) and
+       (aShapes[i].scope = VK_SCOPE_SUBGROUP_KHR) then
       exit;
   result := false;
 end;
@@ -1106,7 +1274,13 @@ var
   cinfo: TVkCommandBufferAllocateInfo;
   finfo: TVkFenceCreateInfo;
   exts: TVkExtensionPropertiesDynArray;
-  names: array[0..2] of PAnsiChar;
+  names: array[0..4] of PAnsiChar;
+  feat2: TVkPhysicalDeviceFeatures2;
+  cm: TVkPhysicalDeviceCooperativeMatrixFeatures;
+  f16: TVkPhysicalDeviceShaderFloat16Int8Features;
+  mm: TVkPhysicalDeviceVulkanMemoryModelFeatures;
+  sc: TVkPhysicalDeviceSubgroupSizeControlFeatures;
+  cmp: TVkPhysicalDeviceCooperativeMatrixProperties;
   setting: TVkLayerSettingEXT;
   settings: TVkLayerSettingsCreateInfoEXT;
   off: cardinal;
@@ -1341,8 +1515,79 @@ begin
   begin
     names[0] := VK_KHR_PORTABILITY_SUBSET;
     dinfo.enabledExtensionCount := 1;
-    dinfo.ppEnabledExtensionNames := @names;
   end;
+  // the matrix units (backlog B31): the products are read whenever the
+  // driver lists VK_KHR_cooperative_matrix; the device is created for them all
+  // or nothing - an f16 x f16 -> f32 product of 16 x 16 x 16 on a subgroup and
+  // the features the shaders and their pipelines need (see CoopMat); a failed
+  // query leaves them off
+  if (fApiVersion >= VK_API_VERSION_1_1) and
+     (GetEnvironmentVariable('LAI_VULKAN_COOPMAT') <> '0') and
+     VkHasExtension(exts, VK_KHR_COOPERATIVE_MATRIX) then
+  begin
+    PPointer(@@fApi.GetPhysicalDeviceFeatures2)^ :=
+      fApi.GetInstanceProcAddr(fInstance, 'vkGetPhysicalDeviceFeatures2');
+    PPointer(@@fApi.GetPhysicalDeviceCooperativeMatrixProperties)^ :=
+      fApi.GetInstanceProcAddr(fInstance,
+        'vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR');
+    if Assigned(fApi.GetPhysicalDeviceCooperativeMatrixProperties) then
+      fCoopShapes := VkCoopMatShapes(fApi, fPhysical);
+    // the stages that may use them: compute is what our shaders are
+    FillCharFast(cmp, SizeOf(cmp), 0);
+    if Assigned(fApi.GetPhysicalDeviceProperties2) then
+    begin
+      cmp.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+      FillCharFast(props2, SizeOf(props2), 0);
+      props2.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+      props2.pNext := @cmp;
+      fApi.GetPhysicalDeviceProperties2(fPhysical, @props2);
+    end;
+    if Assigned(fApi.GetPhysicalDeviceFeatures2) and
+       (cmp.cooperativeMatrixSupportedStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
+       VkHasExtension(exts, VK_KHR_SHADER_FLOAT16_INT8) and
+       VkHasExtension(exts, VK_KHR_VULKAN_MEMORY_MODEL) and
+       VkHasExtension(exts, VK_EXT_SUBGROUP_SIZE_CONTROL) and
+       VkHasCoopShape(fCoopShapes, 16, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR,
+         VK_COMPONENT_TYPE_FLOAT32_KHR) then
+    begin
+      FillCharFast(cm, SizeOf(cm), 0);
+      cm.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+      FillCharFast(f16, SizeOf(f16), 0);
+      f16.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+      FillCharFast(mm, SizeOf(mm), 0);
+      mm.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+      FillCharFast(sc, SizeOf(sc), 0);
+      sc.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+      cm.pNext := @f16;
+      f16.pNext := @mm;
+      mm.pNext := @sc;
+      FillCharFast(feat2, SizeOf(feat2), 0);
+      feat2.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+      feat2.pNext := @cm;
+      fApi.GetPhysicalDeviceFeatures2(fPhysical, @feat2);
+      if (cm.cooperativeMatrix <> 0) and (f16.shaderFloat16 <> 0) and
+         (mm.vulkanMemoryModel <> 0) and (mm.vulkanMemoryModelDeviceScope <> 0) and
+         (sc.computeFullSubgroups <> 0) then
+      begin
+        // what the shaders and pipelines need, chained as queried; the device
+        // scope stays on: with vulkanMemoryModel enabled, any shader of the
+        // device may use Device scope only with it
+        cm.cooperativeMatrixRobustBufferAccess := 0;
+        f16.shaderInt8 := 0;
+        mm.vulkanMemoryModelAvailabilityVisibilityChains := 0;
+        sc.subgroupSizeControl := 0;
+        dinfo.pNext := @cm;
+        names[dinfo.enabledExtensionCount] := VK_KHR_COOPERATIVE_MATRIX;
+        names[dinfo.enabledExtensionCount + 1] := VK_KHR_SHADER_FLOAT16_INT8;
+        names[dinfo.enabledExtensionCount + 2] := VK_KHR_VULKAN_MEMORY_MODEL;
+        names[dinfo.enabledExtensionCount + 3] := VK_EXT_SUBGROUP_SIZE_CONTROL;
+        inc(dinfo.enabledExtensionCount, 4);
+        fCoopMat := true;
+      end;
+    end;
+  end;
+  if dinfo.enabledExtensionCount > 0 then
+    dinfo.ppEnabledExtensionNames := @names;
   CheckNew(fApi.CreateDevice(fPhysical, @dinfo, nil, fDevice), fDevice,
     'vkCreateDevice');
   Load(fApi.DestroyDevice, 'vkDestroyDevice', true);
@@ -1848,6 +2093,54 @@ begin
   end;
 end;
 
+function VkComponentName(aType: integer): RawUtf8;
+const
+  // VkComponentTypeKHR 0 .. 10
+  NAMES: array[0..10] of RawUtf8 = ('f16', 'f32', 'f64', 's8', 's16', 's32',
+    's64', 'u8', 'u16', 'u32', 'u64');
+begin
+  if (aType >= 0) and (aType <= high(NAMES)) then
+    result := NAMES[aType]
+  else
+    case aType of
+      1000141000: // VK_COMPONENT_TYPE_BFLOAT16_KHR
+        result := 'bf16';
+      1000491002: // VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT
+        result := 'e4m3';
+      1000491003: // VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT
+        result := 'e5m2';
+    else
+      Int32ToUtf8(aType, result);
+    end;
+end;
+
+function TInferVulkan.CoopMatText: RawUtf8;
+var
+  i: PtrInt;
+  scope, line: RawUtf8;
+begin
+  result := '';
+  for i := 0 to length(fCoopShapes) - 1 do
+  begin
+    if fCoopShapes[i].scope = VK_SCOPE_SUBGROUP_KHR then
+      scope := 'subgroup'
+    else
+      Int32ToUtf8(fCoopShapes[i].scope, scope);
+    // the line in a variable of its own: result as an argument of the
+    // FormatUtf8 that assigns it could be freed before it is copied
+    line := FormatUtf8('M% N% K% % % % % %', [fCoopShapes[i].MSize,
+      fCoopShapes[i].NSize, fCoopShapes[i].KSize,
+      VkComponentName(fCoopShapes[i].AType), VkComponentName(fCoopShapes[i].BType),
+      VkComponentName(fCoopShapes[i].CType),
+      VkComponentName(fCoopShapes[i].ResultType), scope]);
+    if fCoopShapes[i].saturatingAccumulation <> 0 then
+      line := line + ' saturating';
+    if result <> '' then
+      result := result + #10;
+    result := result + line;
+  end;
+end;
+
 function TInferVulkan.HasTimestamps: boolean;
 begin
   result := (fTimestampBits > 0) and (fTimestampPeriod > 0) and
@@ -2263,7 +2556,7 @@ end;
 { TInferVkPipeline }
 
 constructor TInferVkPipeline.Create(aOwner: TInferVulkan; aSpirv: PCardinal;
-  aWords: PtrInt; aBuffers, aPushSize: integer);
+  aWords: PtrInt; aBuffers, aPushSize: integer; aFullSubgroups: boolean);
 var
   fpu: TDriverFpu;
 begin
@@ -2273,8 +2566,11 @@ begin
      (aPushSize and 3 <> 0) or (aPushSize > 128) then
     raise EInferVulkan.CreateUtf8('Vulkan: pipeline of % buffers and % push bytes',
       [aBuffers, aPushSize]);
+  if aFullSubgroups and not aOwner.CoopMat then
+    raise EInferVulkan.Create('Vulkan: full subgroups need CoopMat');
   fBuffers := aBuffers;
   fPushSize := aPushSize;
+  fFullSubgroups := aFullSubgroups;
   fpu := DriverFpuEnter;
   try
     Open(aSpirv, aWords);
@@ -2336,6 +2632,8 @@ begin
   cinfo.sType := VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
   cinfo.stage.sType := VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   cinfo.stage.stage := VK_SHADER_STAGE_COMPUTE_BIT;
+  if fFullSubgroups then
+    cinfo.stage.flags := VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
   cinfo.stage.module := fModule;
   cinfo.stage.pName := 'main';
   cinfo.layout := fLayout;

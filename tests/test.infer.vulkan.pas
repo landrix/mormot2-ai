@@ -64,6 +64,10 @@ type
     procedure RefusesMisuse;
     /// device memory: what goes up comes down, at an offset, also in pieces
     procedure UploadDownload;
+    /// the matrix units (backlog B31 P0): where TInferVulkan.CoopMat, one
+    // 16 x 16 product of coopmat16.comp equals the CPU's exactly (values whose
+    // halves and sums are exact); LAI_REQUIRE_COOPMAT=1 fails without them
+    procedure CoopMatProduct;
     /// BatchDispatchAt: a part of a buffer bound at an offset (a multiple of
     // MinStorageAlignment) - the shader sees it from index 0, the bytes before
     // and after stay as they were; misaligned offsets, ranges beyond the
@@ -353,6 +357,87 @@ begin
     a.Free;
     pipe.Free;
   end;
+end;
+
+procedure TTestInferVulkan.CoopMatProduct;
+const
+  ONE = 'M16 N16 K16 f16 f16 f32 f32 subgroup';
+var
+  a, b, c: TSingleDynArray;
+  ba, bb, bc: TInferVkBuffer;
+  pipe: TInferVkPipeline;
+  i, j, k, bad: PtrInt;
+  sum: double;
+begin
+  CheckUtf8((fVk <> nil) or (GetEnvironmentVariable('LAI_REQUIRE_COOPMAT') <> '1'),
+    'LAI_REQUIRE_COOPMAT=1 but no Vulkan device (%)', [VULKAN_LIBRARY]);
+  if not HasDevice then
+    exit;
+  AddConsole('% matrix units: CoopMat %, % products listed', [fVk.DeviceName,
+    fVk.CoopMat, length(fVk.CoopMatShapes)]);
+  CheckUtf8(fVk.CoopMat or (GetEnvironmentVariable('LAI_REQUIRE_COOPMAT') <> '1'),
+    'LAI_REQUIRE_COOPMAT=1 but % has no f16 x f16 -> f32 matrix units',
+    [fVk.DeviceName]);
+  if not fVk.CoopMat then
+    exit;
+  // the products the driver lists, as a whole line each
+  AddConsole('%', [fVk.CoopMatText]);
+  CheckUtf8(PosEx(#10 + ONE + #10, #10 + fVk.CoopMatText + #10) > 0,
+    'the product CoopMat needs is listed: %', [fVk.CoopMatText]);
+  if fVk.SubgroupSize <> 32 then
+  begin
+    // coopmat16.comp is one work group of 32 invocations; a required run must
+    // not pass without the product
+    CheckUtf8(GetEnvironmentVariable('LAI_REQUIRE_COOPMAT') <> '1',
+      'LAI_REQUIRE_COOPMAT=1 but subgroups of % (coopmat16.comp needs 32)',
+      [fVk.SubgroupSize]);
+    AddConsole('SKIP coopmat16.comp: subgroups of %', [fVk.SubgroupSize]);
+    exit;
+  end;
+  // small integers: every partial sum stays within 627, exact even where the
+  // matrix units sum in halves; periods of 31 and 29 (prime to 16): swapped
+  // rows and columns or a wrong row stride (checked for all strides 1..32 of
+  // A and B) change the result, and no sum is zero - c is uploaded as zeros,
+  // so a missed store fails too
+  SetLength(a, 256);
+  SetLength(b, 256);
+  SetLength(c, 256);
+  for i := 0 to 255 do
+  begin
+    a[i] := ((i * 7) mod 31) - 15;
+    b[i] := (((i * 5) mod 29) div 2) - 7;
+  end;
+  pipe := TInferVkPipeline.Create(fVk, @SPV_COOPMAT16, length(SPV_COOPMAT16), 3, 0,
+    {fullsubgroups=}true);
+  ba := nil;
+  bb := nil;
+  bc := nil;
+  try
+    ba := TInferVkBuffer.Create(fVk, 256 * 4, true);
+    bb := TInferVkBuffer.Create(fVk, 256 * 4, true);
+    bc := TInferVkBuffer.Create(fVk, 256 * 4, true);
+    fVk.Upload(ba, 0, pointer(a), 256 * 4);
+    fVk.Upload(bb, 0, pointer(b), 256 * 4);
+    fVk.Upload(bc, 0, pointer(c), 256 * 4);
+    fVk.Run(pipe, [ba, bb, bc], nil, 1);
+    fVk.Download(bc, 0, pointer(c), 256 * 4);
+  finally
+    bc.Free;
+    bb.Free;
+    ba.Free;
+    pipe.Free;
+  end;
+  bad := 0;
+  for i := 0 to 15 do
+    for j := 0 to 15 do
+    begin
+      sum := 0;
+      for k := 0 to 15 do
+        sum := sum + a[i * 16 + k] * b[k * 16 + j];
+      if c[i * 16 + j] <> sum then
+        inc(bad);
+    end;
+  CheckUtf8(bad = 0, 'coopmat16: % of 256 products differ from the CPU', [bad]);
 end;
 
 procedure TTestInferVulkan.UploadDownload;

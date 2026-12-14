@@ -93,9 +93,17 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   (erledigt als B32, siehe `CHANGELOG.md`).
 - **Vorschlag:** ein GEMM-Kernel über `VK_KHR_cooperative_matrix` (Kachel in F16 oder int8,
   Akkumulator F32) für den Prefill, mit dem heutigen `gemm8` als Rückfall, wo ein Treiber die
-  Erweiterung nicht meldet. Welche unserer Geräte sie melden (RTX, MoltenVK auf dem Mac,
-  Adreno), ist noch nicht abgefragt - erster Schritt des Plans. Für CUDA dasselbe über
-  Tensor-Core-`mma` (Prefill dort heute etwa 90 % von Vulkan).
+  Erweiterung nicht meldet. Für CUDA dasselbe über Tensor-Core-`mma` (Prefill dort heute
+  etwa 90 % von Vulkan).
+- **Scheiben:** P0 Erkennung (erledigt 2026-12-14, siehe `CHANGELOG.md`): nur die RTX 5090
+  meldet die Erweiterung (15 Produkte, darunter f16·f16→f32 16x16x16); MoltenVK 1.4.2 auf
+  dem M5 Pro, Adreno X1-85 und Lavapipe melden sie nicht - Kernel nur auf der RTX testbar.
+  Pipelines mit Koop-Matrizen verlangen volle Subgruppen (`computeFullSubgroups`), und die Breite
+  der Arbeitsgruppe muss ein Vielfaches von `SubgroupSize` sein (VUID-...-flags-02759): der
+  Test läuft nur bei 32; P1 muss andere Subgruppenbreiten über die Kachelform abdecken.
+  Offen: **P1** `gemm16c.comp` (Kachel aus Q8_0/Q4_K/Q6_K in F16 entpackt, Akkumulator F32,
+  F32-Gewichte bleiben auf `gemm8`), **P2** Kachelgrößen und Messung pp512 gegen llama.cpp,
+  **P3** CUDA über `mma`.
 - **Erst planen:** Welche Typen und Kachelgrößen die Treiber melden
   (`vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR`), wie die Q8_0-Blöcke in die Kacheln
   kommen (vorher entpacken oder im Kernel), welche Genauigkeit gegen die heutigen Kernel

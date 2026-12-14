@@ -28,6 +28,8 @@
 //     every decode step too (RouteOnDevice false), for comparison
 //   - the KV cache is laid out for prompt + new tokens from the start
 //     (TDecoderContext.Reserve): the decode never stops to grow it
+//   - LAI_VULKAN_COOPMAT=0: the Vulkan device without its matrix units
+//     (TInferVulkan.CoopMat, backlog B31)
 //   - LAI_TELEMETRY=1: CPU and board readings during the timed prefill and
 //     decode (mormot.ai.telemetry, every LAI_TELEMETRY_MS = 100 ms), with
 //     the tokens per joule of the board running the model (cuda, vulkan: the
@@ -582,9 +584,13 @@ begin
         end;
         QueryPerformanceMicroSeconds(t1);
         if gpu <> nil then
+        begin
           ConsoleWrite('vulkan: % (type %), weights uploaded in % ms, peak % MB',
             [gpu.Vulkan.DeviceName, gpu.Vulkan.DeviceType, (t1 - t0) div 1000,
-             PeakRssMB])
+             PeakRssMB]);
+          ConsoleWrite('vulkan matrix units (f16 x f16 -> f32): %, % products ' +
+            'listed', [gpu.Vulkan.CoopMat, length(gpu.Vulkan.CoopMatShapes)]);
+        end
         else
           ConsoleWrite('cuda: % (compute %.%), weights uploaded in % ms, peak % MB',
             [cu.Cuda.DeviceName, cu.Cuda.ComputeMajor, cu.Cuda.ComputeMinor,
