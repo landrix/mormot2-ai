@@ -3420,8 +3420,9 @@ the same steps as CUDA in D6e1.
     - The cases of D6e1.
     - Whether the device routes depends here on the offset alignment of the device (the Q8_0 GGUF
       has slices of 2176 bytes).
-    - Q8_0 when loading in stacks of 51 sets: The counterproof without the second
-      room check fails.
+    - Q8_0 when loading in stacks of 51 sets (53 since B31 P2 step 5, without the
+      activations in half floats): The counterproof without the room checks after the
+      experts fails (on 2026-12-14 with both removed: more than 53 dispatches).
   - **`Gemma4OnDevice`:** as on CUDA.
   - **`RouteMatchesHost`:** with expert scales.
 - *Runs:*
@@ -5721,6 +5722,61 @@ the weights and activations of a step is. Each 16 x 16 block is summed in the sa
 before (`LinearMatchesReference`: largest relative error on the units 4.27e-4, as before; no
 test compares the two layouts bit for bit). Dropping the offset of the subgroup's features in the store
 through shared memory fails `TTestInferVulkan` (289 assertions, logits cosine 0.09-0.28).
+
+**B31 P2, step 5: the activations once in half floats (2026-12-14).** Each work group of
+`gemm8.comp -DCOOPMAT` loaded its 128 rows x 32 inputs of activations as floats and converted
+them to half floats itself - per step, and again in every work group along the features (16
+of them for 1024 outputs) and in every product on the same input (Q, K and V; gate and up).
+Now `tools/vk/tohalf.comp` converts an input once into a scratch of 32 MiB
+(`GEMM_CM_HALF_BYTES`, made at first use: 1024 rows of 16384 inputs - the chunks keep rows
+times the widest element-wise row within 65535 x 128 values, the input of the output projection
+up to twice that; a larger input stays in floats), and the build `-DCOOPMAT -DXHALF` reads it as
+`uvec4` of 8 half floats: half the bytes, no conversion per tile. Both builds store
+activations and dequantized weights into shared memory as one `uvec4` per 8 values (one
+16-byte store instead of 8), and convert with the same `packFloat2x16(f16vec2(..))`, so they
+sum the same half floats (on the RTX 5090 bit for bit the same results, with the same
+split-K ranges - the order of the operations inside the matrix units is up to the device).
+
+`TInferVulkanBackend.RecordProduct` keeps the input that the scratch holds (buffer, rows,
+inputs) and the value of `TInferVulkan.BatchOps` after its last product: a product on the
+same input with no other operation recorded in between reuses it (the products of a group
+without barriers between them, the parts of a matrix - their row copies write y; a product
+writing its own input is refused). Before a
+new input is converted, `BatchBarrier` records a barrier when the last operation had none:
+products on the old half floats may still be running. Each converted input costs one
+dispatch more; the reserves of `TQwen3Vulkan` grew by one per input (`LAYER_ROOM` keeps its
+32 for about 27, `DENSEMOE_ROOM` 31, `PLE_ROOM` 9, `EXPERT_ROOM` 10 for 8, 5 before the
+per-layer inputs). An input above `CmHalfMaxBytes` stays in floats; without device memory
+for the scratch, `UseCmHalf` turns itself off.
+
+RTX 5090, Qwen3-0.6B Q8_0, `LAI_CM_HALF=0` / `1` (`linear-bench` at 512 rows in µs per matrix
+of outputs x inputs; there all matrices of a batch share one conversion, nearly free per
+matrix; tokens/s, two runs each):
+
+| activations | 1024 x 1024 | 1024 x 2048 | 2048 x 1024 | 1024 x 3072 | 3072 x 1024 | pp512 | pp1024 | pp2048 | pp4096 |
+|---|---|---|---|---|---|---|---|---|---|
+| converted per tile | 18.4 | 28.7 | 27.6 | 37.2 | 43.0 | 50,290 | 57,800 | 53,740 | 46,690 |
+| once in half floats | 16.4 | 24.6 | 24.6 | 33.2 | 36.3 | 51,590 | 60,750 | 56,160 | 47,980 |
+| llama.cpp b12977 | | | | | | 52,000 | 49,200 | 51,500 | 50,400 |
+
+In the profile of pp512 (`LAI_VULKAN_PROFILE=1`) the products take 4.63 instead of 5.29 ms,
+`tohalf.comp` 0.41 ms in 112 dispatches (3.6 µs each, mostly the dispatch and its barrier:
+on average 3.5 MiB in, 1.75 MiB out). The packed stores alone (a first trial without the conversion) gained
+about 1 %. Written by the kernels that make the activations (norms, SwiGLU, attention), the
+half floats would save the conversions too - open in B31.
+
+`LinearHalfActivations` checks that Q8_0, Q4_K and Q6_K products give the same sums bit for
+bit with and without the conversion and above `CmHalfMaxBytes`, with split-K and without
+(the output and the partial sums NaN before each run), the conversions counted; in one batch
+two products sharing an input, a new input right after products without a barrier, the same
+input after a copy into it; in a second batch two split products sharing one conversion. Without the barrier before the conversion, the products
+before it read the next input (relative error 1.4-1.5 on the RTX 5090 - this depends on
+them still running); without comparing the buffer, a product on another input reuses the old
+one - both failed the test. `LinearSplitK` checks that the three parts of a matrix share one
+conversion; its products sharing the scratch of split-K run without the conversion, whose
+barrier would otherwise hide a missing one after `splitsum.comp` (Codex review), and the
+Q8_0 case of `Gemma4MatchesCpu` loads in batches of 53 sets without it, so that the last
+expert still ends 4 sets before the rest of the layer.
 
 ### After that — as needed
 

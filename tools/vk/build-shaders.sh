@@ -19,6 +19,8 @@ for f in *.comp; do
   # coopmat16.comp, flashcm.comp: the matrix units, only the builds below
   [ "$n" = coopmat16 ] && continue
   [ "$n" = flashcm ] && continue
+  # tohalf.comp: half floats (shaderFloat16, enabled with the matrix units)
+  [ "$n" = tohalf ] && continue
   # Vulkan 1.0 SPIR-V: every driver takes it; -Os keeps the constants small
   "$GLSLANG" -V --target-env vulkan1.0 -Os -o "$TMP/$n.spv" "$f" > "$TMP/$n.log" ||
     { cat "$TMP/$n.log"; exit 1; }
@@ -82,6 +84,10 @@ ARGS+=("SPV_COOPMAT16=$TMP/coopmat16.spv")
 # mormot.ai.infer.backend.vulkan.pas set to match
 "$GLSLANG" -V --target-env vulkan1.1 -Os -DCOOPMAT ${CM_FLAGS:-} -o "$TMP/gemm8_cm.spv" gemm8.comp > "$TMP/gemm8_cm.log" || { cat "$TMP/gemm8_cm.log"; exit 1; }
 ARGS+=("SPV_GEMM8_CM=$TMP/gemm8_cm.spv")
+# its build on activations in half floats (B31 P2), and their conversion
+"$GLSLANG" -V --target-env vulkan1.1 -Os -DCOOPMAT -DXHALF ${CM_FLAGS:-} -o "$TMP/gemm8_cm_xh.spv" gemm8.comp > "$TMP/gemm8_cm_xh.log" || { cat "$TMP/gemm8_cm_xh.log"; exit 1; }
+"$GLSLANG" -V --target-env vulkan1.1 -Os -o "$TMP/tohalf.spv" tohalf.comp > "$TMP/tohalf.log" || { cat "$TMP/tohalf.log"; exit 1; }
+ARGS+=("SPV_GEMM8_CM_XH=$TMP/gemm8_cm_xh.spv" "SPV_TOHALF=$TMP/tohalf.spv")
 # flashcm.comp: the prefill attention on the matrix units (backlog B31 P2), a
 # half-float cache only; FA_FLAGS (e.g. '-DNSG=8 -DKT=64') tries other tiles -
 # with FLASH_CM_* of mormot.ai.infer.model.qwen3.vulkan.pas to match

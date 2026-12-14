@@ -829,6 +829,9 @@ type
     fBatchPool: TVkHandle;
     fBatchSets, fBatchMax: integer;
     fBatching: boolean;
+    // BatchOps; the last operation of the batch ran without a barrier
+    fBatchOps: Int64;
+    fBatchOpen: boolean;
     // the command buffers of a batch: fCmd is fCmds[fCmdIndex]; BatchFlush
     // submits the current one without a fence (fFlushed) and goes on in the next
     fCmds: array of TVkDispatch;
@@ -942,6 +945,11 @@ type
     procedure BatchSubmit;
     /// leave a batch without submitting it (after an exception while recording)
     procedure BatchAbort;
+    /// record a barrier when the last operation of the batch had none
+    // (BatchDispatch with aBarrier = false): every operation recorded so far
+    // before every later one - e.g. before a buffer that earlier dispatches
+    // may still read is written again
+    procedure BatchBarrier;
     /// how many more dispatches the batch being recorded takes (BatchMaxSets
     // less those recorded): a caller with an unknown number of dispatches
     // ahead submits and begins a new batch when this runs low
@@ -951,6 +959,11 @@ type
     // callers which split their batches by BatchRoom (TQwen3Vulkan needs room
     // for a layer, and for its head: the norm and every part of it)
     property BatchMaxSets: integer read fBatchMax write SetBatchMax;
+    /// counts the operations recorded: every dispatch and copy, and BatchBegin,
+    // BatchSubmit, BatchAbort - unchanged, nothing was recorded in between (a
+    // buffer the device wrote is as it was; TInferVulkanBackend keeps its
+    // activations in half floats while the value stays)
+    property BatchOps: Int64 read fBatchOps;
     property Api: TInferVkApi read fApi;
     property Device: TVkDispatch read fDevice;
     /// VkPhysicalDeviceProperties.deviceName, deviceType, vendorID
@@ -2027,6 +2040,8 @@ begin
   fFlushed := false;
   CmdBegin;
   fBatching := true;
+  inc(fBatchOps);
+  fBatchOpen := false;
   fQueries := 0;
   if fProfiling then
   begin
@@ -2260,10 +2275,29 @@ begin
     fApi.CmdPushConstants(fCmd, aPipeline.fLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
       aPipeline.PushSize, aPush);
   fApi.CmdDispatch(fCmd, aX, aY, aZ);
+  inc(fBatchOps);
+  fBatchOpen := not aBarrier;
   if aBarrier then
   begin
     Barrier;
     Stamp(aPipeline.Name);
+  end;
+end;
+
+procedure TInferVulkan.BatchBarrier;
+var
+  fpu: TDriverFpu;
+begin
+  if not fBatching then
+    raise EInferVulkan.Create('Vulkan.BatchBarrier: no BatchBegin');
+  if not fBatchOpen then
+    exit;
+  fpu := DriverFpuEnter;
+  try
+    Barrier;
+    fBatchOpen := false;
+  finally
+    DriverFpuLeave(fpu);
   end;
 end;
 
@@ -2285,6 +2319,8 @@ begin
     region.dstOffset := aDstOffset;
     region.size := aBytes;
     fApi.CmdCopyBuffer(fCmd, aSrc.Handle, aDst.Handle, 1, @region);
+    inc(fBatchOps);
+    fBatchOpen := false;
     Barrier;
     Stamp('copy');
   finally
@@ -2319,6 +2355,8 @@ begin
   fpu := DriverFpuEnter;
   try
     fApi.CmdCopyBuffer(fCmd, aSrc.Handle, aDst.Handle, aRows, pointer(regions));
+    inc(fBatchOps);
+    fBatchOpen := false;
     Barrier;
     Stamp('copy');
   finally
@@ -2334,6 +2372,7 @@ begin
   if not fBatching then
     raise EInferVulkan.Create('Vulkan.BatchSubmit: no BatchBegin');
   fBatching := false;
+  inc(fBatchOps);
   fpu := DriverFpuEnter;
   try
     QueryPerformanceMicroSeconds(t1);
@@ -2386,6 +2425,7 @@ begin
     inc(fCmdIndex);
     fCmd := fCmds[fCmdIndex];
     CmdBegin;
+    fBatchOpen := false; // CmdBegin starts with a barrier
   finally
     DriverFpuLeave(fpu);
   end;
@@ -2412,6 +2452,7 @@ begin
   if not fBatching then
     exit;
   fBatching := false;
+  inc(fBatchOps);
   fpu := DriverFpuEnter;
   try
     // end the recording, the next CmdBegin resets it

@@ -1,0 +1,30 @@
+// LandrixAI - the activations of gemm8.comp -DCOOPMAT -DXHALF as half floats
+// (backlog B31 P2): y holds x[8 i .. 8 i + 7] as one uvec4, once per input of
+// several products (Q / K / V, gate / up) instead of once per tile
+// - n8 = rows * nin / 8 (nin a multiple of 32); the conversion of the F32
+//   build of gemm8.comp (packFloat2x16 of float16_t values), so both builds
+//   sum the same half floats; the work groups loop over the values (at most
+//   65535 of them)
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer BufX { vec4 x[]; };
+layout(std430, binding = 1) writeonly buffer BufY { uvec4 y[]; };
+
+layout(push_constant) uniform Push {
+  uint n8;
+} p;
+
+void main()
+{
+  uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint i = gl_GlobalInvocationID.x; i < p.n8; i += stride)
+  {
+    vec4 a = x[2u * i];
+    vec4 b = x[2u * i + 1u];
+    y[i] = uvec4(packFloat2x16(f16vec2(a.xy)), packFloat2x16(f16vec2(a.zw)),
+      packFloat2x16(f16vec2(b.xy)), packFloat2x16(f16vec2(b.zw)));
+  }
+}

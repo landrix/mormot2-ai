@@ -26,7 +26,9 @@
 //   whose n rows of inputs or outputs exceed one binding); LAI_COOPMAT=0 / 1: Vulkan
 //   prefill products on the matrix units or not (UseCoopMat; unset: the
 //   backend's default); LAI_CM_SPLIT_GROUPS, LAI_CM_SPLIT_MIN_K: their split-K
-//   (CmSplitGroups, CmSplitMinK; groups 0: no split)
+//   (CmSplitGroups, CmSplitMinK; groups 0: no split); LAI_CM_HALF=0: their
+//   activations not converted to half floats beforehand (UseCmHalf) - with
+//   it, the matrices of a group share one conversion (tohalf in the profile)
 //
 //   usage: linear-bench file.gguf [vulkan | cuda] [rounds=5]
 //   e.g.   linear-bench qwen3.8-27b-q4_k_m.gguf cuda
@@ -239,6 +241,8 @@ begin
     be.CmSplitGroups);
   be.CmSplitMinK := StrToIntDef(GetEnvironmentVariable('LAI_CM_SPLIT_MIN_K'),
     be.CmSplitMinK);
+  if GetEnvironmentVariable('LAI_CM_HALF') = '0' then
+    be.UseCmHalf := false;
   x := nil;
   y := nil;
   temp := nil;
@@ -296,10 +300,11 @@ begin
         begin
           w.DType := groups[g].DType;
           // the dispatches of one matrix: one per part, then a copy of each;
-          // a whole matrix may take two (split-K on the matrix units)
+          // a whole matrix may take two (split-K on the matrix units), and
+          // one more converts its activations to half floats (UseCmHalf)
           part := be.LinearPart(w.DType, groups[g].InCount, groups[g].OutCount);
           parts := (groups[g].OutCount + part - 1) div part;
-          parts := parts * 2;
+          parts := parts * 2 + 1;
           runs := 1;
           if pass = 1 then
             runs := TIMED_RUNS;

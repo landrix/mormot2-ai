@@ -89,6 +89,23 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **Activations once in half floats for the products on the matrix units** (backlog B31,
+  slice P2): the new `tools/vk/tohalf.comp` converts an input once into a scratch of 32
+  MiB, and `gemm8.comp -DCOOPMAT -DXHALF` reads it - instead of every work group converting
+  its tiles in every product on that input (Q / K / V, gate / up). Products on the same
+  input with no other operation in between share the conversion
+  (`TInferVulkan.BatchOps`; `BatchBarrier` before a new input, while earlier products may
+  still read the old one). Both builds store activations and weights into shared memory 8
+  half floats at a time, with the same conversion: on the RTX 5090 the sums are the same
+  bit for bit (with the same split-K ranges). A product may not write its own input.
+  `TInferVulkanBackend.UseCmHalf` (on with the matrix units), `CmHalfMaxBytes`,
+  `CmHalfConversions`; `LAI_CM_HALF=0` in `llm-bench` and `linear-bench`; the dispatch
+  reserves of `TQwen3Vulkan` grew by one per converted input. RTX 5090, Qwen3-0.6B Q8_0:
+  pp512 50,290 -> 51,590, pp1024 57,800 -> 60,750, pp2048 53,740 -> 56,160, pp4096 46,690 ->
+  47,980 tokens/s (llama.cpp b12977: 52,000 / 49,200 / 51,500 / 50,400); 3072 x 1024
+  (outputs x inputs) at 512 rows 43.0 -> 36.3 µs. `LinearHalfActivations` checks the sums,
+  the counted conversions and their reuse within a batch.
+
 - **32 x 32 per subgroup in the products on the matrix units** (backlog B31, slice P2):
   `gemm8.comp -DCOOPMAT` lays its 8 subgroups out 4 x 2 over the tile of 128 rows x 64
   features (new macro `WN`, `GEMM_CM_WN`), each subgroup 2 x 2 blocks of 16 - two A and two

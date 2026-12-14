@@ -567,25 +567,32 @@ const
   FLASH_SHARED = 32 * 32 * 16 + 16 * 32 * 16 + 32 * 16 * 4 + 3 * 32 * 4;
   /// the dispatches of a layer (up to 15 for attention with a gate or a
   // DeltaNet block, and a dense block - plus one for each of its 7 or 8
-  // products the backend splits over the inputs, split-K of RecordLinear:
-  // about 23 at most), and of one expert of a mixture of experts (6, never split:
-  // RecordLinearAt), with a margin: a batch with less
+  // products the backend splits over the inputs, split-K of RecordLinear,
+  // and one for each of its 4 inputs of products the backend converts to
+  // half floats, UseCmHalf - more where weight types on the matrix units and
+  // others alternate on one input: about 27 at most), and of one expert of a
+  // mixture of experts (8 with the conversions of its two inputs, never
+  // split: RecordLinearAt), with a margin: a batch with less
   // room left is submitted first - a model of hundreds of experts fills the
   // 4096 descriptor sets of a batch within one layer
   LAYER_ROOM = 32;
   /// the dispatches of the feed-forward half of a Gemma 4 layer with the
   // dense block beside the experts (routed on the device: about 20, plus one
-  // for each of the 4 products that may be split over the inputs), checked
-  // again before it
-  DENSEMOE_ROOM = 28;
+  // for each of the 4 products that may be split over the inputs, and one
+  // for each of the 3 inputs converted to half floats - the router's on the
+  // host), checked again before it
+  DENSEMOE_ROOM = 31;
   /// the dispatches after its experts: their norm, the sum, the FFN norm,
   // the residual, the layer scalar and the next input norm
   DENSEMOE_TAIL = 8;
   /// the dispatches of the per-layer input of a layer (Gemma 4 E2B / E4B):
   // gate, GeGLU, projection, norm, residual - plus one for each of the 2
-  // products that may be split over the inputs
-  PLE_ROOM = 7;
-  EXPERT_ROOM = 8;
+  // products that may be split over the inputs, and one for each of their
+  // inputs converted to half floats
+  PLE_ROOM = 9;
+  /// one expert of RecordMoe: gather, gate, up, GLU, down, scatter and the
+  // conversions of its two inputs to half floats (8), with a margin
+  EXPERT_ROOM = 10;
 
 /// the key ranges fPart holds for aMost ranges of aRows rows: a decoded
 // token (one row) in steps of PART_STEP, so the buffer is not reallocated
@@ -2351,8 +2358,9 @@ begin
     aCtx.fTailRows := 0;
     // the input norm of layer 0; every later one comes with the residual of
     // the layer before (addnorm) - the zeroing may have filled the batch; the
-    // projection of the per-layer inputs may take two dispatches (split-K)
-    NeedRoom(4);
+    // projection of the per-layer inputs may take three dispatches (its
+    // input to half floats, split-K)
+    NeedRoom(5);
     // the per-layer inputs of every layer, from the embeddings
     if w > 0 then
       RecordPerLayerInputs(aCtx, n);
@@ -2597,8 +2605,8 @@ begin
     if (outRows > 0) or (aNormed <> nil) then
     begin
       // the norm, then one dispatch per part of the head (the copies take no
-      // descriptor set; a head in one part may take two, split-K - within
-      // the margin of 4)
+      // descriptor set; a head in one part may take three, its input to half
+      // floats and split-K - within the margin of 4)
       NeedRoom((c.VocabSize + fHeadPart - 1) div fHeadPart + 4);
       if outRows <= 1 then
       begin

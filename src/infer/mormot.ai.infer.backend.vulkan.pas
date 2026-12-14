@@ -59,6 +59,17 @@ type
     fCmPart: TInferVkBuffer;
     fCmSplitGroups, fCmSplitMinK: integer;
     fCmSplitLinears: Int64;
+    // gemm8.comp -DCOOPMAT -DXHALF and tohalf.comp (backlog B31 P2): the
+    // activations once in half floats into fCmHalf (GEMM_CM_HALF_BYTES, made
+    // on first use and never resized), for every product on them while
+    // fVk.BatchOps stays fCmHalfOps - fCmHalfX, fCmHalfRows, fCmHalfIn the
+    // input they hold (a product never writes its own x: RecordProduct
+    // refuses y = x, and the row copies of a matrix in parts write y)
+    fGemmCmHalf, fToHalf: TInferVkPipeline;
+    fCmHalf, fCmHalfX: TInferVkBuffer;
+    fCmHalfRows, fCmHalfIn: cardinal; // as in TLinearPush
+    fCmHalfOps, fCmHalfConversions, fCmHalfMaxBytes: Int64;
+    fUseCmHalf: boolean;
     // linear8.comp for the experts chosen on the device (-DIDS), both builds
     fLinear8Ids, fLinear8IdsSg: TInferVkPipeline;
     // matvec8.comp with 1 or 2 features per 32 invocations, per LINEAR_DTYPE
@@ -99,6 +110,11 @@ type
     // weights from byte aOffset (aBytes, 0: the whole buffer), aPush a
     // TLinearPush; aSplit false keeps one dispatch (for callers that count
     // their dispatches: the experts and the matrices in parts)
+    // - fGemmCm with UseCmHalf: on x in half floats (fGemmCmHalf), converted
+    // first by tohalf.comp unless fCmHalf holds it already - one dispatch
+    // more for the first product on an input (and again after any other
+    // dispatch on it, e.g. a product of F32 or MXFP4 weights, which does not
+    // run on the matrix units)
     procedure RecordProduct(pipe: TInferVkPipeline;
       const aBuffers: array of TInferVkBuffer; aOffset, aBytes: Int64;
       var aPush; gx, gy: cardinal; aBarrier, aSplit: boolean);
@@ -128,7 +144,8 @@ type
     function GpuLinear(aType: TInferDType; aIn: PtrInt): boolean;
     /// record y = x * w^T (+ aBias) into the running batch of Vulkan, the
     // weights from the cache - GpuLock held, BatchBegin called; x and y are
-    // [aRows, aIn] and [aRows, aOut] at offset 0
+    // [aRows, aIn] and [aRows, aOut] at offset 0, different buffers (and
+    // aTemp neither of them)
     // - aBias ([aOut] floats) comes from the cache too: uploaded beforehand
     // (DeviceWeight), as a batch cannot upload; no bias for a matrix in parts
     // - a matrix larger than one binding (LinearPart < aOut) goes part by
@@ -228,6 +245,19 @@ type
     property CmSplitMinK: integer read fCmSplitMinK write fCmSplitMinK;
     /// how many products ran in input ranges - for tests
     property CmSplitLinears: Int64 read fCmSplitLinears;
+    /// the products on the matrix units read their activations in half
+    // floats, converted once per input (tohalf.comp, backlog B31 P2) - by
+    // default where UseCoopMat is; the sums are the same (the same conversion
+    // as the products on F32 activations); false: every product converts its
+    // tiles itself, for comparisons
+    // - an input of more than GEMM_CM_HALF_BYTES in half floats stays in floats
+    property UseCmHalf: boolean read fUseCmHalf write fUseCmHalf;
+    /// how many inputs tohalf.comp converted - for tests
+    property CmHalfConversions: Int64 read fCmHalfConversions;
+    /// the bytes of an input in half floats at most (UseCmHalf): 32 MiB by
+    // default, the size of the buffer - lower for tests of the inputs that
+    // stay in floats
+    property CmHalfMaxBytes: Int64 read fCmHalfMaxBytes write fCmHalfMaxBytes;
     /// the bytes of a weight binding at most, below maxStorageBufferRange -
     // 0 (default): the device limit; for tests of LinearPart - change it,
     // then ClearWeights (a TQwen3Vulkan uploads in the new parts)
@@ -282,6 +312,13 @@ const
   GEMM_CM_SPLIT_GROUPS = 256;
   GEMM_CM_SPLIT_MIN_K = 256;
   GEMM_CM_PART_BYTES = 32 shl 20;
+  /// the activations of the matrix units in half floats (UseCmHalf): [rows,
+  // nin] of a product at most - 1024 rows of 16384 inputs; TQwen3Vulkan
+  // keeps the rows of a chunk times its widest element-wise row within
+  // 65535 x 128 values (16 MiB in half floats; the input of the output
+  // projection of the attention up to twice that), a larger input (a wide
+  // DeltaNet output projection) stays in floats
+  GEMM_CM_HALF_BYTES = 32 shl 20;
 
   /// from this many rows on a Linear runs the tiled gemm8.comp (UseGemm)
   GEMM_ROWS = 16;
@@ -297,6 +334,11 @@ type
   /// the push constants of tools/vk/splitsum.comp
   TSplitSumPush = record
     N, NOut, Splits, HasBias, BiasOff: cardinal;
+  end;
+
+  /// the push constants of tools/vk/tohalf.comp
+  TToHalfPush = record
+    N8: cardinal;
   end;
 
   /// the push constants of linear8.comp built with -DIDS
@@ -372,10 +414,18 @@ begin
     fSplitSum := TInferVkPipeline.Create(fVk, @SPV_SPLITSUM, length(SPV_SPLITSUM), 3,
       SizeOf(TSplitSumPush));
     fSplitSum.Name := 'splitsum';
+    fGemmCmHalf := TInferVkPipeline.Create(fVk, @SPV_GEMM8_CM_XH,
+      length(SPV_GEMM8_CM_XH), 4, SizeOf(TLinearPush), {fullsubgroups=}true);
+    fGemmCmHalf.Name := 'linear';
+    fToHalf := TInferVkPipeline.Create(fVk, @SPV_TOHALF, length(SPV_TOHALF), 2,
+      SizeOf(TToHalfPush));
+    fToHalf.Name := 'tohalf';
     fUseCoopMat := true;
+    fUseCmHalf := true;
   end;
   fCmSplitGroups := GEMM_CM_SPLIT_GROUPS;
   fCmSplitMinK := GEMM_CM_SPLIT_MIN_K;
+  fCmHalfMaxBytes := GEMM_CM_HALF_BYTES;
   if (fVk.ApiVersion >= VK_API_VERSION_1_1) and
      (fVk.SubgroupStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
      (fVk.SubgroupOperations and (VK_SUBGROUP_FEATURE_BASIC_BIT or
@@ -444,6 +494,9 @@ begin
     FreeAndNil(fGemmCm);
     FreeAndNil(fSplitSum);
     FreeAndNil(fCmPart);
+    FreeAndNil(fGemmCmHalf);
+    FreeAndNil(fToHalf);
+    FreeAndNil(fCmHalf);
     for f := low(fMatvec) to high(fMatvec) do
       for i := low(fMatvec[f]) to high(fMatvec[f]) do
       begin
@@ -641,7 +694,7 @@ var
   gx, gy: cardinal;
   pipe: TInferVkPipeline;
   bias: TInferVkBuffer;
-  rowBytes: Int64;
+  rowBytes, ops: Int64;
   part, o, n: PtrInt;
 begin
   if not GpuLinear(w.DType, aIn) or (aRows < 1) or (aRows > 65535) or (aOut < 1) then
@@ -671,6 +724,9 @@ begin
     raise EInferVulkan.CreateUtf8('%.RecordLinear: a bias for a matrix in parts',
       [self]);
   // part by part into aTemp, its rows copied to their columns of y
+  if (aTemp = x) or (y = x) or (aTemp = y) then
+    raise EInferVulkan.CreateUtf8('%.RecordLinear: x, y and aTemp of a matrix ' +
+      'in parts must differ', [self]);
   if (aTemp = nil) or (aTemp.Size < Int64(aRows) * part * 4) then
     raise EInferVulkan.CreateUtf8('%.RecordLinear: % % x % in parts of % ' +
       'needs a buffer of % x % floats', [self, INFER_DTYPE_NAME[w.DType], aOut,
@@ -685,8 +741,12 @@ begin
     pipe := LinearShape(w.DType, aIn, aRows, n, gx, gy);
     RecordProduct(pipe, [DeviceWeight(PAnsiChar(w.Data) + Int64(o) * rowBytes,
       w.DType, n * rowBytes), x, fNoBias, aTemp], 0, 0, push, gx, gy, true, false);
+    ops := fVk.BatchOps;
     fVk.BatchCopyRows(aTemp, 0, Int64(n) * 4, y, Int64(o) * 4, Int64(aOut) * 4,
       Int64(n) * 4, aRows);
+    // the copy writes y, not x: the next part reads the same half floats
+    if fCmHalfOps = ops then
+      fCmHalfOps := fVk.BatchOps;
     inc(o, n);
   end;
 end;
@@ -742,12 +802,57 @@ var
   push: TLinearPush absolute aPush;
   gp: TLinearPush;
   sp: TSplitSumPush;
-  s: integer;
+  hp: TToHalfPush;
+  s, i: integer;
   k: cardinal;
   n, groups: Int64;
+  b: array[0..3] of TInferVkBuffer;
 begin
+  if length(aBuffers) <> 4 then
+    raise EInferVulkan.CreateUtf8('%.RecordProduct: % buffers', [self, length(aBuffers)]);
+  // y = x would also leave fCmHalf holding the old x as if it were current
+  if aBuffers[3] = aBuffers[1] then
+    raise EInferVulkan.CreateUtf8('%.RecordProduct: y is x', [self]);
+  for i := 0 to 3 do
+    b[i] := aBuffers[i];
+  // the activations in half floats: converted unless fCmHalf holds them and
+  // nothing was recorded since (which could have written x)
+  n := Int64(push.Rows) * push.InCount * 2;
+  if (pipe = fGemmCm) and fUseCmHalf and (fGemmCmHalf <> nil) and
+     (n <= GEMM_CM_HALF_BYTES) and (n <= fCmHalfMaxBytes) and
+     (GEMM_CM_HALF_BYTES <= fVk.MaxStorageRange) then // fCmHalf is bound whole
+  begin
+    if fCmHalf = nil then
+      try
+        fCmHalf := TInferVkBuffer.Create(fVk, GEMM_CM_HALF_BYTES, true);
+      except
+        on EInferVulkan do
+          // no device memory left: the products convert their tiles from now on
+          fUseCmHalf := false;
+      end;
+    if fCmHalf <> nil then
+    begin
+      if (fCmHalfX <> b[1]) or (fCmHalfRows <> push.Rows) or
+         (fCmHalfIn <> push.InCount) or (fCmHalfOps <> fVk.BatchOps) then
+      begin
+        // a product recorded without a barrier may still read fCmHalf
+        fVk.BatchBarrier;
+        hp.N8 := cardinal(n shr 4);
+        groups := (hp.N8 + 255) shr 8;
+        if groups > 65535 then
+          groups := 65535; // tohalf.comp loops over the values
+        fVk.BatchDispatch(fToHalf, [b[1], fCmHalf], @hp, cardinal(groups), 1, 1, true);
+        inc(fCmHalfConversions);
+        fCmHalfX := b[1];
+        fCmHalfRows := push.Rows;
+        fCmHalfIn := push.InCount;
+      end;
+      pipe := fGemmCmHalf;
+      b[1] := fCmHalf;
+    end;
+  end;
   s := 1;
-  if aSplit and (pipe = fGemmCm) then
+  if aSplit and ((pipe = fGemmCm) or (pipe = fGemmCmHalf)) then
     s := CmSplits(push.InCount, push.Rows, push.OutCount, Int64(gx) * gy, k);
   if (s > 1) and (fCmPart = nil) then
     try
@@ -764,8 +869,10 @@ begin
     end;
   if s <= 1 then
   begin
-    fVk.BatchDispatchAt(pipe, aBuffers, [aOffset, 0, 0, 0], [aBytes, 0, 0, 0],
+    fVk.BatchDispatchAt(pipe, b, [aOffset, 0, 0, 0], [aBytes, 0, 0, 0],
       @push, gx, gy, 1, aBarrier);
+    if pipe = fGemmCmHalf then
+      fCmHalfOps := fVk.BatchOps; // the product reads x through fCmHalf only
     exit;
   end;
   // the partial sums of each range into fCmPart, then their sum (and the
@@ -774,7 +881,7 @@ begin
   gp := push;
   gp.KSplit := k;
   gp.HasBias := 0; // the bias once, in splitsum.comp
-  fVk.BatchDispatchAt(pipe, [aBuffers[0], aBuffers[1], fNoBias, fCmPart],
+  fVk.BatchDispatchAt(pipe, [b[0], b[1], fNoBias, fCmPart],
     [aOffset, 0, 0, 0], [aBytes, 0, 0, 0], @gp, gx, gy, s, true);
   n := Int64(push.Rows) * push.OutCount;
   sp.N := cardinal(n);
@@ -785,8 +892,10 @@ begin
   groups := (n + 255) shr 8;
   if groups > 65535 then
     groups := 65535; // splitsum.comp loops over the values
-  fVk.BatchDispatch(fSplitSum, [fCmPart, aBuffers[2], aBuffers[3]], @sp, cardinal(groups),
+  fVk.BatchDispatch(fSplitSum, [fCmPart, b[2], b[3]], @sp, cardinal(groups),
     1, 1, true);
+  if pipe = fGemmCmHalf then
+    fCmHalfOps := fVk.BatchOps; // splitsum.comp writes y, not x
 end;
 
 procedure TInferVulkanBackend.RecordLinearAt(x: TInferVkBuffer; aRows,
