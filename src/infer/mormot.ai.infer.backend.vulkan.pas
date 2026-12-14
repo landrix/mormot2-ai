@@ -359,7 +359,7 @@ begin
     fUseGemm := true;
   end;
   // the matrix units: GEMM_CM_NSG subgroups of 32 per work group
-  if fVk.CoopMat and (fVk.SubgroupSize = 32) and
+  if fVk.CoopMat and (fVk.CoopSubgroupSize = 32) and
      (fVk.SubgroupStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
      (fVk.SubgroupOperations and VK_SUBGROUP_FEATURE_BASIC_BIT <> 0) and
      (fVk.MaxInvocations >= 32 * GEMM_CM_NSG) and

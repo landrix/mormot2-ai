@@ -902,7 +902,7 @@ begin
   // (whole subgroups of 32), heads of up to 128 values and the scale of
   // 1 / sqrt(headDim); a head of no multiple of 16 keeps the others (Plan)
   if (fMaxHeadDim <= 128) and (aModel.Config.AttentionScale = 0) and
-     fVk.CoopMat and (fVk.SubgroupSize = 32) and
+     fVk.CoopMat and (fVk.CoopSubgroupSize = 32) and
      (fVk.SubgroupStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
      (fVk.SubgroupOperations and VK_SUBGROUP_FEATURE_BASIC_BIT <> 0) and
      (fVk.MaxInvocations >= 32 * FLASH_CM_NSG) and
