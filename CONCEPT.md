@@ -93,6 +93,13 @@ published as a **standalone extension in its own repository**.
     parameters, fields and local variables can be told apart.
   - Records with methods as `{$ifdef USERECORDWITHMETHODS}record{$else}object{$endif}`.
   - Source text without BOM, only ASCII in string literals.
+  - **No pointer into a function result.** `_Json`, `_JsonFast`, `GetValueOrNull` and
+    every other function returning a `variant` hand back a temporary value. A
+    `PDocVariantData` taken from it with `_Safe` may only be used within the same
+    statement; keeping it (`d := _Safe(_Json(s))`, `rd := _Safe(x^.GetValueOrNull('k'))`)
+    is a dangling pointer that one compiler tolerates and another does not (issue #5).
+    Keep the value in a local `variant` first, or take the child with
+    `GetAsDocVariantSafe('k')`, which points into the owning document.
   - **Performance**: no allocation per element in hot loops; buffers that grow in an
     amortized way (as in `TTopK`) are allowed.
 
