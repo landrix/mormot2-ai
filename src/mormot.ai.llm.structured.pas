@@ -159,7 +159,7 @@ function ChatStructured(const aClient: ILlmClient; var aRequest: TLlmChatRequest
 var
   resp: TLlmChatResponse;
   schemaJson, field: RawUtf8;
-  av: variant;
+  av, schemaV: variant;
   answer, required: PDocVariantData;
   i: PtrInt;
 begin
@@ -182,7 +182,10 @@ begin
   // payload to jpoIgnoreUnknownProperty - both used to be reported as a
   // successful extraction with a record full of zeros. We publish the
   // contract in the request; enforcing it on the way back is the other half.
-  required := _Safe(_JsonFastFloat(schemaJson))^.A['required'];
+  // The parsed schema lives in a local: `required` points into it, and a
+  // pointer into a function result's temporary would outlive that value.
+  schemaV := _JsonFastFloat(schemaJson);
+  required := _Safe(schemaV)^.A['required'];
   for i := 0 to required^.Count - 1 do
   begin
     VariantToUtf8(required^.Values[i], field);

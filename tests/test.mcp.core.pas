@@ -2242,7 +2242,7 @@ begin
     rv := _JsonFast(ExecCaps(server,
       '{"jsonrpc":"2.0","id":3,"method":"resources/read",' +
       '"params":{"uri":"gate://one"}}', caps));
-    rd := _Safe(_Safe(rv)^.GetValueOrNull('result'));
+    rd := _Safe(rv)^.GetAsDocVariantSafe('result');
     Check(rd^.GetAsRawUtf8('resultType', tmp), 'gated read has resultType');
     CheckEqual(tmp, MCP_RESULT_INPUT_REQUIRED, 'gated read asks for a retry');
     Check(rd^.GetValueIndex('inputRequests') < 0,
@@ -2252,7 +2252,7 @@ begin
     rv := _JsonFast(ExecCaps(server,
       '{"jsonrpc":"2.0","id":4,"method":"resources/read",' +
       '"params":{"uri":"gate://one","requestState":"resource-state"}}', caps));
-    rd := _Safe(_Safe(rv)^.GetValueOrNull('result'));
+    rd := _Safe(rv)^.GetAsDocVariantSafe('result');
     Check(rd^.GetAsRawUtf8('resultType', tmp), 'retried read has resultType');
     CheckEqual(tmp, MCP_RESULT_COMPLETE, 'retried read completes');
     // The server is configured for a shareable read cache, yet this particular
@@ -2297,7 +2297,7 @@ begin
     // whose data.requiredCapabilities lists the missing capabilities" — the
     // free-text message is for humans; only this field lets a client fix itself.
     rv := _JsonFast(response);
-    if not CheckFailed(_Safe(_Safe(rv)^.GetValueOrNull('error'))^.
+    if not CheckFailed(_Safe(rv)^.GetAsDocVariantSafe('error')^.
          GetAsDocVariant('data', data), '-32021 carries data') then
       if not CheckFailed(data^.GetAsArray('requiredCapabilities', required),
            'data.requiredCapabilities is present') then
@@ -2441,7 +2441,7 @@ var
   begin
     rv := _JsonFast(ExecCaps(server, '{"jsonrpc":"2.0","id":1,' +
       '"method":"resources/read","params":' + aParams + '}', caps));
-    rd := _Safe(_Safe(rv)^.GetValueOrNull('result'));
+    rd := _Safe(rv)^.GetAsDocVariantSafe('result');
     result := '';
     rd^.GetAsRawUtf8('cacheScope', result);
   end;
@@ -2485,7 +2485,7 @@ begin
     // meaningless — they must not quietly degrade that method's cacheability.
     rv := _JsonFast(ExecCaps(server, '{"jsonrpc":"2.0","id":4,' +
       '"method":"tools/list","params":{"requestState":"stray"}}', caps));
-    rd := _Safe(_Safe(rv)^.GetValueOrNull('result'));
+    rd := _Safe(rv)^.GetAsDocVariantSafe('result');
     Check(rd^.GetAsRawUtf8('cacheScope', tmp), 'tools/list still has a scope');
     CheckEqual(tmp, MCP_CACHE_SCOPE[server.ListCacheScope],
       'a stray requestState on tools/list changes nothing');
@@ -3292,7 +3292,7 @@ begin
     // discover without extensions omits the field entirely
     rv := _JsonFast(Exec(server,
       '{"jsonrpc":"2.0","id":1,"method":"server/discover"}'));
-    Check(_Safe(_Safe(rv)^.GetValueOrNull('result'))^.GetAsDocVariant(
+    Check(_Safe(rv)^.GetAsDocVariantSafe('result')^.GetAsDocVariant(
       'capabilities', caps), 'discover reports capabilities');
     Check(caps^.GetValueIndex('extensions') < 0,
       'no extensions registered, no extensions field');
@@ -3314,7 +3314,7 @@ begin
 
     rv := _JsonFast(Exec(server,
       '{"jsonrpc":"2.0","id":2,"method":"server/discover"}'));
-    Check(_Safe(_Safe(rv)^.GetValueOrNull('result'))^.GetAsDocVariant(
+    Check(_Safe(rv)^.GetAsDocVariantSafe('result')^.GetAsDocVariant(
       'capabilities', caps), 'capabilities again');
     Check(caps^.GetAsDocVariant('extensions', ext), 'extensions are advertised');
     CheckEqual(ext^.Count, 2, 'both extensions listed');
@@ -3348,6 +3348,7 @@ var
   auth: TMcpAuthContext;
   challenge: RawUtf8;
   note: PDocVariantData;
+  notev: variant;
   params: PDocVariantData;
   id: integer;
 
@@ -3381,7 +3382,8 @@ begin
     CallWith(',"' + MCP_META_PROGRESS_TOKEN + '":"abc123"', true);
     Check(tool.SawWanted, 'a progressToken plus a stream means progress is wanted');
     CheckEqual(length(sink.Sent), 3, 'all three reports went out');
-    note := _Safe(_JsonFast(sink.Sent[0]));
+    notev := _JsonFast(sink.Sent[0]);
+    note := _Safe(notev);
     CheckEqual(note^.U['method'], 'notifications/progress', 'method name');
     Check(note^.GetAsDocVariant('params', params), 'params');
     CheckEqual(params^.U[MCP_META_PROGRESS_TOKEN], 'abc123',
@@ -3400,7 +3402,8 @@ begin
     Check(not tool.Accepted[1], 'a repeated value is refused');
     Check(not tool.Accepted[2], 'a decreasing value is refused');
     Check(tool.Accepted[3], 'an increase after a refusal is accepted again');
-    note := _Safe(_JsonFast(sink.Sent[1]));
+    notev := _JsonFast(sink.Sent[1]);
+    note := _Safe(notev);
     Check(note^.GetAsDocVariant('params', params), 'params of the second');
     CheckSame(params^.D['progress'], 20, 1E-9, 'the second sent value is 20, not 5');
 
@@ -3481,7 +3484,7 @@ begin
 
     rv := _JsonFast(ExecCaps(server, '{"jsonrpc":"2.0","id":1,' +
       '"method":"resources/read","params":{"uri":"db://users/rows/42"}}', caps));
-    rd := _Safe(_Safe(rv)^.GetValueOrNull('result'));
+    rd := _Safe(rv)^.GetAsDocVariantSafe('result');
     Check(rd^.GetAsDocVariant('contents', contents) and (contents^.Count = 1),
       'a URI built from an expandable template resolves');
     item := _Safe(contents^.Values[0]);

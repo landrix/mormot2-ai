@@ -180,6 +180,7 @@ end;
 
 procedure TTestLlmAnthropic.RequestParallelToolResults;
 var
+  jv: variant;
   req: TLlmChatRequest;
   msgs: TLlmMessageDynArray;
   json: RawUtf8;
@@ -204,7 +205,8 @@ begin
   req := LlmChatRequest('claude-opus-4-8', msgs);
 
   json := AnthropicChatRequestJson(req, {stream=}false);
-  messages := _Safe(_Json(json))^.A['messages'];
+  jv := _Json(json);
+  messages := _Safe(jv)^.A['messages'];
   // user, assistant, and ONE user message bundling both tool results
   CheckEqual(messages^.Count, 3, 'two tool results coalesced into one user turn');
   userMsg := messages^._[2];
@@ -217,6 +219,7 @@ end;
 
 procedure TTestLlmAnthropic.RequestVision;
 var
+  jv: variant;
   req: TLlmChatRequest;
   msgs: TLlmMessageDynArray;
   imgs: TLlmImageDynArray;
@@ -232,7 +235,8 @@ begin
   req := LlmChatRequest('claude-opus-4-8', msgs);
 
   json := AnthropicChatRequestJson(req, {stream=}false);
-  content := _Safe(_Json(json))^.A['messages']^._[0]^.A['content'];
+  jv := _Json(json);
+  content := _Safe(jv)^.A['messages']^._[0]^.A['content'];
   CheckEqual(content^.Count, 3, 'text block + two image blocks');
   b0 := content^._[0];
   CheckEqual(b0^.U['type'], 'text', 'first block is text');
@@ -252,6 +256,7 @@ end;
 
 procedure TTestLlmAnthropic.RequestVisionDefaultMedia;
 var
+  jv: variant;
   req: TLlmChatRequest;
   msgs: TLlmMessageDynArray;
   img: TLlmImage;
@@ -272,13 +277,15 @@ begin
   req := LlmChatRequest('claude-opus-4-8', msgs);
 
   json := AnthropicChatRequestJson(req, {stream=}false);
-  src := _Safe(_Json(json))^.A['messages']^._[0]^.A['content']^._[0]^.O['source'];
+  jv := _Json(json);
+  src := _Safe(jv)^.A['messages']^._[0]^.A['content']^._[0]^.O['source'];
   CheckEqual(src^.U['media_type'], 'image/png', 'empty media_type defaults to png');
   CheckEqual(src^.U['data'], 'CCCC', 'raw data preserved');
 end;
 
 procedure TTestLlmAnthropic.RequestStructuredOutput;
 var
+  jv: variant;
   req: TLlmChatRequest;
   json: RawUtf8;
   d, fmt: PDocVariantData;
@@ -291,7 +298,8 @@ begin
     '{"type":"object","properties":{"vendor":{"type":"string"},' +
     '"amount":{"type":"number"}},"required":["vendor","amount"]}');
   json := AnthropicChatRequestJson(req, false);
-  d := _Safe(_Json(json));
+  jv := _Json(json);
+  d := _Safe(jv);
   Check(d^.Exists('output_config'), 'output_config emitted');
   Check(not d^.Exists('response_format'), 'no OpenAI response_format key');
   fmt := d^.O['output_config']^.O['format'];
@@ -309,6 +317,7 @@ end;
 
 procedure TTestLlmAnthropic.RequestStructuredOutputNestedClosed;
 var
+  jv: variant;
   req: TLlmChatRequest;
   json: RawUtf8;
   schema: PDocVariantData;
@@ -320,7 +329,8 @@ begin
     '{"type":"object","properties":{"id":{"type":"string"},' +
     '"address":{"type":"object","properties":{"city":{"type":"string"}}}}}');
   json := AnthropicChatRequestJson(req, false);
-  schema := _Safe(_Json(json))^.O['output_config']^.O['format']^.O['schema'];
+  jv := _Json(json);
+  schema := _Safe(jv)^.O['output_config']^.O['format']^.O['schema'];
   Check(schema^.Exists('additionalProperties'), 'root object closed');
   Check(not schema^.B['additionalProperties'], 'root additionalProperties false');
   // the nested object under properties.address must also be closed
@@ -332,6 +342,7 @@ end;
 
 procedure TTestLlmAnthropic.RequestStructuredOutputNormalizesOpenSchema;
 var
+  jv: variant;
   req: TLlmChatRequest;
   json: RawUtf8;
   schema: PDocVariantData;
@@ -345,7 +356,8 @@ begin
     '"id":{"type":"string"},' +
     '"meta":{"properties":{"note":{"type":"string"}}}}}');
   json := AnthropicChatRequestJson(req, false);
-  schema := _Safe(_Json(json))^.O['output_config']^.O['format']^.O['schema'];
+  jv := _Json(json);
+  schema := _Safe(jv)^.O['output_config']^.O['format']^.O['schema'];
   // the caller's additionalProperties:true is overwritten, not left intact
   Check(not schema^.B['additionalProperties'], 'root additionalProperties forced false');
   // the type-less nested object (only "properties") is recognized and closed
@@ -357,6 +369,7 @@ end;
 
 procedure TTestLlmAnthropic.RequestStructuredOutputJsonObjectDropped;
 var
+  jv: variant;
   req: TLlmChatRequest;
   json: RawUtf8;
   d: PDocVariantData;
@@ -366,7 +379,8 @@ begin
   req := SystemUserRequest;
   req.ResponseFormat := LLM_JSON_OBJECT_FORMAT;
   json := AnthropicChatRequestJson(req, false);
-  d := _Safe(_Json(json));
+  jv := _Json(json);
+  d := _Safe(jv);
   Check(not d^.Exists('output_config'), 'json_object yields no output_config');
 end;
 

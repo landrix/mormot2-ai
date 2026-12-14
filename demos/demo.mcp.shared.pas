@@ -186,15 +186,15 @@ end;
 function TGetIpTool.FetchIp(out aIp: RawUtf8): boolean;
 var
   body: RawUtf8;
-  doc: PDocVariantData;
+  v: variant;
 begin
   result := false;
   aIp := '';
   body := HttpGet('https://api.ipify.org?format=json');
   if body = '' then
     exit;
-  doc := _Safe(_JsonFast(body));
-  result := doc^.GetAsRawUtf8('ip', aIp) and (aIp <> '');
+  v := _JsonFast(body);
+  result := _Safe(v)^.GetAsRawUtf8('ip', aIp) and (aIp <> '');
 end;
 
 function TGetIpTool.GetName: RawUtf8;

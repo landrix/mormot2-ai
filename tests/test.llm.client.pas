@@ -106,6 +106,7 @@ end;
 
 procedure TTestLlmClient.RequestJsonMinimal;
 var
+  jv: variant;
   req: TLlmChatRequest;
   msgs: TLlmMessageDynArray;
   json: RawUtf8;
@@ -117,7 +118,8 @@ begin
   req := LlmChatRequest('gpt-4o-mini', msgs);
 
   json := OpenAIChatRequestJson(req, {stream=}false);
-  d := _Safe(_Json(json));
+  jv := _Json(json);
+  d := _Safe(jv);
   CheckEqual(d^.U['model'], 'gpt-4o-mini', 'model');
   Check(Pos(RawUtf8('"stream":false'), json) > 0, 'stream false present');
   // omitted fields must be absent (sentinel Temperature=-1, MaxTokens=0)
@@ -133,6 +135,7 @@ end;
 
 procedure TTestLlmClient.RequestJsonWithToolsAndParams;
 var
+  jv: variant;
   req: TLlmChatRequest;
   msgs: TLlmMessageDynArray;
   json: RawUtf8;
@@ -150,7 +153,8 @@ begin
     '{"type":"object","properties":{"loc":{"type":"string"}},"required":["loc"]}';
 
   json := OpenAIChatRequestJson(req, {stream=}true);
-  d := _Safe(_Json(json));
+  jv := _Json(json);
+  d := _Safe(jv);
   Check(Pos(RawUtf8('"stream":true'), json) > 0, 'stream true');
   Check(Pos(RawUtf8('"temperature":0.7'), json) > 0, 'temperature present');
   Check(Pos(RawUtf8('"max_tokens":256'), json) > 0, 'max_tokens present');
@@ -167,6 +171,7 @@ end;
 
 procedure TTestLlmClient.RequestJsonVision;
 var
+  jv: variant;
   req: TLlmChatRequest;
   msgs: TLlmMessageDynArray;
   imgs: TLlmImageDynArray;
@@ -183,7 +188,8 @@ begin
 
   json := OpenAIChatRequestJson(req, {stream=}false);
   // content is an array of typed parts, not a plain string
-  content := _Safe(_Json(json))^.A['messages']^._[0]^.A['content'];
+  jv := _Json(json);
+  content := _Safe(jv)^.A['messages']^._[0]^.A['content'];
   CheckEqual(content^.Count, 3, 'text part + two image parts');
   p0 := content^._[0];
   CheckEqual(p0^.U['type'], 'text', 'first part is text');
@@ -261,6 +267,7 @@ end;
 
 procedure TTestLlmClient.ExtraOverridesWithoutDuplicateKey;
 var
+  jv: variant;
   req: TLlmChatRequest;
   msgs: TLlmMessageDynArray;
   json: RawUtf8;
@@ -275,13 +282,15 @@ begin
   json := OpenAIChatRequestJson(req, {stream=}false);
   // the merge must overwrite, not append a second "model" key (invalid JSON)
   CheckEqual(CountSubstr('"model"', json), 1, 'model key appears once');
-  d := _Safe(_Json(json));
+  jv := _Json(json);
+  d := _Safe(jv);
   CheckEqual(d^.U['model'], 'override-model', 'Extra overrides the base model');
   CheckEqual(d^.I['seed'], 7, 'Extra passthrough field merged');
 end;
 
 procedure TTestLlmClient.AssistantToolOnlyOmitsContent;
 var
+  jv: variant;
   req: TLlmChatRequest;
   msgs: TLlmMessageDynArray;
   am: TLlmMessage;
@@ -300,13 +309,15 @@ begin
 
   json := OpenAIChatRequestJson(req, {stream=}false);
   Check(Pos(RawUtf8('"content":""'), json) = 0, 'no empty-string content');
-  m0 := _Safe(_Json(json))^.A['messages']^._[0];
+  jv := _Json(json);
+  m0 := _Safe(jv)^.A['messages']^._[0];
   Check(m0^.GetValueIndex('content') < 0, 'content omitted for tool-only assistant');
   CheckEqual(m0^.A['tool_calls']^.Count, 1, 'tool_calls present');
 end;
 
 procedure TTestLlmClient.EmbeddingsRequestJson;
 var
+  jv: variant;
   input: TRawUtf8DynArray;
   json: RawUtf8;
   d: PDocVariantData;
@@ -315,7 +326,8 @@ begin
   input[0] := 'Hund';
   input[1] := 'Katze';
   json := OpenAIEmbeddingsRequestJson('text-embedding-3-small', input);
-  d := _Safe(_Json(json));
+  jv := _Json(json);
+  d := _Safe(jv);
   CheckEqual(d^.U['model'], 'text-embedding-3-small', 'model');
   // input must be a real JSON string array, in order, not a single string
   CheckEqual(d^.A['input']^.Count, 2, 'two inputs');

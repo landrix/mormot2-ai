@@ -296,10 +296,10 @@ begin
     begin
       // {"type":"stream_event","event":{"type":"content_block_delta",
       //   "delta":{"type":"text_delta","text":"..."}}}
-      evt := _Safe(doc.GetValueOrNull('event'));
+      evt := doc.GetAsDocVariantSafe('event');
       if evt^.U['type'] = 'content_block_delta' then
       begin
-        delta := _Safe(evt^.GetValueOrNull('delta'));
+        delta := evt^.GetAsDocVariantSafe('delta');
         if delta^.U['type'] = 'text_delta' then
         begin
           token := delta^.U['text'];
@@ -343,13 +343,13 @@ begin
   // only intercept tools/call for the 'ask_claude' tool
   if doc.U['method'] <> 'tools/call' then
     exit;
-  params := _Safe(doc.GetValueOrNull('params'));
+  params := doc.GetAsDocVariantSafe('params');
   if params^.U['name'] <> 'ask_claude' then
     exit;
   // from here we own the response (return true even on error)
   result := true;
   idVar := doc.GetValueOrNull('id');
-  args := _Safe(params^.GetValueOrNull('arguments'));
+  args := params^.GetAsDocVariantSafe('arguments');
   prompt := args^.U['prompt'];
 
   if TrimU(prompt) = '' then

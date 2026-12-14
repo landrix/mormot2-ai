@@ -34,6 +34,13 @@ the full reports of the inference engine are in
 
 ### Fixed
 
+- `ChatStructured` (`mormot.ai.llm.structured`) and several tests and demos kept a
+  `PDocVariantData` into the variant returned by a function (`_Json`, `_JsonFast`,
+  `_JsonFastFloat`, `GetValueOrNull`) and used it in later statements, after that
+  temporary value could already be gone. The parsed value now lives in a local variable,
+  or `GetAsDocVariantSafe` points into the owning document
+  ([#5](https://github.com/landrix/mormot2-ai/issues/5), reported with an access
+  violation in `TTestMcpCore.InputRequiredRoundTrip` under FPC 3.2.5).
 - FPC 3.2.4 warnings about uninitialised managed function results in
   `mormot.ai.llm.native` and two test units.
 

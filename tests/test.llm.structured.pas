@@ -181,6 +181,7 @@ end;
 
 procedure TTestLlmStructured.StrictModeDoesNotDuplicateAdditionalProperties;
 var
+  jv: variant;
   fmt: RawUtf8;
   d: PDocVariantData;
   i, n: PtrInt;
@@ -190,7 +191,8 @@ begin
   // the first, so the injected false was invisible to anyone reading it back
   fmt := OpenAIJsonSchemaFormat('r',
     '{"type":"object","additionalProperties":true,"properties":{}}', {strict=}true);
-  d := _Safe(_Json(fmt))^.O['json_schema']^.O['schema'];
+  jv := _Json(fmt);
+  d := _Safe(jv)^.O['json_schema']^.O['schema'];
   n := 0;
   for i := 0 to d^.Count - 1 do
     if d^.Names[i] = 'additionalProperties' then

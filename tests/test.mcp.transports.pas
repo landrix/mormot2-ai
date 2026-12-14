@@ -512,7 +512,7 @@ begin
       MCP_PROTOCOL_VERSION);
     Check(resultDoc^.GetAsRawUtf8('resultType', tmp));
     CheckEqual(tmp, MCP_RESULT_COMPLETE);
-    capsDoc := _Safe(resultDoc^.GetValueOrNull('capabilities'));
+    capsDoc := resultDoc^.GetAsDocVariantSafe('capabilities');
     Check(capsDoc^.IsObject);
   finally
     client.Free;
