@@ -89,6 +89,13 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **32 x 32 per subgroup in the products on the matrix units** (backlog B31, slice P2):
+  `gemm8.comp -DCOOPMAT` lays its 8 subgroups out 4 x 2 over the tile of 128 rows x 64
+  features (new macro `WN`, `GEMM_CM_WN`), each subgroup 2 x 2 blocks of 16 - two A and two
+  B loads from shared memory for four products instead of one and four. RTX 5090,
+  Qwen3-0.6B Q8_0: 2048 x 1024 (outputs x inputs) at 512 rows 28.3 -> 27.0 µs, pp512
+  +0.4 % (50,310 tokens/s), pp2048 +0.9 % (54,150); each 16 x 16 block is summed in the same order as before.
+
 - **The GPU prefill takes chunks of up to 1024 tokens instead of 256** (backlog B31, slice
   P2): a matrix product of 256 rows took about as long as one of 512, so pp512 paid every
   product twice. `Qwen3VulkanChunkRows` and `Qwen3CudaChunkRows` hold the limit (fewer rows

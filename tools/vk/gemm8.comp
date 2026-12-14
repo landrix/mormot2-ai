@@ -13,8 +13,9 @@
 //   backend takes linear8.comp otherwise
 // - built with -DCOOPMAT (backlog B31 P1): a tile on the matrix units
 //   (TInferVulkan.CoopMat) - NSG subgroups of 32 (the backend checks the
-//   width), each RPS blocks of 16 rows against CN features as 16 x 16
-//   products summed in floats; per step of CK inputs the activations and the
+//   width), NSG / WN of them along the rows and WN along the features, each
+//   RPS blocks of 16 rows against CN / WN features as 16 x 16 products summed
+//   in floats; per step of CK inputs the activations and the
 //   dequantized weights are staged as half floats, the next step's global
 //   loads issued before this step's products; a whole tile without a bias is
 //   stored straight from the matrix units, any other one block by block
@@ -23,10 +24,12 @@
 //   inputs z * kSplit .. (z + 1) * kSplit - 1 alone and writes its partial
 //   sums, without a bias, at z * rows * nout of y - splitsum.comp adds them
 //   up; a matrix of few outputs then fills more of the GPU
-// - NSG, CK, CN and RPS must match GEMM_CM_* of the backend; on the RTX 5090
-//   (Qwen3-0.6B Q8_0, pp512) 8, 32, 64, 1 was the fastest of those measured -
-//   larger tiles leave too few work groups for 512 rows, more products per
-//   subgroup or longer steps stage more per invocation
+// - NSG, CK, CN, RPS and WN must match GEMM_CM_* of the backend; on the RTX
+//   5090 (Qwen3-0.6B Q8_0, pp512) 8, 32, 64 was the fastest tile of those
+//   measured - larger tiles leave too few work groups for 512 rows, longer
+//   steps stage more per invocation; 32 x 32 per subgroup (RPS 2, WN 2: two
+//   A and two B loads for four products instead of one and four) gained
+//   0.4 % at pp512 and 0.9 % at pp2048 over 16 x 64
 #version 450
 
 #ifdef COOPMAT
@@ -38,7 +41,7 @@
 #endif
 
 #ifdef COOPMAT
-// NSG subgroups of 32, each 16 rows of the tile; CK inputs per step
+// NSG subgroups of 32 (layout: RPS and WN below); CK inputs per step
 #ifndef NSG
 #define NSG 8
 #endif
@@ -49,11 +52,19 @@
 #define CN 64
 #endif
 #ifndef RPS
-#define RPS 1
+#define RPS 2
 #endif
-#define TM (16 * NSG * RPS)
+// WN subgroups side by side along the features (NSG / WN along the rows):
+// each subgroup sums RPS blocks of 16 rows against NB blocks of 16 features
+#ifndef WN
+#define WN 2
+#endif
+#define TM (16 * NSG * RPS / WN)
 #define TN CN
-#define NB (CN / 16)
+#define NB (CN / 16 / WN)
+#if (NSG % WN != 0) || (CN % (16 * WN) != 0) || (CK % 16 != 0)
+#error NSG and CN must be multiples of WN (and CN of 16 * WN), CK of 16
+#endif
 #define TK CK
 #define NINV (32 * NSG)
 #else
@@ -323,7 +334,7 @@ uint rowBytesOf()
 #define XC (TM * TK / 16 / NINV)
 #define WC (TN * TK / 8 / NINV)
 #if (XC < 1) || (WC < 1) || (XC * 16 * NINV != TM * TK) || (WC * 8 * NINV != TN * TK)
-#error NSG, CK, CN, RPS: each invocation must stage whole chunks
+#error NSG, CK, CN, RPS, WN: each invocation must stage whole chunks
 #endif
 
 vec4 xr[XC][4];
@@ -391,10 +402,11 @@ void main()
   uint r0 = gl_WorkGroupID.y * TM;
   uint o0 = gl_WorkGroupID.x * TN;
   uint rowBytes = rowBytesOf();
-  // RPS blocks of 16 rows of this subgroup, against the NB blocks of 16
-  // features: acc[i * NB + j]
+  // RPS blocks of 16 rows of this subgroup, from row sr of the tile,
+  // against its NB blocks of 16 features from feature sc: acc[i * NB + j]
   uint sg = gl_SubgroupID;
-  uint sr = sg * 16u * RPS;
+  uint sr = (sg / WN) * 16u * RPS;
+  uint sc = (sg % WN) * 16u * NB;
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[RPS * NB];
   [[unroll]] for (uint a = 0u; a < RPS * NB; a++)
     acc[a] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -430,7 +442,8 @@ void main()
       [[unroll]] for (uint j = 0u; j < NB; j++)
       {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
-        coopMatLoad(mb, wh, j * 16u * SK + kk, SK, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mb, wh, (sc + j * 16u) * SK + kk, SK,
+          gl_CooperativeMatrixLayoutColumnMajor);
         [[unroll]] for (uint i = 0u; i < RPS; i++)
           acc[i * NB + j] = coopMatMulAdd(ma[i], mb, acc[i * NB + j]);
       }
@@ -443,7 +456,7 @@ void main()
   {
     [[unroll]] for (uint a = 0u; a < RPS * NB; a++)
       coopMatStore(acc[a], y, yOff + (r0 + sr + (a / NB) * 16u) * p.nout + o0 +
-        (a % NB) * 16u, p.nout, gl_CooperativeMatrixLayoutRowMajor);
+        sc + (a % NB) * 16u, p.nout, gl_CooperativeMatrixLayoutRowMajor);
     return;
   }
   // else each block through the subgroup's 16 x 16 floats: the bias, the
@@ -457,7 +470,7 @@ void main()
     for (uint i = lane; i < 256u; i += 32u)
     {
       uint r = r0 + sr + (a / NB) * 16u + (i >> 4);
-      uint o = o0 + (a % NB) * 16u + (i & 15u);
+      uint o = o0 + sc + (a % NB) * 16u + (i & 15u);
       if ((r < p.rows) && (o < p.nout))
       {
         float b = 0.0;

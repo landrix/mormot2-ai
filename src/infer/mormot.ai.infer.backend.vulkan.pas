@@ -259,14 +259,17 @@ const
   // nor MXFP4 (its subnormal scales are below the range of half floats)
   COOPMAT_TYPES = MATVEC_TYPES;
   /// gemm8.comp -DCOOPMAT as built by tools/vk/build-shaders.sh (its NSG,
-  // CK, CN, RPS): NSG subgroups of 32 per work group, each RPS blocks of 16
-  // rows against GEMM_CM_N features, GEMM_CM_K inputs per step - 128 rows x
-  // 64 features was the fastest tile measured on the RTX 5090 (backlog B31)
+  // CK, CN, RPS, WN): NSG subgroups of 32 per work group, WN of them side by
+  // side along the features, each RPS blocks of 16 rows against
+  // GEMM_CM_N / GEMM_CM_WN features, GEMM_CM_K inputs per step - 128 rows x
+  // 64 features was the fastest tile measured on the RTX 5090 (backlog B31),
+  // 32 x 32 per subgroup 1 % faster than 16 x 64
   GEMM_CM_NSG = 8;
   GEMM_CM_K = 32;
   GEMM_CM_N = 64;
-  GEMM_CM_RPS = 1;
-  GEMM_CM_ROWS = 16 * GEMM_CM_NSG * GEMM_CM_RPS;
+  GEMM_CM_RPS = 2;
+  GEMM_CM_WN = 2;
+  GEMM_CM_ROWS = 16 * GEMM_CM_NSG * GEMM_CM_RPS div GEMM_CM_WN;
   /// its shared memory: xh and wh in half floats, a 16 x 16 block of floats
   // per subgroup
   GEMM_CM_SHARED = 2 * (GEMM_CM_ROWS + GEMM_CM_N) * (GEMM_CM_K + 8) +

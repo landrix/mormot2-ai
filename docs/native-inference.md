@@ -5697,6 +5697,31 @@ Leaving out the last range in `splitsum.comp` fails it (relative error 0.27-0.68
 shapes), so does a bias added in every range (0.025-0.054 for the Q8_0 shapes with a bias; the
 K-quants have no shape of 800 inputs).
 
+**B31 P2, step 4: 32 x 32 per subgroup (2026-12-14).** Each of the 8 subgroups of
+`gemm8.comp -DCOOPMAT` summed 16 rows against all 64 features of the tile: per 16 inputs one
+A and four B loads from shared memory for four products. With `WN` subgroups side by side
+along the features (`NSG / WN` along the rows) and `RPS` blocks of rows each, `RPS 2, WN 2`
+gives each subgroup 32 x 32 - two A and two B loads for the same four products - in the same
+tile of 128 x 64. Measured in turns with the old layout (`linear-bench`, 512 rows, µs per
+matrix of outputs x inputs, and tokens/s; the first two rows in two turns of two runs, the
+others two runs):
+
+| layout | 1024 x 1024 | 1024 x 2048 | 2048 x 1024 | 1024 x 3072 | 3072 x 1024 | pp512 | pp2048 |
+|---|---|---|---|---|---|---|---|
+| 16 x 64 (NSG 8, RPS 1, WN 1) | 18.4 | 28.7 | 28.3 | 37.3 | 43.0 | 50,110 | 53,690 |
+| 32 x 32 (NSG 8, RPS 2, WN 2) | 18.4 | 28.4 | 27.0 | 36.9 | 43.0 | 50,310 | 54,150 |
+| 32 x 32, tile 64 x 64 (NSG 4) | 22.5 | 38.9 | 32.8 | 66.0 | 44.9 | 42,280 | 45,900 |
+| 32 x 64, tile 128 x 128 (CN 128) | 21.8 | 39.0 | 39.1 | 56.4 | 67.4 | 37,540 | 42,250 |
+| 64 x 32, tile 128 x 128 (RPS 4, WN 4) | 21.4 | 38.9 | 39.1 | 56.6 | 67.2 | 37,670 | 42,140 |
+| 32 x 32, steps of 64 inputs | 24.6 | 40.9 | 40.8 | 56.2 | 66.7 | 39,980 | 43,900 |
+
+(One pp2048 run of the old layout read 50,893; the mean leaves it out.) The gain is small: the
+loads from shared memory were not what bounds the kernel - loading, unpacking and converting
+the weights and activations of a step is. Each 16 x 16 block is summed in the same order as
+before (`LinearMatchesReference`: largest relative error on the units 4.27e-4, as before; no
+test compares the two layouts bit for bit). Dropping the offset of the subgroup's features in the store
+through shared memory fails `TTestInferVulkan` (289 assertions, logits cosine 0.09-0.28).
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further

@@ -171,9 +171,10 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
     (Geräteverlust); das Risiko bestand bei 256 Zeilen schon in kleinerem Maß. Nächster
     Schritt: auf einer iGPU mit einem großen Modell messen; falls nötig nach Arbeit statt nach
     Schichten flushen oder die Stückzeilen nach Rechenleistung begrenzen.
-  - *Plan (offen; (1), (2) und Split-K aus (3) erledigt, siehe oben):* (3) Linear weiter:
-    32×32 je Subgruppe statt 16×64 (weniger Shared-Memory-Lesen je
-    MMA), Aktivierungen einmal je Eingabe nach F16 (Q/K/V und Gate/Up teilen sie), gepackte
+  - *Plan (offen; (1), (2), Split-K und 32×32 je Subgruppe aus (3) erledigt, siehe oben und
+    `native-inference.md`, „B31 P2, step 4“ - 32×32 brachte nur 1 %: nicht das Lesen aus dem
+    Shared Memory begrenzt, sondern Laden, Entpacken und Umwandeln):* (3) Linear weiter:
+    Aktivierungen einmal je Eingabe nach F16 (Q/K/V und Gate/Up teilen sie), gepackte
     Stores in den Shared Memory; (4) Fusionen für den Rest (~1 ms).
   - *Wertebereich:* f16 endet bei 65504 (größere Aktivierungen oder Gewichte werden
     unendlich) - Zeilen mit einer Zweierpotenz skalieren. Einheiten bleiben per Vorgabe an
