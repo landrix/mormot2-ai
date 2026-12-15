@@ -30,6 +30,9 @@
 //     (TDecoderContext.Reserve): the decode never stops to grow it
 //   - LAI_VULKAN_COOPMAT=0: the Vulkan device without its matrix units
 //     (TInferVulkan.CoopMat, backlog B31)
+//   - LAI_COOPMAT=0 (vulkan): the device with its matrix units, but the
+//     products not on them (TInferVulkanBackend.UseCoopMat); with
+//     LAI_FLASH_CM=0 too, nothing runs on them
 //   - LAI_CHUNK_ROWS=<n> (vulkan, cuda): token rows per chunk of the prefill
 //     at most (Qwen3VulkanChunkRows, Qwen3CudaChunkRows; default 1024)
 //   - LAI_FLASH_CM=0 (vulkan): the prefill attention without the matrix units
@@ -558,6 +561,8 @@ begin
         begin
           gpu := TInferVulkanBackend.Create;
           backend := gpu;
+          if GetEnvironmentVariable('LAI_COOPMAT') = '0' then
+            gpu.UseCoopMat := false;
           gpu.CmSplitGroups := EnvInt('LAI_CM_SPLIT_GROUPS', gpu.CmSplitGroups);
           gpu.CmSplitMinK := EnvInt('LAI_CM_SPLIT_MIN_K', gpu.CmSplitMinK);
           if GetEnvironmentVariable('LAI_CM_HALF') = '0' then
@@ -613,7 +618,9 @@ begin
             [gpu.Vulkan.DeviceName, gpu.Vulkan.DeviceType, (t1 - t0) div 1000,
              PeakRssMB]);
           ConsoleWrite('vulkan matrix units (f16 x f16 -> f32): %, % products ' +
-            'listed', [gpu.Vulkan.CoopMat, length(gpu.Vulkan.CoopMatShapes)]);
+            'listed, subgroups of % (% on the units), products may use them: %',
+            [gpu.Vulkan.CoopMat, length(gpu.Vulkan.CoopMatShapes),
+             gpu.Vulkan.SubgroupSize, gpu.Vulkan.CoopSubgroupSize, gpu.UseCoopMat]);
         end
         else
           ConsoleWrite('cuda: % (compute %.%), weights uploaded in % ms, peak % MB',

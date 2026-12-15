@@ -1141,7 +1141,10 @@ Delphi 13 (Win64) and Delphi 7 (Win32). Source versions in `UPSTREAM_BASE`.
   without a device into an error.
 - Matrix units (backlog B31): `LAI_VULKAN_COOPMAT=0` skips their detection,
   `LAI_REQUIRE_COOPMAT=1` makes the test `CoopMatProduct` fail on a device without them;
-  `llm-bench` with `LAI_FLASH_CM=0` keeps the prefill attention off them.
+  `llm-bench` with `LAI_FLASH_CM=0` keeps the prefill attention off them, with
+  `LAI_COOPMAT=0` the products; the device keeps them enabled either way.
+  It prints both subgroup widths and whether the products may use the units (those of enough rows and a
+  supported weight type then do).
 
 **4b done (2026-10-16):** `TInferVulkanBackend` (`src/infer/mormot.ai.infer.backend.vulkan.pas`)
 is the fast CPU backend with `Linear` on the device for F32, Q8_0, Q4_K and Q6_K

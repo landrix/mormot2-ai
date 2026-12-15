@@ -219,7 +219,7 @@ type
     /// many rows of COOPMAT_TYPES weights through gemm8.comp on the matrix
     // units (backlog B31), together with UseGemm: activations and weights
     // rounded to half floats, summed in floats - by default where
-    // TInferVulkan.CoopMat and the subgroups are 32 wide; F32 and MXFP4
+    // the device allows (CoopMat, CoopSubgroupSize 32, see Create); F32 and MXFP4
     // weights stay on gemm8.comp
     // - half floats end at 65504: a larger activation or dequantized weight
     // becomes infinite (and a product with it NaN), where gemm8.comp keeps it
