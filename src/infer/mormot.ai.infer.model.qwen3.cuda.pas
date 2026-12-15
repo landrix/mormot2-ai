@@ -50,6 +50,8 @@
 //   its own norm in fDevH2, the experts' sum in fDevMoeOut), the expert scales
 //   (route, or TDecoderModel.Route on the host), the layer scalar (scale) and
 //   the logit softcap on the logits read back
+// - the attention of a prompt (16 rows or more, a cache of half floats) on
+//   the tensor cores: attnmma (backlog B31 P3, UseMmaAttention)
 unit mormot.ai.infer.model.qwen3.cuda;
 
 {
@@ -153,6 +155,8 @@ type
     Splits: PtrInt;
     /// attndec / attndec16 in blocks of one warp instead of attention
     Decode: boolean;
+    /// attnmma on the tensor cores instead of attention16 (B31 P3)
+    Mma: boolean;
   end;
 
   /// the forward pass of a TQwen3Model on the device of a TInferCudaBackend
@@ -186,6 +190,11 @@ type
     fEpoch: integer; // the backend's WeightEpoch of the uploaded weights
     fSplitKeys, fSplitGroups: integer;
     fUseGraphs, fKvF16, fUseDecodeAttention: boolean;
+    // attnmma: the prefill attention on the tensor cores (B31 P3)
+    fAttnMma: TCuHandle;
+    fUseMmaAttention: boolean;
+    fMmaAttentionRuns, fMmaAttentionSplitRuns: Int64;
+    fMmaSplitKeys, fMmaSplitGroups: integer;
     // Gemma 4: the kernels of heads of up to 512, GeGLU and the layer scalar;
     // the widest query and KV rows and head of all layers, and the rotary
     // factors per row of the second set (Rope2HeadDim / 2, 0 without)
@@ -230,10 +239,10 @@ type
       aRouterIn, aOut: TInferCuBuffer);
     /// how the attention of a layer whose KV heads serve aGroup heads each,
     // of aHeadDim and a sliding window of aWindow keys (0: none), runs for
-    // aRows rows after aPast cached ones - Chunk sizes the ranges' buffer
-    // and launches every layer with it
+    // aRows rows after aPast cached ones, on a cache of half floats when
+    // aKvF16 - Chunk sizes the ranges' buffer and launches every layer with it
     procedure Partition(aGroup, aHeadDim, aWindow, aRows, aPast: PtrInt;
-      out aPlan: TQwen3CuAttnPlan);
+      aKvF16: boolean; out aPlan: TQwen3CuAttnPlan);
     /// CheckRoute: the device's choice against TDecoderModel.Route
     procedure CheckDeviceRoute(aCtx: TQwen3CuContext; aLayer: PtrInt);
     /// the dmDeltaNet mixer of layer aLayer: fDevH in, fDevTmp out, its
@@ -274,11 +283,17 @@ type
     /// the attention cuts the keys of a row into ranges of about SplitKeys
     // when there are few blocks (decoding), merged afterwards - 0: never
     // (the tests compare both); attndec (UseDecodeAttention) takes only the
-    // 0 from it, its ranges are of DECODE_KEYS keys
+    // 0 from it, its ranges are of DECODE_KEYS keys up to DECODE_RANGES
+    // ranges, beyond that DECODE_RANGES ranges or as many as ranges of
+    // 2 * DECODE_KEYS keys make, whichever are more (about 32 to 64 keys
+    // each, before SplitGroups caps the ranges); a prompt on attnmma
+    // (UseMmaAttention) takes MmaSplitKeys instead
     property SplitKeys: integer
       read fSplitKeys write fSplitKeys;
-    /// the blocks of all key ranges of one attention call at most (2048):
-    // more ranges run in parallel, more partial sums to merge
+    /// caps the ranges of a row so that the blocks of one attention call
+    // stay within SplitGroups (2048) - one range a row at least, so a call
+    // with more blocks than that runs them all: more ranges run in parallel,
+    // more partial sums to merge - not for attnmma (MmaSplitGroups)
     property SplitGroups: integer
       read fSplitGroups write fSplitGroups;
     /// a decoded token (one row) of a GQA group of up to 2 heads and a head
@@ -291,6 +306,32 @@ type
     /// the layers launched through attndec so far (for the tests)
     property DecodeRuns: Int64
       read fDecodeRuns;
+    /// MMA_ATTENTION_ROWS token rows or more of a layer without a sliding
+    // window, on a cache of half floats (KvF16), with a head of a multiple of
+    // 8 up to 128 values and no scale of the scores of their own (not Gemma
+    // 4) run their attention through attnmma on the tensor
+    // cores (backlog B31 P3, the CUDA form of flashcm.comp) instead of
+    // attention16: queries, keys and weights as half floats, their products
+    // summed in floats - default true, false for attention16
+    property UseMmaAttention: boolean
+      read fUseMmaAttention write fUseMmaAttention;
+    /// the layers launched through attnmma so far (for the tests)
+    property MmaAttentionRuns: Int64
+      read fMmaAttentionRuns;
+    /// the layers launched through attnmma with more than one key range so
+    // far (for the tests)
+    property MmaAttentionSplitRuns: Int64
+      read fMmaAttentionSplitRuns;
+    /// attnmma cuts the keys of a row into ranges of about MmaSplitKeys
+    // (256, as flashcm.comp on Vulkan), merged afterwards - 0: never; it
+    // takes neither SplitKeys nor SplitGroups
+    property MmaSplitKeys: integer
+      read fMmaSplitKeys write fMmaSplitKeys;
+    /// caps the ranges of a row so that the blocks of one attnmma call stay
+    // within MmaSplitGroups (1024) - one range a row at least: a long prompt
+    // has blocks enough and stays one range
+    property MmaSplitGroups: integer
+      read fMmaSplitGroups write fMmaSplitGroups;
     /// a decode step (one token) is recorded as a CUDA graph and launched at
     // once instead of some 370 kernel launches - default true; the graph of
     // the previous step takes the new parameters (TInferCuda.CaptureEnd)
@@ -373,6 +414,19 @@ const
   DECODE_BLOCK = 32;
   /// the key ranges of a row at most: the grid z of a launch (65535)
   MAX_SPLITS = 65535;
+  /// attnmma (backlog B31 P3): the queries of a block (AM_QN in
+  // tools/cuda/ops.cu: 16 per warp, 4 warps), its threads, the head it holds
+  // at most (AM_DM), the token rows from which a layer runs through it (as
+  // FLASH_ROWS on Vulkan)
+  MMA_ATTENTION_QUERIES = 64;
+  MMA_ATTENTION_BLOCK = 128;
+  MMA_ATTENTION_HEAD_DIM = 128;
+  MMA_ATTENTION_ROWS = 16;
+  /// its key ranges (MmaSplitKeys, MmaSplitGroups): fewer than attention16
+  // takes - a block of 64 queries has more to do - as FLASH_CM_SPLIT_KEYS
+  // and FLASH_CM_SPLIT_GROUPS on Vulkan
+  MMA_SPLIT_KEYS = 256;
+  MMA_SPLIT_GROUPS = 1024;
   /// fPart grows in steps of this many ranges: with ranges of 32 keys it
   // would otherwise be reallocated every 32 decoded tokens
   PART_STEP = 32;
@@ -621,6 +675,7 @@ begin
   fAttention := fOps.Kernel('attention');
   fQkRope16 := fOps.Kernel('qkrope16');
   fAttention16 := fOps.Kernel('attention16');
+  fAttnMma := fOps.Kernel('attnmma');
   fAttnDec := fOps.Kernel('attndec');
   fAttnDec16 := fOps.Kernel('attndec16');
   fAttention512 := fOps.Kernel('attention512');
@@ -638,6 +693,9 @@ begin
   fSplitKeys := SPLIT_KEYS;
   fSplitGroups := SPLIT_GROUPS;
   fUseDecodeAttention := true;
+  fUseMmaAttention := true;
+  fMmaSplitKeys := MMA_SPLIT_KEYS;
+  fMmaSplitGroups := MMA_SPLIT_GROUPS;
   fUseGraphs := true;
   fKvF16 := true;
   fAdd := fBasic.Kernel('add');
@@ -1464,16 +1522,27 @@ begin
 end;
 
 procedure TQwen3Cuda.Partition(aGroup, aHeadDim, aWindow, aRows, aPast: PtrInt;
-  out aPlan: TQwen3CuAttnPlan);
+  aKvF16: boolean; out aPlan: TQwen3CuAttnPlan);
 var
-  blocks, most, visible: PtrInt;
+  blocks, most, visible, queries: PtrInt;
 begin
+  // attnmma for a prompt on a cache of half floats; not with a sliding
+  // window, whose layers run one row per block below, nor with a scale of
+  // the scores of their own (Gemma 4: 1) - larger scores: with the queries
+  // and weights in half floats attnmma moved the logits of the tiny Gemma 4
+  // by 2.7 % (as Vulkan keeps flashcm.comp from them)
+  aPlan.Mma := fUseMmaAttention and aKvF16 and (aRows >= MMA_ATTENTION_ROWS) and
+    (aWindow = 0) and (aHeadDim <= MMA_ATTENTION_HEAD_DIM) and
+    (aHeadDim and 7 = 0) and (fModel.Config.AttentionScale = 0);
+  queries := ATTENTION_QUERIES;
+  if aPlan.Mma then
+    queries := MMA_ATTENTION_QUERIES;
   // hb heads of one KV head (hb divides the group) times rb rows, the keys of
   // a row cut into splits ranges unless there are enough blocks without
   aPlan.Hb := aGroup;
-  while (aPlan.Hb > ATTENTION_QUERIES) or (aGroup mod aPlan.Hb <> 0) do
+  while (aPlan.Hb > queries) or (aGroup mod aPlan.Hb <> 0) do
     dec(aPlan.Hb);
-  aPlan.Rb := ATTENTION_QUERIES div aPlan.Hb;
+  aPlan.Rb := queries div aPlan.Hb;
   // a layer with a sliding window: one token row per block, so all its
   // queries share one key range - the others' rows would sum values outside
   // their window with a weight of 0, and 0 times a NaN or infinite value is
@@ -1501,9 +1570,15 @@ begin
         aPlan.Splits := MaxPtrInt(DECODE_RANGES,
           (visible + 2 * DECODE_KEYS - 1) div (2 * DECODE_KEYS));
     end
-    else
+    else if not aPlan.Mma then
       aPlan.Splits := (visible + fSplitKeys - 1) div fSplitKeys;
   most := fSplitGroups div ((fModel.Config.Heads div aPlan.Hb) * blocks);
+  if aPlan.Mma then
+  begin
+    if fMmaSplitKeys > 0 then
+      aPlan.Splits := (visible + fMmaSplitKeys - 1) div fMmaSplitKeys;
+    most := fMmaSplitGroups div ((fModel.Config.Heads div aPlan.Hb) * blocks);
+  end;
   if aPlan.Splits > most then
     aPlan.Splits := most;
   if aPlan.Splits > visible then
@@ -1579,13 +1654,13 @@ begin
       if l >= tail then
       begin
         Partition(c.Heads div c.Spec[l].KvHeads, c.Spec[l].HeadDim,
-          c.Spec[l].Window, 1, past + n - 1, plan);
+          c.Spec[l].Window, 1, past + n - 1, aCtx.fKvF16, plan);
         m := 1;
       end
       else
       begin
         Partition(c.Heads div c.Spec[l].KvHeads, c.Spec[l].HeadDim,
-          c.Spec[l].Window, n, past, plan);
+          c.Spec[l].Window, n, past, aCtx.fKvF16, plan);
         m := n;
       end;
       if plan.Splits > 1 then
@@ -1758,7 +1833,8 @@ begin
           rot := 0;
         end;
         window := c.Spec[l].Window;
-        Partition(c.Heads div c.Spec[l].KvHeads, hd, window, m, at, plan);
+        Partition(c.Heads div c.Spec[l].KvHeads, hd, window, m, at,
+          aCtx.fKvF16, plan);
         // the same plan sized fPart above: never more ranges than it holds -
         // cannot fire as the code is, kept as an assertion (a device overrun)
         if (plan.Splits > 1) and
@@ -1801,6 +1877,14 @@ begin
             att := fAttnDec16;
           block := DECODE_BLOCK; // one warp: the kernel sums over its lanes
           inc(fDecodeRuns);
+        end
+        else if plan.Mma then
+        begin
+          att := fAttnMma;
+          block := MMA_ATTENTION_BLOCK;
+          inc(fMmaAttentionRuns);
+          if nsplits > 1 then
+            inc(fMmaAttentionSplitRuns);
         end;
         fCu.Enqueue(att, [@pq, @pkc, @pvc, @pa, @ppart, @rows, @heads,
           @headDim, @kvHeads, @ppast, @nsplits, @hblock, @rblock, @window, @psk,

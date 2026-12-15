@@ -54,6 +54,10 @@
 //     (gemm8 instead of gemmmma, TInferCudaBackend.UseMma);
 //     LAI_MMA_SPLIT_BLOCKS, LAI_MMA_SPLIT_MIN_K: their split-K
 //     (TInferCudaBackend.MmaSplitBlocks, MmaSplitMinK; blocks 0: no split)
+//   - LAI_MMA_ATTENTION=0 (cuda): the prefill attention through attention16
+//     instead of attnmma on the tensor cores (TQwen3Cuda.UseMmaAttention);
+//     LAI_MMA_SPLIT_KEYS, LAI_MMA_SPLIT_GROUPS: its key ranges
+//     (TQwen3Cuda.MmaSplitKeys, MmaSplitGroups)
 //   - LAI_VULKAN_PROFILE=1 (vulkan), LAI_CUDA_PROFILE=1 (cuda): the GPU time
 //     per kernel of the timed prefill and decode (TInferVulkan.Profile,
 //     TInferCuda.Profile); LAI_CUDA_GRAPHS=0 (cuda): the decode steps
@@ -625,11 +629,17 @@ begin
           TQwen3Cuda(dev).SplitKeys := EnvInt('LAI_SPLIT_KEYS', TQwen3Cuda(dev).SplitKeys);
           TQwen3Cuda(dev).UseGraphs := GetEnvironmentVariable('LAI_CUDA_GRAPHS') <> '0';
           TQwen3Cuda(dev).SplitGroups := EnvInt('LAI_SPLIT_GROUPS', TQwen3Cuda(dev).SplitGroups);
+          TQwen3Cuda(dev).UseMmaAttention := GetEnvironmentVariable('LAI_MMA_ATTENTION') <> '0';
+          TQwen3Cuda(dev).MmaSplitKeys := EnvInt('LAI_MMA_SPLIT_KEYS', TQwen3Cuda(dev).MmaSplitKeys);
+          TQwen3Cuda(dev).MmaSplitGroups := EnvInt('LAI_MMA_SPLIT_GROUPS',
+            TQwen3Cuda(dev).MmaSplitGroups);
           if GetEnvironmentVariable('LAI_DECODE_ATTN') <> '' then
             TQwen3Cuda(dev).UseDecodeAttention := GetEnvironmentVariable('LAI_DECODE_ATTN') = '1';
-          ConsoleWrite('attention: split keys %, split groups %, attndec %',
+          ConsoleWrite('attention: split keys %, split groups %, attndec %, ' +
+            'attnmma % (split keys %, split groups %)',
             [TQwen3Cuda(dev).SplitKeys, TQwen3Cuda(dev).SplitGroups,
-             TQwen3Cuda(dev).UseDecodeAttention]);
+             TQwen3Cuda(dev).UseDecodeAttention, TQwen3Cuda(dev).UseMmaAttention,
+             TQwen3Cuda(dev).MmaSplitKeys, TQwen3Cuda(dev).MmaSplitGroups]);
           ConsoleWrite('KV cache in half floats: %, experts chosen on the device: %',
             [TQwen3Cuda(dev).KvF16, TQwen3Cuda(dev).RouteOnDevice and
              TQwen3Cuda(dev).DeviceRoutable]);

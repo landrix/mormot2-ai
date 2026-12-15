@@ -8,6 +8,8 @@
 // - fill0, gatherrows and scatteradd: a mixture of experts (phase D, D3)
 // - qkrope16 and attention16: the same with the KV cache in half floats
 //   (TQwen3Cuda.KvF16), converted by cvt (no cuda_fp16.h needed)
+// - attnmma (backlog B31 P3): attention16 for a prompt on the tensor cores,
+//   the CUDA form of tools/vk/flashcm.comp
 // - Gemma 4 (phase D, slice D6e1): heads of up to 512 values (qkrope, and
 //   attention512 / attention512_16), the value norm (qkrope with vnorm), a
 //   scale of the attention scores of its own, geglu, scale (the layer
@@ -609,6 +611,338 @@ extern "C" __global__ void attention512_16(const float* q,
 {
   attentionT<unsigned short, 4u>(q, keys, vals, y, part, rows, heads, headDim,
     kvHeads, past, splits, headBlock, rowBlock, window, sinks, scale);
+}
+
+// causal attention for many token rows (prefill) on the tensor cores - the
+// CUDA form of tools/vk/flashcm.comp (backlog B31 P3), with the parameters and
+// the output of attention16 (y, or the part[] ranges of attnmerge)
+// - a block of AM_WARPS warps holds AM_QN = 16 AM_WARPS queries - headBlock
+//   heads of one KV head times rowBlock rows; warp w the queries 16 w ..
+//   16 w + 15, as the A fragments of mma.sync m16n8k8 (f16 x f16 -> f32:
+//   the shape compute_75 has), scaled before the conversion to half floats
+//   and clipped at the largest half float (65504, an infinite value too,
+//   for which attention16 can give NaN; NaN stays NaN)
+// - per tile of AM_KT keys: the keys (half-float pairs, a row per key) and the
+//   values (transposed: a row per dimension) of the cache in shared memory;
+//   the scores S = Q K^T on the tensor cores in registers, the online softmax
+//   there too (the four lanes of a fragment row share it by shuffles), the
+//   weights rounded to half floats and taken as the A fragments of P V (the
+//   accumulator rows of S are the rows of P); their sum is taken over the
+//   rounded weights, in floats
+// - a warp skips the products of a tile none of its queries sees (the causal
+//   rows of the first tiles): their weights would all be 0
+// - the queries of a block share the tiles of values: a query multiplies the
+//   values of later rows by a weight of 0, so a value infinite in the cache
+//   (beyond 65504) makes NaN in more rows than with attention16's blocks of
+//   8 queries (as flashcm.comp); the rows beyond the block's keys are staged
+//   as zeros
+// - headDim a multiple of 8 up to AM_DM; keys and values 16-byte aligned; a
+//   cache of half floats; scale 0 for 1 / sqrt(headDim); no sliding window
+//   (TQwen3Cuda runs those layers through attention16, one row per block);
+//   splits and sinks as attention16
+#define AM_WARPS 4u
+#define AM_THREADS (32u * AM_WARPS)
+#define AM_QN (16u * AM_WARPS)
+#ifndef AM_KT
+#define AM_KT 32u
+#endif
+#define AM_DM 128u
+// words per key row (half-float pairs, 16-byte aligned rows), half floats per
+// dimension row of the values: strides that put the eight rows a fragment
+// load reads in different banks; the key columns of the values of
+// dimensions 8 c .. 8 c + 7 are permuted by an exclusive or with 2 c (pairs
+// stay pairs): the 16 blocks of dimensions a warp stores at once (headDim
+// 128) would otherwise all fall into one bank (rows 8 AM_VS / 2 = 160 words
+// apart), now into 16
+#define AM_KS (AM_DM / 2u + 4u)
+#define AM_VS (AM_KT + 8u)
+// the permuted key column jj ^ 2 c (c < 16) stays below AM_KT
+static_assert(AM_KT >= 32u && (AM_KT & (AM_KT - 1u)) == 0u,
+  "attnmma: AM_KT a power of 2 of at least 32");
+
+// two floats as a half-float pair, a in the low half; c += a * b on the
+// tensor cores, one warp (m16n8k8): lane g * 4 + q holds a0 = row g, a1 = row
+// g + 8 (inputs 2q, 2q + 1 each), b0 = column g (inputs 2q, 2q + 1), c0 c1 =
+// row g, c2 c3 = row g + 8 (columns 2q, 2q + 1) - as in tools/cuda/linear.cu
+__device__ __forceinline__ unsigned int halfPair(float a, float b)
+{
+  unsigned int r;
+  asm("{\n .reg .f16 lo, hi;\n cvt.rn.f16.f32 lo, %1;\n cvt.rn.f16.f32 hi, %2;\n"
+      " mov.b32 %0, {lo, hi};\n}" : "=r"(r) : "f"(a), "f"(b));
+  return r;
+}
+
+__device__ __forceinline__ void mma16x8x8(float* c, unsigned int a0,
+  unsigned int a1, unsigned int b0)
+{
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+    "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+    : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+    : "r"(a0), "r"(a1), "r"(b0));
+}
+
+// a float rounded to a half float and back: the weight P V takes
+__device__ __forceinline__ float roundHalf(float f)
+{
+  return fromHalf(toHalf(f));
+}
+
+// a scaled query beyond the largest half float clipped to it (its score
+// would be infinite and its softmax NaN; clipped, the scores saturate) -
+// an infinite one as well, for which attention16 can give NaN; NaN stays
+// NaN, as in attention16
+__device__ __forceinline__ float clipHalf(float f)
+{
+  return isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f);
+}
+
+// the keys [x, y) of query i in split s, as attention16
+__device__ __forceinline__ uint2 amRange(unsigned int i, unsigned int nq,
+  unsigned int hb, unsigned int r0, unsigned int past, unsigned int splits,
+  unsigned int window, unsigned int s)
+{
+  if (i >= nq)
+    return make_uint2(0u, 0u);
+  unsigned int total = past + r0 + i / hb + 1u;
+  unsigned int first = (window != 0u) && (total > window) ? total - window : 0u;
+  unsigned int chunk = (total - first + splits - 1u) / splits;
+  unsigned int j0 = min(total, first + s * chunk);
+  return make_uint2(j0, min(total, j0 + chunk));
+}
+
+extern "C" __global__ void __launch_bounds__(AM_THREADS) attnmma(const float* q,
+  const unsigned short* keys, const unsigned short* vals, float* y,
+  float* part, unsigned int rows, unsigned int heads, unsigned int headDim,
+  unsigned int kvHeads, unsigned int past, unsigned int splits,
+  unsigned int headBlock, unsigned int rowBlock, unsigned int window,
+  const float* sinks, float scale)
+{
+  __shared__ __align__(16) unsigned int ks[AM_KT * AM_KS];
+  __shared__ __align__(16) unsigned short vt[AM_DM * AM_VS];
+  unsigned int t = threadIdx.x;
+  unsigned int lane = t & 31u;
+  unsigned int warp = t >> 5;
+  unsigned int g = lane >> 2;
+  unsigned int qd = lane & 3u;
+  unsigned int hb = headBlock;
+  unsigned int h0 = blockIdx.x * hb;
+  unsigned int r0 = blockIdx.y * rowBlock;
+  unsigned int s = blockIdx.z;
+  unsigned int d = headDim;
+  unsigned int d8 = d >> 3; // steps of 8 inputs (S) and blocks of 8 dimensions (P V)
+  unsigned long long kvw = (unsigned long long)kvHeads * d;
+  unsigned long long qw = (unsigned long long)heads * d;
+  unsigned int grp = h0 / (heads / kvHeads);
+  unsigned int nq = hb * min(rowBlock, rows - r0);
+  if (scale == 0.0f)
+    scale = rsqrtf(float(d));
+  // the A fragments of the queries of this warp: rows q0 + g and q0 + g + 8
+  unsigned int q0 = warp * 16u;
+  unsigned int qa[AM_DM / 8u][2];
+#pragma unroll
+  for (unsigned int h = 0u; h < 2u; h++)
+  {
+    unsigned int qi = q0 + g + 8u * h;
+    unsigned long long qb = 0u;
+    if (qi < nq)
+      qb = (r0 + qi / hb) * qw + (unsigned long long)(h0 + qi % hb) * d + 2u * qd;
+#pragma unroll
+    for (unsigned int k = 0u; k < AM_DM / 8u; k++)
+    {
+      qa[k][h] = 0u;
+      if ((k < d8) && (qi < nq))
+      {
+        float2 v = *reinterpret_cast<const float2*>(q + qb + 8u * k);
+        qa[k][h] = halfPair(clipHalf(v.x * scale), clipHalf(v.y * scale));
+      }
+    }
+  }
+  // the keys of the rows of this lane, of the warp's queries, of the block's
+  uint2 rg[2];
+  rg[0] = amRange(q0 + g, nq, hb, r0, past, splits, window, s);
+  rg[1] = amRange(q0 + g + 8u, nq, hb, r0, past, splits, window, s);
+  bool busy = q0 < nq; // uniform in the warp
+  unsigned int wLo = amRange(q0, nq, hb, r0, past, splits, window, s).x;
+  unsigned int wHi = amRange(min(q0 + 15u, nq - 1u), nq, hb, r0, past, splits,
+    window, s).y;
+  unsigned int lo = amRange(0u, nq, hb, r0, past, splits, window, s).x;
+  unsigned int hi = amRange(nq - 1u, nq, hb, r0, past, splits, window, s).y;
+  float m[2], l[2];
+  // a score of a key the row sees came out NaN (a NaN query or key): the
+  // softmax drops it, so the row's sum is made NaN at the end - its output
+  // NaN as with attention16, also when a sink keeps the sum from being 0
+  bool nanRow[2] = {false, false};
+  float o[AM_DM / 8u][4];
+#pragma unroll
+  for (unsigned int h = 0u; h < 2u; h++)
+  {
+    m[h] = NEG;
+    l[h] = 0.0f;
+  }
+#pragma unroll
+  for (unsigned int b = 0u; b < AM_DM / 8u; b++)
+#pragma unroll
+    for (unsigned int c = 0u; c < 4u; c++)
+      o[b][c] = 0.0f;
+  const uint4* keys16 = reinterpret_cast<const uint4*>(keys);
+  const uint4* vals16 = reinterpret_cast<const uint4*>(vals);
+  unsigned long long kv0 = ((unsigned long long)grp * d) >> 3;
+  for (unsigned int base = lo; base < hi; base += AM_KT)
+  {
+    // the tile: 8 half floats a load, keys as rows, values transposed
+    for (unsigned int i = t; i < AM_KT * (AM_DM / 8u); i += AM_THREADS)
+    {
+      unsigned int jj = i / (AM_DM / 8u);
+      unsigned int c = i - jj * (AM_DM / 8u);
+      if (c < d8)
+      {
+        unsigned int j = base + jj;
+        uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+        uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+        if (j < hi)
+        {
+          unsigned long long at = ((j * kvw) >> 3) + kv0 + c;
+          kv = keys16[at];
+          vv = vals16[at];
+        }
+        *reinterpret_cast<uint4*>(&ks[jj * AM_KS + 4u * c]) = kv;
+        unsigned int w[4] = {vv.x, vv.y, vv.z, vv.w};
+        unsigned int jx = jj ^ (2u * c);
+#pragma unroll
+        for (unsigned int e = 0u; e < 4u; e++)
+        {
+          vt[(8u * c + 2u * e) * AM_VS + jx] = (unsigned short)(w[e] & 0xffffu);
+          vt[(8u * c + 2u * e + 1u) * AM_VS + jx] = (unsigned short)(w[e] >> 16);
+        }
+      }
+    }
+    __syncthreads();
+    if (busy && (base < wHi) && (base + AM_KT > wLo))
+    {
+      // S = Q K^T: rows g and g + 8, keys 8 n + 2 qd and + 1 of each block n
+      float sc[AM_KT / 8u][4];
+#pragma unroll
+      for (unsigned int n = 0u; n < AM_KT / 8u; n++)
+#pragma unroll
+        for (unsigned int c = 0u; c < 4u; c++)
+          sc[n][c] = 0.0f;
+#pragma unroll
+      for (unsigned int k = 0u; k < AM_DM / 8u; k++)
+        if (k < d8)
+#pragma unroll
+          for (unsigned int n = 0u; n < AM_KT / 8u; n++)
+            mma16x8x8(sc[n], qa[k][0], qa[k][1],
+              ks[(8u * n + g) * AM_KS + 4u * k + qd]);
+      // the online softmax of both rows: the maximum of the four lanes of a
+      // row, the sums rescaled, the weights as half floats
+      unsigned int pa[AM_KT / 8u][2];
+#pragma unroll
+      for (unsigned int h = 0u; h < 2u; h++)
+      {
+        float mt = NEG;
+#pragma unroll
+        for (unsigned int n = 0u; n < AM_KT / 8u; n++)
+#pragma unroll
+          for (unsigned int c = 0u; c < 2u; c++)
+          {
+            unsigned int j = base + 8u * n + 2u * qd + c;
+            float v = NEG;
+            if ((j >= rg[h].x) && (j < rg[h].y))
+              v = sc[n][2u * h + c];
+            sc[n][2u * h + c] = v;
+            if (isnan(v))
+              nanRow[h] = true;
+            mt = fmaxf(mt, v);
+          }
+        mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, 1));
+        mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, 2));
+        float mn = fmaxf(m[h], mt);
+        float f = expf(m[h] - mn);
+        float sum = 0.0f;
+#pragma unroll
+        for (unsigned int n = 0u; n < AM_KT / 8u; n++)
+        {
+          float w0 = 0.0f;
+          float w1 = 0.0f;
+          if (sc[n][2u * h] > NEG)
+            w0 = roundHalf(expf(sc[n][2u * h] - mn));
+          if (sc[n][2u * h + 1u] > NEG)
+            w1 = roundHalf(expf(sc[n][2u * h + 1u] - mn));
+          sum += w0 + w1;
+          pa[n][h] = halfPair(w0, w1);
+        }
+        // the sum of this lane: the lanes of a row add theirs at the end
+        l[h] = l[h] * f + sum;
+        m[h] = mn;
+#pragma unroll
+        for (unsigned int b = 0u; b < AM_DM / 8u; b++)
+        {
+          o[b][2u * h] *= f;
+          o[b][2u * h + 1u] *= f;
+        }
+      }
+      // P V: the weights of keys 8 n .. 8 n + 7 times the values of the
+      // dimensions 8 b .. 8 b + 7
+#pragma unroll
+      for (unsigned int n = 0u; n < AM_KT / 8u; n++)
+#pragma unroll
+        for (unsigned int b = 0u; b < AM_DM / 8u; b++)
+          if (b < d8)
+            mma16x8x8(o[b], pa[n][0], pa[n][1], *reinterpret_cast<const unsigned int*>(
+              &vt[(8u * b + g) * AM_VS + ((8u * n + 2u * qd) ^ (2u * b))]));
+    }
+    __syncthreads(); // the tile is read: the next one replaces it
+  }
+#pragma unroll
+  for (unsigned int h = 0u; h < 2u; h++)
+  {
+    if (nanRow[h])
+      l[h] = __int_as_float(0x7fc00000);
+    l[h] += __shfl_xor_sync(0xffffffffu, l[h], 1);
+    l[h] += __shfl_xor_sync(0xffffffffu, l[h], 2);
+    unsigned int qi = q0 + g + 8u * h;
+    if (qi < nq)
+    {
+      unsigned int hh = h0 + qi % hb;
+      unsigned int r = r0 + qi / hb;
+      if (splits == 1u)
+      {
+        unsigned long long yb = r * qw + (unsigned long long)hh * d + 2u * qd;
+        // the sink joins the maximum, as attention16
+        float f = 1.0f;
+        float den = l[h];
+        if (sinks != 0)
+        {
+          float mm = fmaxf(m[h], sinks[hh]);
+          f = expf(m[h] - mm);
+          den = l[h] * f + expf(sinks[hh] - mm); // a share without a value
+        }
+        f /= den;
+#pragma unroll
+        for (unsigned int b = 0u; b < AM_DM / 8u; b++)
+          if (b < d8)
+            *reinterpret_cast<float2*>(y + yb + 8u * b) =
+              make_float2(o[b][2u * h] * f, o[b][2u * h + 1u] * f);
+      }
+      else
+      {
+        unsigned long long pb = (((unsigned long long)hh * rows + r) * splits + s) *
+          (d + 2u);
+#pragma unroll
+        for (unsigned int b = 0u; b < AM_DM / 8u; b++)
+          if (b < d8)
+          {
+            part[pb + 8u * b + 2u * qd] = o[b][2u * h];
+            part[pb + 8u * b + 2u * qd + 1u] = o[b][2u * h + 1u];
+          }
+        if (qd == 0u)
+        {
+          part[pb + d] = m[h];
+          part[pb + d + 1u] = l[h];
+        }
+      }
+    }
+  }
 }
 
 // causal attention for a decoded token (one row) in one warp per block - the

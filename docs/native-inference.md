@@ -6139,6 +6139,138 @@ while off and a copy named `kernel` (7 checks); no wait after 2048 operations an
 event recorded before the launch's result is checked (2 checks); `ProfileFail` leaving the
 profile on and the operations not summed in place (4 checks).
 
+**B31 P3, step 3: the CUDA prefill attention on the tensor cores (2026-12-15).** The
+profile of step 2 showed `attention16` at half of the GPU time of pp2048. The new kernel
+`attnmma` in `tools/cuda/ops.cu` is the CUDA form of `flashcm.comp`, with the parameters
+and the output of `attention16` (`y`, or the `part[]` ranges of `attnmerge`).
+
+How it works:
+
+- A block of 4 warps holds up to 64 queries: `headBlock` heads of one KV head times
+  `rowBlock` rows (60 for a group of 6). Each warp holds 16 queries as the A fragments of `mma.sync` m16n8k8 (f16 × f16 →
+  f32, the shape `compute_75` has).
+- Per tile of 32 keys, the keys are staged in shared memory as half-float pairs (a row per
+  key) and the values transposed (a row per dimension).
+- S = Q·Kᵀ runs on the tensor cores into registers. The online softmax stays in registers:
+  the four lanes of a fragment row share maximum and sum by shuffles.
+- The weights are rounded to half floats and become the A fragments of P·V directly,
+  because the accumulator rows of S are the rows of P. Their sum is taken over the rounded
+  weights, in floats, so it matches what P·V multiplies.
+- A warp skips the products of a tile none of its queries sees.
+- Sinks and key ranges work as in `attention16`; rows beyond the block's keys are staged as
+  zeros.
+
+The value tile had a 16-way bank conflict on its stores: the rows of 8 dimensions are
+8 × 40 / 2 = 160 words apart, a multiple of 32. The key column of each block of 8
+dimensions is therefore permuted by an exclusive or with 2c. Pairs stay pairs, the 16 words
+a warp's stores hit (head 128) fall into 16 banks, and the fragment loads stay free of conflicts (Codex
+review). This saved about 10 % of `attnmma` at pp4096. ptxas `sm_120`: 154 registers, no
+spills, 18,944 bytes of shared memory.
+
+`TQwen3Cuda` takes `attnmma` when all of these hold:
+
+- `UseMmaAttention` is on (the default);
+- the cache is in half floats (`KvF16`);
+- the chunk has 16 rows or more;
+- the layer has no sliding window (those layers keep one row per block on `attention16`);
+- the head is a multiple of 8 up to 128 values;
+- the model has no scale of the scores of its own. Gemma 4's scale of 1 gives larger scores;
+  with its queries and weights in half floats, `attnmma` moved the logits of the tiny Gemma 4
+  by 2.7 %, so it is kept from it as `flashcm.comp` is on Vulkan.
+
+Its key ranges have their own budget: `MmaSplitKeys` 256 and `MmaSplitGroups` 1024, the
+values of `flashcm.comp`. Ranges of 128 keys, or of 512 keys with 2048 blocks, were within
+a few percent of it. Tiles of 64 keys and blocks of 8 warps were measured slower and dropped.
+`llm-bench` takes `LAI_MMA_ATTENTION=0`, `LAI_MMA_SPLIT_KEYS` and `LAI_MMA_SPLIT_GROUPS`
+and prints them on its `attention:` line.
+
+Precision is as on Vulkan:
+
+- The scaled queries are clipped at 65504, so a score stays finite with finite keys. An
+  infinite query value is clipped too, for which `attention16` can give NaN.
+- NaN stays NaN, as in `attention16`. The softmax drops a NaN score, so a row that saw one
+  makes its sum NaN at the end; otherwise a sink would have turned a NaN query into zeros
+  (Claude and Codex review).
+- The queries of a block share the tiles of values. A query multiplies the values of later
+  rows by a weight of 0, so a value that is infinite in the half-float cache makes NaN in
+  more rows than with `attention16`'s blocks of 8 queries (Codex review, documented at the
+  kernel, not changed).
+
+RTX 5090, Qwen3-0.6B Q8_0, prefill in tokens/s (the better of two runs), decode 64 tokens
+unchanged at about 520 tokens/s:
+
+| | pp512 | pp1024 | pp2048 | pp4096 |
+|---|---|---|---|---|
+| `attention16` (`LAI_MMA_ATTENTION=0`) | 35,210 | 35,540 | 27,340 | 18,420 |
+| `attnmma` | 38,990 | 44,960 | 42,800 | 38,380 |
+| Vulkan (P2 step 8, for comparison) | 59,640 | 65,350 | 60,180 | 51,230 |
+
+The profile (`LAI_CUDA_PROFILE=1`), GPU time in ms:
+
+| | pp512 | pp2048 |
+|---|---|---|
+| `attention16` before, `attnmma` now | 2.81 → 1.39 | 36.31 → 8.04 |
+| `attnmerge` (step 2: counted with other kernels at pp512, none at pp2048) | 0.35 | – → 1.31 |
+| `gemmmma` | 7.84 | 27.1 |
+| `splitsum` | 1.30 | 4.0 |
+| all | 13.76 → 12.37 | 70.31 → 44.87 |
+
+The products are now the largest share (60 % at pp2048, 63 % at pp512); `attnmma` follows,
+then `splitsum`.
+
+Tests:
+
+- `OpsMatchCpu` launches `attnmma` directly against the CPU's `CausalAttention` over the
+  same halves (within 4e-3). The cases cover:
+  - a group of 6, whose blocks hold 60 queries;
+  - heads of 40, 64, 80 and 128 values;
+  - one to five key ranges, with `attnmerge`;
+  - sinks;
+  - a scale of 0.05;
+  - a NaN query value over one range, with and without sinks, and over three with sinks;
+  - a NaN key value that only later rows see: after 30 cached rows over one range and over
+    three (where it lies in the last), and after none over three, where it moves through
+    all three ranges as the rows go on and the late rows have valid tiles after the one
+    holding it.
+
+  The outputs that see a NaN are preset to 7 and must become NaN, while the others match.
+  With several ranges, `part[]` is preset to 1e30 and every value of it must be written.
+
+  The cached rows after the prompt are NaN.
+- `MmaAttentionMatchesCpu` runs a GQA group of 2, groups of 16 and 4 with layers of a
+  sliding window between them, and gpt-oss with its sinks, compared by cosine: a half-float
+  cache moves its logits by 0.15 on `attention16` as well. Each runs these modes against
+  the CPU and against `attention16`:
+  - the default ranges;
+  - one range;
+  - ranges of 16 keys;
+  - ranges capped to one by `MmaSplitGroups` 1;
+  - a prompt after 10 cached rows.
+
+  It checks the run counts of `attnmma` and its split runs, and that `attnmma` is never used
+  when off or on a float cache.
+- `SlidingWindowMatchesCpu` now pins `UseMmaAttention` off: its `SplitKeys` variation is
+  meant for `attention16`.
+
+The CUDA test class passes, 0 of 4224 checks failed. The counterproofs ran as the tests
+grew through the reviews, each against the tests of its time (the number of checks then in
+the last column):
+
+| Counterproof | Checks failed | Of |
+|---|---|---|
+| the window condition dropped | 12 | 4179 |
+| no rescale of the output | 156 | 4179 |
+| the split index ignored in the key range | 143 | 4179 |
+| the clip without the NaN exception | 1 | 4207 |
+| `MmaSplitGroups` ignored | 4 | 4207 |
+| the permutation only on the load side | 134 | 4207 |
+| no NaN marking of a row | 2 | 4211 |
+| the kernel skips writing a NaN row to `y` | 2 | 4211 |
+| the raw score checked for NaN before the range filter | 2 | 4215 |
+| the NaN marked on one lane of four only | 2 | 4215 |
+| the kernel skips writing a NaN row to `part[]` | 4 | 4224 |
+| the NaN marking reset at each active tile | 1 | 4224 |
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further

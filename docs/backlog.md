@@ -99,14 +99,19 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   `CHANGELOG.md` und `native-inference.md`, „B31 P3, step 1“: `gemmmma` mit Vorausladen und
   Split-K, RTX CUDA pp512/1024/2048/4096 23.980 / 26.480 / 21.200 / 15.350 -> 35.630 /
   35.940 / 27.370 / 18.400 (Vulkan 59.640 / 65.350 / 60.180 / 51.230).
-  - *Offen nach P3 Schritt 1:* (a) Attention im CUDA-Prefill auf den Tensor-Kernen (das
-    Gegenstück zu `flashcm.comp`): Das CUDA-Profil (P3 Schritt 2, erledigt 2026-12-15 -
-    siehe `CHANGELOG.md` und `native-inference.md`, „B31 P3, step 2“; `LAI_CUDA_PROFILE=1`)
-    zeigt bei pp2048 `attention16` 36,3 von 70,3 ms GPU-Zeit, `gemmmma` 26,0, `splitsum`
-    3,9; bei pp512 `gemmmma` 7,8, `attention16` 2,8, `splitsum` 1,3 von 13,8 ms. Nächster
-    Schritt: die Prefill-Attention auf den Tensor-Kernen. (b) Die Produkte selbst: bei 512
-    Zeilen 8,1 ms gegen 5,3 ms auf Vulkan (Schritt 3, mit 32x32 je Subgruppe und
-    Halbfloats einmal je Eingabe seither weniger); Kandidaten wie auf Vulkan: Aktivierungen
+  - **P3 Schritt 3 (CUDA-Prefill-Attention auf den Tensor-Kernen) erledigt 2026-12-15:**
+    `attnmma`. Siehe `CHANGELOG.md` und `native-inference.md`, „B31 P3, step 3“.
+    - RTX CUDA, pp512/1024/2048/4096: 35.210 / 35.540 / 27.340 / 18.420 -> 38.990 / 44.960 /
+      42.800 / 38.380.
+    - GPU-Zeit bei pp2048: 44,9 statt 70,3 ms. Davon `gemmmma` 27,1 ms (60 %), `attnmma`
+      8,0, `splitsum` 4,0, `attnmerge` 1,3.
+    - Halbfloat-Grenze wie bei `flashcm.comp` (Codex-Review 2026-12-15, am Kernel
+      dokumentiert, nicht behoben): Ein unendlicher Wert im Halbfloat-Cache macht über die
+      gemeinsamen Wertekacheln mehr Zeilen NaN als bei `attention16`.
+  - *Offen nach P3 Schritt 3:* (a) erledigt (Schritt 3); der größte Posten sind jetzt die
+    Produkte, siehe (b). (b) Die Produkte selbst: bei 512
+    Zeilen 7,8 ms (Profil nach P3 Schritt 3) gegen 5,3 ms auf Vulkan (Schritt 3, mit 32x32
+    je Subgruppe und Halbfloats einmal je Eingabe seither weniger); Kandidaten wie auf Vulkan: Aktivierungen
     einmal in Halbfloats statt je Block umrechnen, `ldmatrix`, längere K-Schritte, und
     `splitsum` (bei pp512 ein Sechstel der Produkte) wie auf Vulkan (P2 Schritt 7) mit den
     Teilsummen von O und down in `addnorm` falten. (g) Das CUDA-Profil bläht ohne Graphen

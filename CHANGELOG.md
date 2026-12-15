@@ -12,6 +12,27 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **The CUDA prefill attention on the tensor cores** (backlog B31, slice P3 step 3): the
+  new kernel `attnmma` in `tools/cuda/ops.cu` is the CUDA form of `flashcm.comp`.
+  - It uses `mma.sync` m16n8k8 with blocks of 64 queries and tiles of 32 keys.
+  - The online softmax stays in registers, and the half-float weights feed P·V straight
+    from the accumulator of S.
+  - The value tile is permuted so that its stores avoid bank conflicts.
+
+  `TQwen3Cuda` uses it for chunks of 16 rows or more on a half-float cache, without a
+  sliding window, with a head of a multiple of 8 up to 128 values, and not for Gemma 4.
+  Other cases keep the kernels they had. The settings are `UseMmaAttention`, `MmaSplitKeys`
+  (256) and `MmaSplitGroups` (1024); `llm-bench` takes `LAI_MMA_ATTENTION=0`,
+  `LAI_MMA_SPLIT_KEYS` and `LAI_MMA_SPLIT_GROUPS`.
+
+  RTX 5090, Qwen3-0.6B Q8_0, prefill in tokens/s:
+
+  | | pp512 | pp1024 | pp2048 | pp4096 |
+  |---|---|---|---|---|
+  | before | 35,210 | 35,540 | 27,340 | 18,420 |
+  | with `attnmma` | 38,990 | 44,960 | 42,800 | 38,380 |
+
+  The attention at pp2048 went from 36.3 to 8.0 + 1.3 ms of GPU time.
 - **A GPU profile per kernel on CUDA** (backlog B31, slice P3 step 2):
   `TInferCuda.Profile` records a CUDA event right before and one right after every kernel,
   copy and graph launched outside a capture and sums the time between the two per kernel

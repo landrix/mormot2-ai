@@ -93,7 +93,8 @@ type
     /// slice C3 (attention: C5): rmsnorm, addnorm, swiglu, qkrope and attention of
     // tools/cuda/ops.cu against the CPU reference's RmsNorm, Add, SwiGlu, Rope
     // and CausalAttention (a tolerance: float arithmetic, another order),
-    // enqueued without a wait between them
+    // enqueued without a wait between them; attnmma (backlog B31 P3) on its
+    // own tensor-core shapes
     procedure OpsMatchCpu;
     /// slice C4: the tiny Qwen3 forward on the device against the CPU
     // reference - every row of a prompt longer than one chunk, decoding, a
@@ -155,6 +156,14 @@ type
     // chunks, one range and a range per key, both cache formats, decode steps
     // (a CUDA graph), a branch back behind the window
     procedure SlidingWindowMatchesCpu;
+    /// backlog B31 P3: the prompt attention through attnmma on the tensor
+    // cores against the CPU and against attention16 - a GQA group of 2, of
+    // 16 and 4 with layers of a sliding window between (those stay on
+    // attention16), the sinks of gpt-oss; one range, the default ranges, many
+    // ranges, ranges capped to one by MmaSplitGroups, a prompt after 10
+    // cached rows (fewer than MMA_ATTENTION_ROWS); never with
+    // UseMmaAttention off or a cache of floats
+    procedure MmaAttentionMatchesCpu;
     /// D5d: gpt-oss (sinks, the output, router and expert biases, the clamped
     // SwiGLU) against the CPU: F32 with the experts chosen on the host, the
     // Q8_0 GGUF chosen on the device (against the host's choice, as graphs),
@@ -1283,7 +1292,7 @@ var
   ops: TInferCuModule;
   ref: TInferCpuBackend;
   kNorm, kAdd, kSwi, kQk, kAtt, kMerge, kAtt512, kGeGlu, kScale, kQk16, kAtt16,
-    kAtt512_16, kDec, kDec16, kPle: TCuHandle;
+    kAtt512_16, kDec, kDec16, kPle, kMma: TCuHandle;
   bufs: array of TInferCuBuffer;
 
   // a device copy of v (freed at the end)
@@ -1781,6 +1790,159 @@ var
       aKvHeads, aHeadDim, aSplits, aScale, aWindow, aSinks, aDecode]));
   end;
 
+  // backlog B31 P3: attnmma on the tensor cores against the CPU over the same
+  // halves (queries and weights rounded to half floats: within 4e-3) - heads
+  // of 40 to 128 values, GQA groups whose blocks hold fewer than 64 queries
+  // (6 heads x 10 rows), one key range and several (attnmerge), sinks, a
+  // scale of their own; the cached rows after the prompt NaN (attnmma stages
+  // zeros beyond its keys), y NaN until written; aNaN 1: one value
+  // of the query of row 0, head 1 NaN; 2: one value of the key of prompt row
+  // 6, KV head 0 NaN - the rows from 6 on of the heads of KV head 0 see it,
+  // with past 30 in the last of their ranges (the geometry, not checked),
+  // with past 0 in each of them as the rows go on; the outputs that see a
+  // NaN (7 until written) NaN as with attention16, with sinks too, the
+  // others unchanged; several ranges: part[] 1e30 until written, every
+  // value of it written
+  procedure MmaCase(aRows, aHeads, aKvHeads, aHeadDim, aPast, aSplits: PtrInt;
+    aSinks: boolean; aScale: single; aNaN: integer = 0);
+  var
+    q, y, yc, part, sk, kc, vc: TSingleDynArray;
+    kh, vh: TWordDynArray;
+    bk, bv: TInferCuBuffer;
+    pq, pkc, pvc, py, ppart, psk: TCuDevicePtr;
+    rows, heads, kvHeads, headDim, past, splits, hb, rb, window, bits: cardinal;
+    kvw, cp, i, r, h, bad: PtrInt;
+    none: single; // part[] not written (compared by its bits: part[] holds NaN)
+
+    // the output of row aRow, head aHead sees the NaN
+    function Hit(aRow, aHead: PtrInt): boolean;
+    begin
+      case aNaN of
+        1:
+          result := (aRow = 0) and (aHead = 1);
+        2:
+          result := (aRow >= 6) and (aHead < aHeads div aKvHeads);
+      else
+        result := false;
+      end;
+    end;
+
+  begin
+    kvw := aKvHeads * aHeadDim;
+    cp := aPast + aRows + 5;
+    Fill(q, aRows * aHeads * aHeadDim, 51, 2);
+    if aNaN = 1 then
+      PCardinal(@q[aHeadDim + 3])^ := $7fc00000;
+    Fill(kc, cp * kvw, 52, 1);
+    Fill(vc, cp * kvw, 53, 1);
+    SetLength(kh, cp * kvw);
+    SetLength(vh, cp * kvw);
+    for i := 0 to cp * kvw - 1 do
+    begin
+      kh[i] := InferSingleToHalf(kc[i]);
+      vh[i] := InferSingleToHalf(vc[i]);
+      kc[i] := InferHalfToSingle(kh[i]);
+      vc[i] := InferHalfToSingle(vh[i]);
+    end;
+    // the CPU keeps the finite key: its outputs that see it are set aside
+    if aNaN = 2 then
+      kh[(aPast + 6) * kvw + 3] := $7e00;
+    for i := (aPast + aRows) * kvw to cp * kvw - 1 do
+    begin
+      kh[i] := $7e00;
+      vh[i] := $7e00;
+    end;
+    // a block: the whole group (64 heads at most here, as Partition takes
+    // them) times the rows it leaves
+    hb := aHeads div aKvHeads;
+    rb := 64 div hb;
+    SetLength(y, aRows * aHeads * aHeadDim);
+    for i := 0 to high(y) do
+      PCardinal(@y[i])^ := $7fc00000;
+    // where a NaN is due, a NaN left there would pass for the kernel's
+    for r := 0 to aRows - 1 do
+      for h := 0 to aHeads - 1 do
+        if Hit(r, h) then
+          for i := (r * aHeads + h) * aHeadDim to (r * aHeads + h + 1) * aHeadDim - 1 do
+            y[i] := 7;
+    py := Up(y);
+    SetLength(part, aHeads * aRows * aSplits * (aHeadDim + 2));
+    none := 1e30;
+    for i := 0 to high(part) do
+      part[i] := none;
+    ppart := Up(part);
+    psk := 0;
+    sk := nil;
+    if aSinks then
+    begin
+      Fill(sk, aHeads, 54, 2);
+      psk := Up(sk);
+    end;
+    pq := Up(q);
+    bk := TInferCuBuffer.Create(fCu, cp * kvw * 2);
+    bv := TInferCuBuffer.Create(fCu, cp * kvw * 2);
+    try
+      bk.Upload(0, pointer(kh), cp * kvw * 2);
+      bv.Upload(0, pointer(vh), cp * kvw * 2);
+      pkc := bk.Ptr;
+      pvc := bv.Ptr;
+      rows := aRows;
+      heads := aHeads;
+      kvHeads := aKvHeads;
+      headDim := aHeadDim;
+      past := aPast;
+      splits := aSplits;
+      window := 0;
+      fCu.Enqueue(kMma, [@pq, @pkc, @pvc, @py, @ppart, @rows, @heads, @headDim,
+        @kvHeads, @past, @splits, @hb, @rb, @window, @psk, @aScale],
+        aHeads div PtrInt(hb), 128, (aRows + PtrInt(rb) - 1) div PtrInt(rb), aSplits);
+      if aSplits > 1 then
+        fCu.Enqueue(kMerge, [@ppart, @py, @rows, @heads, @headDim, @splits, @psk],
+          aHeads, 128, aRows);
+      SetLength(yc, length(y));
+      Down(py, yc);
+      if aSplits > 1 then
+      begin
+        // every range of every row writes its sums (an empty one m NEG, l 0)
+        Down(ppart, part);
+        bad := 0;
+        for i := 0 to high(part) do
+          if PCardinal(@part[i])^ = PCardinal(@none)^ then
+            inc(bad);
+        CheckUtf8(bad = 0, 'attnmma: % values of part[] not written', [bad]);
+      end;
+    finally
+      bv.Free;
+      bk.Free;
+    end;
+    // the CPU without the NaN query (with sinks its sums raise on it): that
+    // query's output is set aside below
+    if aNaN = 1 then
+      q[aHeadDim + 3] := 0;
+    ref.CausalAttention(pointer(q), aRows, aHeads, aHeadDim, pointer(kc),
+      pointer(vc), aPast, aKvHeads, pointer(y), 0, pointer(sk), aScale);
+    if aNaN <> 0 then
+    begin
+      // the outputs that see the NaN: NaN on the device, set aside on both
+      bad := 0;
+      for r := 0 to aRows - 1 do
+        for h := 0 to aHeads - 1 do
+          if Hit(r, h) then
+            for i := (r * aHeads + h) * aHeadDim to (r * aHeads + h + 1) * aHeadDim - 1 do
+            begin
+              bits := PCardinal(@yc[i])^;
+              if (bits and $7f800000 <> $7f800000) or (bits and $7fffff = 0) then
+                inc(bad);
+              yc[i] := 0;
+              y[i] := 0;
+            end;
+      CheckUtf8(bad = 0, 'attnmma: % values that see a NaN (%) not NaN', [bad, aNaN]);
+    end;
+    Near(yc, y, 4e-3, FormatUtf8('attnmma % rows after %, % heads / % KV heads ' +
+      'of %, % splits, sinks %, scale %, NaN %', [aRows, aPast, aHeads,
+      aKvHeads, aHeadDim, aSplits, aSinks, aScale, aNaN]));
+  end;
+
   // GeGLU (Gemma) and the layer scalar against the CPU
   // h as the CPU rounds f, a NaN as any NaN
   function SameHalf(h: word; f: single): boolean;
@@ -1972,6 +2134,7 @@ begin
     kDec := ops.Kernel('attndec');
     kDec16 := ops.Kernel('attndec16');
     kPle := ops.Kernel('pleinputs');
+    kMma := ops.Kernel('attnmma');
     NormAndAdd(5, 1024, 128);
     NormAndAdd(3, 100, 128); // no multiple of the block
     NormAndAdd(1, 5120, 1024); // a decode step as TQwen3Cuda runs it
@@ -2086,6 +2249,19 @@ begin
     // in 1,100 ranges of 2, every one of the second chunk holding keys
     AttentionCase(1, 16, 8, 128, 2199, 2, 1100, true, 0, true, true, false, 0, false,
       false, 0, true);
+    // B31 P3: attnmma
+    MmaCase(70, 12, 2, 64, 30, 1, false, 0);   // group 6: blocks of 60 queries
+    MmaCase(70, 12, 2, 64, 30, 3, true, 0);    // three ranges, sinks
+    MmaCase(40, 16, 8, 128, 0, 1, false, 0);   // the widest head, group 2
+    MmaCase(40, 16, 8, 128, 200, 5, true, 0);
+    MmaCase(33, 8, 1, 40, 100, 4, false, 0);   // a head of 40, group 8
+    MmaCase(17, 4, 4, 80, 5, 2, false, 0.05);  // group 1, a scale of its own
+    MmaCase(20, 4, 2, 64, 0, 1, false, 0, 1); // a NaN query
+    MmaCase(20, 4, 2, 64, 0, 1, true, 0, 1);  // with sinks
+    MmaCase(20, 4, 2, 64, 30, 3, true, 0, 1); // and three ranges
+    MmaCase(20, 4, 2, 64, 30, 1, false, 0, 2); // a NaN key: later rows only
+    MmaCase(20, 4, 2, 64, 30, 3, true, 0, 2);  // in their last range
+    MmaCase(100, 4, 2, 64, 0, 3, true, 0, 2);  // in each range, later tiles
   finally
     for i := 0 to high(bufs) do
       bufs[i].Free;
@@ -3386,6 +3562,9 @@ begin
       begin
         dev.KvF16 := k >= 2;
         dev.SplitKeys := k and 1;
+        // the layers without a window on attention16 as well: attnmma takes
+        // MmaSplitKeys (MmaAttentionMatchesCpu)
+        dev.UseMmaAttention := false;
         FreeAndNil(c2);
         c2 := dev.NewContext;
         dev.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
@@ -3436,6 +3615,166 @@ begin
   end;
 end;
 
+
+procedure TTestInferCuda.MmaAttentionMatchesCpu;
+const
+  NAMES: array[0..3] of RawUtf8 = ('tiny-qwen3', 'tiny-qwen3-sliding',
+    'tiny-qwen3-sliding', 'tiny-gpt-oss');
+  SUBS: array[0..3] of TFileName = ('', 'g16', 'g4', '');
+  PROMPT = 300; // two chunks of the tests (256 + 44 rows)
+  FIRST = 10;   // a first forward below MMA_ATTENTION_ROWS
+  /// the relative error of the logits on a cache of half floats, as the
+  // other tests of the tiny models
+  TOL = 4e-3;
+var
+  dir: TFileName;
+  gpu: TInferCudaBackend;
+  ref: TInferCpuBackend;
+  model: TDecoderModel;
+  dev: TQwen3Cuda;
+  c1: TQwen3Context;
+  c2: TQwen3CuContext;
+  ids: TIntegerDynArray;
+  l1, l2, l16: TSingleDynArray;
+  m, mode, i, v, full: PtrInt;
+  seed: cardinal;
+  e: double;
+  runs, splitRuns, want: Int64;
+  mayRun: boolean;
+  cmp: TInferCompare;
+begin
+  if not HasDevice then
+    exit;
+  SetLength(ids, PROMPT);
+  seed := 29;
+  for i := 0 to PROMPT - 1 do
+  begin
+    seed := seed * 1103515245 + 12345;
+    ids[i] := 3 + (seed shr 16) mod 93;
+  end;
+  for m := 0 to high(NAMES) do
+  begin
+    dir := FindInferRefDir(NAMES[m]);
+    if CheckFailed(dir <> '', Utf8ToString(NAMES[m] + ' found')) then
+      continue;
+    if SUBS[m] <> '' then
+      dir := IncludeTrailingPathDelimiter(dir + SUBS[m]);
+    gpu := TInferCudaBackend.Create;
+    ref := TInferCpuBackend.Create;
+    model := nil;
+    dev := nil;
+    c1 := nil;
+    c2 := nil;
+    try
+      model := NewDecoderModel(dir, ref);
+      v := model.Config.VocabSize;
+      dev := TQwen3Cuda.Create(model, gpu);
+      Check(dev.UseMmaAttention and dev.KvF16, 'attnmma and half floats by default');
+      Check((dev.MmaSplitKeys = 256) and (dev.MmaSplitGroups = 1024),
+        'attnmma ranges of 256 keys, 1024 blocks by default');
+      // the layers attnmma may take: attention without a sliding window, of
+      // a head it holds, without a scale of the scores of their own - every
+      // model here has some
+      full := 0;
+      for i := 0 to high(model.Config.Spec) do
+        if (model.Config.Spec[i].Mixer = dmAttention) and
+           (model.Config.Spec[i].Window = 0) then
+          inc(full);
+      mayRun := (model.Config.HeadDim <= 128) and (model.Config.HeadDim and 7 = 0) and
+        (model.Config.AttentionScale = 0);
+      CheckUtf8(mayRun and (full > 0), '% %: % layers for attnmma',
+        [NAMES[m], SUBS[m], full]);
+      c1 := model.NewContext;
+      SetLength(l1, PROMPT * v);
+      SetLength(l2, PROMPT * v);
+      SetLength(l16, PROMPT * v);
+      model.Forward(c1, pointer(ids), PROMPT, pointer(l1), true);
+      // mode 0: attention16 (UseMmaAttention off, the reference of the
+      // others); 1: the default ranges; 2: one range a row; 3: ranges of 16
+      // keys, as many as they make; 4: the first 10 rows (attention16), then
+      // the other 290 after them; 5: a cache of floats (attention); 6:
+      // ranges of 16 keys capped by MmaSplitGroups 1 - one range
+      for mode := 0 to 6 do
+      begin
+        dev.UseMmaAttention := mode <> 0;
+        dev.KvF16 := mode <> 5;
+        dev.MmaSplitKeys := 256;
+        dev.MmaSplitGroups := 1024;
+        if mode = 2 then
+          dev.MmaSplitKeys := 0
+        else if mode = 3 then
+        begin
+          dev.MmaSplitKeys := 16;
+          dev.MmaSplitGroups := 1 shl 20;
+        end
+        else if mode = 6 then
+        begin
+          dev.MmaSplitKeys := 16;
+          dev.MmaSplitGroups := 1;
+        end;
+        FreeAndNil(c2);
+        c2 := dev.NewContext;
+        runs := dev.MmaAttentionRuns;
+        splitRuns := dev.MmaAttentionSplitRuns;
+        FillCharFast(pointer(l2)^, PROMPT * v * 4, $ff); // NaN until written
+        if mode = 4 then
+        begin
+          dev.Forward(c2, pointer(ids), FIRST, pointer(l2), true);
+          dev.Forward(c2, @ids[FIRST], PROMPT - FIRST, @l2[FIRST * v], true);
+        end
+        else
+          dev.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
+        runs := dev.MmaAttentionRuns - runs;
+        splitRuns := dev.MmaAttentionSplitRuns - splitRuns;
+        // once per layer in each chunk of 16 rows or more: 256 + 44, or 10
+        // (none) and 256 + 34
+        want := 0;
+        if mode in [1 .. 4, 6] then
+          want := 2 * full;
+        CheckUtf8(runs = want, '% % mode %: attnmma ran % times, not %',
+          [NAMES[m], SUBS[m], mode, runs, want]);
+        if mode in [2, 6] then
+          CheckUtf8(splitRuns = 0, '% % mode %, one range: % split runs',
+            [NAMES[m], SUBS[m], mode, splitRuns])
+        else if mode = 3 then
+          CheckUtf8(splitRuns = want, '% % ranges of 16 keys: % split runs of %',
+            [NAMES[m], SUBS[m], splitRuns, want]);
+        // the CPU: gpt-oss (its experts) by cosine - on a cache of half
+        // floats this prompt moves its logits by 0.15 through attention16 as
+        // well; the others by their relative error
+        if model is TGptOssModel then
+        begin
+          cmp := InferCompare(pointer(l2), pointer(l1), PROMPT * v, 0.5, 0.5);
+          AddConsole('% mode %: % against the CPU', [NAMES[m], mode,
+            InferCompareText(cmp)]);
+          CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= 0.999),
+            '% mode %: % against the CPU', [NAMES[m], mode, InferCompareText(cmp)]);
+        end
+        else
+        begin
+          e := RelError(pointer(l2), pointer(l1), PROMPT * v);
+          CheckUtf8(e <= TOL, '% % mode %: relative error % against the CPU',
+            [NAMES[m], SUBS[m], mode, e]);
+        end;
+        if mode = 0 then
+          MoveFast(pointer(l2)^, pointer(l16)^, PROMPT * v * 4)
+        else if mode <> 5 then
+        begin
+          e := RelError(pointer(l2), pointer(l16), PROMPT * v);
+          CheckUtf8(e <= TOL, '% % mode %: relative error % against attention16',
+            [NAMES[m], SUBS[m], mode, e]);
+        end;
+      end;
+    finally
+      c2.Free;
+      c1.Free;
+      dev.Free;
+      model.Free;
+      ref.Free;
+      gpu.Free;
+    end;
+  end;
+end;
 
 procedure TTestInferCuda.RouteMatchesHost;
 const
