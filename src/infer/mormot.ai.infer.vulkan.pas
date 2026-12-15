@@ -159,6 +159,21 @@ type
     subgroupSizeControl, computeFullSubgroups: TVkBool32;
   end;
 
+  /// VkPhysicalDeviceSubgroupSizeControlProperties
+  TVkPhysicalDeviceSubgroupSizeControlProperties = record
+    sType: integer;
+    pNext: pointer;
+    minSubgroupSize, maxSubgroupSize, maxComputeWorkgroupSubgroups: cardinal;
+    requiredSubgroupSizeStages: TVkFlags;
+  end;
+
+  /// VkPipelineShaderStageRequiredSubgroupSizeCreateInfo
+  TVkPipelineShaderStageRequiredSubgroupSizeCreateInfo = record
+    sType: integer;
+    pNext: pointer;
+    requiredSubgroupSize: cardinal;
+  end;
+
   /// VkCooperativeMatrixPropertiesKHR: one product the matrix units compute,
   // M x K times K x N into M x N, with the component types of A, B, C and the
   // result (VK_COMPONENT_TYPE_*_KHR) and the scope of the invocations sharing it
@@ -474,6 +489,8 @@ const
   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000;
   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES = 1000082000;
   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES = 1000211000;
+  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES = 1000225000;
+  VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO = 1000225001;
   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES = 1000225002;
   VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT = 2;
   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR = 1000506000;
@@ -815,6 +832,8 @@ type
     fMaxStorageRange, fMaxInvocations, fMaxGroupSizeX, fMaxSharedMemory: cardinal;
     fMinStorageAlign: TVkDeviceSize;
     fApiVersion, fSubgroupSize, fSubgroupStages, fSubgroupOperations: cardinal;
+    fCoopSubgroupSize: cardinal;
+    fRequireSubgroup32: boolean;
     fPortability: boolean;
     // the matrix units (B31): enabled, and the products the device lists
     fCoopMat: boolean;
@@ -990,6 +1009,11 @@ type
     property ApiVersion: cardinal read fApiVersion;
     /// VkPhysicalDeviceSubgroupProperties - 0 with Vulkan 1.0
     property SubgroupSize: cardinal read fSubgroupSize;
+    /// the subgroup size of the pipelines that require full subgroups (the
+    // matrix units): SubgroupSize, or 32 where the device runs shaders at
+    // another width by default but lets a compute pipeline require 32 (AMD:
+    // 64 by default, 32 to 64) - 0 without CoopMat
+    property CoopSubgroupSize: cardinal read fCoopSubgroupSize;
     property SubgroupStages: cardinal read fSubgroupStages;
     property SubgroupOperations: cardinal read fSubgroupOperations;
     /// true on a portability implementation such as MoltenVK: the device lists
@@ -1293,6 +1317,7 @@ var
   f16: TVkPhysicalDeviceShaderFloat16Int8Features;
   mm: TVkPhysicalDeviceVulkanMemoryModelFeatures;
   sc: TVkPhysicalDeviceSubgroupSizeControlFeatures;
+  scp: TVkPhysicalDeviceSubgroupSizeControlProperties;
   cmp: TVkPhysicalDeviceCooperativeMatrixProperties;
   setting: TVkLayerSettingEXT;
   settings: TVkLayerSettingsCreateInfoEXT;
@@ -1588,7 +1613,23 @@ begin
         cm.cooperativeMatrixRobustBufferAccess := 0;
         f16.shaderInt8 := 0;
         mm.vulkanMemoryModelAvailabilityVisibilityChains := 0;
-        sc.subgroupSizeControl := 0;
+        // a device with another default width: require 32 where it may
+        FillCharFast(scp, SizeOf(scp), 0);
+        scp.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+        FillCharFast(props2, SizeOf(props2), 0);
+        props2.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext := @scp;
+        fApi.GetPhysicalDeviceProperties2(fPhysical, @props2);
+        fRequireSubgroup32 := (fSubgroupSize <> 32) and
+          (sc.subgroupSizeControl <> 0) and
+          (scp.minSubgroupSize <= 32) and (scp.maxSubgroupSize >= 32) and
+          (scp.maxComputeWorkgroupSubgroups >= 8) and
+          (scp.requiredSubgroupSizeStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0);
+        fCoopSubgroupSize := fSubgroupSize;
+        if fRequireSubgroup32 then
+          fCoopSubgroupSize := 32
+        else
+          sc.subgroupSizeControl := 0;
         dinfo.pNext := @cm;
         names[dinfo.enabledExtensionCount] := VK_KHR_COOPERATIVE_MATRIX;
         names[dinfo.enabledExtensionCount + 1] := VK_KHR_SHADER_FLOAT16_INT8;
@@ -2629,6 +2670,7 @@ var
   push: TVkPushConstantRange;
   playout: TVkPipelineLayoutCreateInfo;
   cinfo: TVkComputePipelineCreateInfo;
+  rinfo: TVkPipelineShaderStageRequiredSubgroupSizeCreateInfo;
   size: TVkDescriptorPoolSize;
   pinfo: TVkDescriptorPoolCreateInfo;
   ainfo: TVkDescriptorSetAllocateInfo;
@@ -2674,7 +2716,16 @@ begin
   cinfo.stage.sType := VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   cinfo.stage.stage := VK_SHADER_STAGE_COMPUTE_BIT;
   if fFullSubgroups then
+  begin
     cinfo.stage.flags := VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    if aOwner.fRequireSubgroup32 then
+    begin
+      FillCharFast(rinfo, SizeOf(rinfo), 0);
+      rinfo.sType := VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+      rinfo.requiredSubgroupSize := 32;
+      cinfo.stage.pNext := @rinfo;
+    end;
+  end;
   cinfo.stage.module := fModule;
   cinfo.stage.pName := 'main';
   cinfo.layout := fLayout;

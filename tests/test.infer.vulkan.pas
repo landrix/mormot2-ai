@@ -411,7 +411,7 @@ begin
   AddConsole('%', [fVk.CoopMatText]);
   CheckUtf8(PosEx(#10 + ONE + #10, #10 + fVk.CoopMatText + #10) > 0,
     'the product CoopMat needs is listed: %', [fVk.CoopMatText]);
-  if fVk.SubgroupSize <> 32 then
+  if fVk.CoopSubgroupSize <> 32 then
   begin
     // coopmat16.comp is one work group of 32 invocations; a required run must
     // not pass without the product
