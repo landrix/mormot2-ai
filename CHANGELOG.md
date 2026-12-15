@@ -12,6 +12,26 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Faster CUDA prefill products** (backlog B31, slice P3 step 4): `gemmmma` moved into the
+  new module `tools/cuda/mma.cu`, built twice.
+  - On compute capability 8 and newer it runs `mma.sync` m16n8k16 (`PTX_MMA80`), on 7.5 the
+    m16n8k8 of before (`PTX_MMA`). `TInferCudaBackend.MmaK16` tells which one is loaded.
+  - The activations are converted to half floats once per input by the new kernel `tohalf`
+    and read so by `gemmmmah`: products on the same input one after another convert it once,
+    with the same bits (`UseMmaHalf`, `MmaHalfConversions`; `LAI_MMA_HALF=0` in `llm-bench`
+    and `linear-bench`).
+  - The split budget `MmaSplitBlocks` is 256 blocks instead of 1024.
+  - The new counter `TInferCuda.Ops`, one for the process, tells the backend whether any
+    call could have written the input since.
+
+  RTX 5090, Qwen3-0.6B Q8_0, prefill in tokens/s, decode unchanged:
+
+  | | pp512 | pp1024 | pp2048 | pp4096 |
+  |---|---|---|---|---|
+  | before | 39,240 | 45,080 | 43,020 | 38,440 |
+  | now | 45,410 | 54,920 | 51,700 | 45,240 |
+
+  All products of 2048 rows took 24.1 ms before, 16.1 ms now.
 - **The CUDA prefill attention on the tensor cores** (backlog B31, slice P3 step 3): the
   new kernel `attnmma` in `tools/cuda/ops.cu` is the CUDA form of `flashcm.comp`.
   - It uses `mma.sync` m16n8k8 with blocks of 64 queries and tiles of 32 keys.
@@ -144,6 +164,10 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **A CUDA product into its own input is refused** (backlog B31, slice P3 step 4):
+  `TInferCudaBackend.EnqueueLinear` and `EnqueueLinearAt` raise `EInferCuda` when y overlaps
+  x, before anything is uploaded or enqueued (as `RecordProduct` on Vulkan); the blocks of
+  one product would overwrite inputs that others still read. No model does it.
 - **`addnorm.comp` on two columns per invocation** (backlog B31, slice P2): half as many
   invocations per row (64, 256 or 512 instead of 128, 512 or 1024), each adding, norming and
   writing two neighbouring columns - the `-DXHALF` build packs its own pair without barriers,

@@ -268,6 +268,7 @@ type
     procedure Check(aResult: TCuResult; const aCall: RawUtf8);
     /// make the context current on this thread (every public method does)
     procedure Use;
+    function GetOps: PtrUInt;
   public
     /// load the driver library, take the first device and its primary
     // context; raises EInferCuda when any step fails
@@ -336,6 +337,23 @@ type
     function ProfileOf(const aName: RawUtf8; out aNs, aCount: Int64): boolean;
     /// true between CaptureBegin and CaptureEnd / CaptureAbort
     property Capturing: boolean read fCapturing;
+    /// counts the calls of every TInferCuda of the process that may write
+    // device memory or change what runs on it: Upload, CopyTo, Launch,
+    // Enqueue, GraphLaunch and the capture calls - counted once their
+    // arguments passed the checks, also when the driver call then fails
+    // (an Upload or CopyTo of 0 bytes writes nothing and is not counted)
+    // - one counter for all instances: they may share the primary context of
+    // a device, and with it their buffers
+    // - each counted when it starts and again when it returns (also by an
+    // exception; CaptureAbort counts both at once): unchanged between two
+    // reads of one thread, no such call started or returned in between -
+    // TInferCudaBackend keeps the half floats of an input so; the calls of
+    // other threads count when they are ordered with the reader's (a lock
+    // or a wait between the threads), as they must be anyway when they
+    // write a buffer the reader's kernels use
+    // - a write not made by these calls (by another library or context, or
+    // through Api directly) is not seen
+    property Ops: PtrUInt read GetOps;
     property Api: TInferCuApi read fApi;
     property Device: TCuDevice read fDevice;
     property DeviceName: RawUtf8 read fDeviceName;
@@ -373,6 +391,10 @@ const
 
 
 implementation
+
+var
+  /// TInferCuda.Ops of every instance
+  CudaOps: PtrUInt;
 
 var
   // TInferCuda.Available: 0 = not tried yet, 1 = yes, 2 = no
@@ -511,6 +533,7 @@ begin
     exit;
   fpu := CudaFpuEnter;
   try
+    LockedAdd(CudaOps, 1);
     fCuda.Use;
     // on the stream of the kernels, then waited for: in order with them
     fCuda.ProfileBefore;
@@ -520,6 +543,7 @@ begin
     fCuda.Check(fCuda.fApi.StreamSynchronize(fCuda.fStream), 'cuStreamSynchronize');
     fCuda.ProfileCollect(false);
   finally
+    LockedAdd(CudaOps, 1); // and once the call is done
     CudaFpuLeave(fpu);
   end;
 end;
@@ -564,6 +588,7 @@ begin
     exit;
   fpu := CudaFpuEnter;
   try
+    LockedAdd(CudaOps, 1);
     fCuda.Use;
     // on the stream of the kernels: ordered with them, and capturable
     fCuda.ProfileBefore;
@@ -571,6 +596,7 @@ begin
       fPtr + aOffset, aBytes, fCuda.fStream), 'cuMemcpyDtoDAsync');
     fCuda.ProfileAfter('copy');
   finally
+    LockedAdd(CudaOps, 1); // and once the call is done
     CudaFpuLeave(fpu);
   end;
 end;
@@ -754,6 +780,11 @@ begin
   result := CudaAvailable = 1;
 end;
 
+function TInferCuda.GetOps: PtrUInt;
+begin
+  result := CudaOps; // one aligned word: read at once
+end;
+
 procedure TInferCuda.Launch(aKernel: TCuHandle; const aParams: array of pointer;
   aGridX, aBlockX, aGridY, aGridZ, aBlockY, aBlockZ, aSharedBytes: cardinal);
 var
@@ -768,6 +799,7 @@ begin
     params := @aParams[0];
   fpu := CudaFpuEnter;
   try
+    LockedAdd(CudaOps, 1);
     Use;
     ProfileBefore;
     Check(fApi.LaunchKernel(aKernel, aGridX, aGridY, aGridZ, aBlockX, aBlockY,
@@ -778,6 +810,7 @@ begin
     Check(fApi.StreamSynchronize(fStream), 'cuStreamSynchronize');
     ProfileCollect(false);
   finally
+    LockedAdd(CudaOps, 1); // and once the call is done
     CudaFpuLeave(fpu);
   end;
 end;
@@ -795,6 +828,7 @@ begin
     params := @aParams[0];
   fpu := CudaFpuEnter;
   try
+    LockedAdd(CudaOps, 1);
     Use;
     ProfileBefore;
     Check(fApi.LaunchKernel(aKernel, aGridX, aGridY, aGridZ, aBlockX, aBlockY,
@@ -802,6 +836,7 @@ begin
     if ProfileStop then
       ProfileDone(KernelName(aKernel));
   finally
+    LockedAdd(CudaOps, 1); // and once the call is done
     CudaFpuLeave(fpu);
   end;
 end;
@@ -831,11 +866,13 @@ begin
     raise EInferCuda.CreateUtf8('%.CaptureBegin: already capturing', [self]);
   fpu := CudaFpuEnter;
   try
+    LockedAdd(CudaOps, 1);
     Use;
     Check(fApi.StreamBeginCapture(fStream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
       'cuStreamBeginCapture');
     fCapturing := true;
   finally
+    LockedAdd(CudaOps, 1); // and once the call is done
     CudaFpuLeave(fpu);
   end;
 end;
@@ -850,6 +887,7 @@ begin
     raise EInferCuda.CreateUtf8('%.CaptureEnd: no capture', [self]);
   fpu := CudaFpuEnter;
   try
+    LockedAdd(CudaOps, 1);
     Use;
     graph := nil;
     fCapturing := false;
@@ -868,6 +906,7 @@ begin
     Check(fApi.GraphLaunch(aExec, fStream), 'cuGraphLaunch');
     ProfileAfter('graph');
   finally
+    LockedAdd(CudaOps, 1); // and once the call is done
     CudaFpuLeave(fpu);
   end;
 end;
@@ -880,6 +919,9 @@ begin
   if not fCapturing then
     exit;
   fCapturing := false;
+  // both counts at once, before anything that could raise: what the
+  // capture recorded never runs
+  LockedAdd(CudaOps, 2);
   fpu := CudaFpuEnter;
   try
     graph := nil;
@@ -900,11 +942,13 @@ begin
       [self]);
   fpu := CudaFpuEnter;
   try
+    LockedAdd(CudaOps, 1);
     Use;
     ProfileBefore;
     Check(fApi.GraphLaunch(aExec, fStream), 'cuGraphLaunch');
     ProfileAfter('graph');
   finally
+    LockedAdd(CudaOps, 1); // and once the call is done
     CudaFpuLeave(fpu);
   end;
 end;

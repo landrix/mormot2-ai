@@ -31,7 +31,8 @@
 //   it, the matrices of a group share one conversion (tohalf in the profile);
 //   LAI_MMA=0: CUDA prefill products without the tensor cores (UseMma);
 //   LAI_MMA_SPLIT_BLOCKS, LAI_MMA_SPLIT_MIN_K: their split-K
-//   (MmaSplitBlocks, MmaSplitMinK; blocks 0: no split)
+//   (MmaSplitBlocks, MmaSplitMinK; blocks 0: no split); LAI_MMA_HALF=0:
+//   every product converts its activations itself (UseMmaHalf)
 //
 //   usage: linear-bench file.gguf [vulkan | cuda] [rounds=5]
 //   e.g.   linear-bench qwen3.8-27b-q4_k_m.gguf cuda
@@ -154,6 +155,7 @@ var
 begin
   be := TInferCudaBackend.Create;
   be.UseMma := GetEnvironmentVariable('LAI_MMA') <> '0';
+  be.UseMmaHalf := GetEnvironmentVariable('LAI_MMA_HALF') <> '0';
   be.MmaSplitBlocks := StrToIntDef(GetEnvironmentVariable('LAI_MMA_SPLIT_BLOCKS'),
     be.MmaSplitBlocks);
   be.MmaSplitMinK := StrToIntDef(GetEnvironmentVariable('LAI_MMA_SPLIT_MIN_K'),
@@ -229,8 +231,14 @@ begin
       be.GpuUnLock;
     end;
     // counted as enqueued or captured, not per graph launch
-    ConsoleWrite('products recorded: % on the tensor cores, % of them split',
-      [be.MmaLinears, be.MmaSplitLinears]);
+    // tohalf: once per graph of a group (its products all read x) and in
+    // the products before the graphs (fewer where two groups in a row have
+    // the same rows and inputs), where a model converts once per input
+    // and run of products on it (queries, keys and values together unless a
+    // kernel runs between them, as for a gated query)
+    ConsoleWrite('products recorded: % on the tensor cores, % of them split, ' +
+      '% inputs converted to half floats',
+      [be.MmaLinears, be.MmaSplitLinears, be.MmaHalfConversions]);
   finally
     y.Free;
     x.Free;

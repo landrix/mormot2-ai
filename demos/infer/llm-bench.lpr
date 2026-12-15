@@ -53,7 +53,9 @@
 //   - LAI_MMA=0 (cuda): the prefill products without the tensor cores
 //     (gemm8 instead of gemmmma, TInferCudaBackend.UseMma);
 //     LAI_MMA_SPLIT_BLOCKS, LAI_MMA_SPLIT_MIN_K: their split-K
-//     (TInferCudaBackend.MmaSplitBlocks, MmaSplitMinK; blocks 0: no split)
+//     (TInferCudaBackend.MmaSplitBlocks, MmaSplitMinK; blocks 0: no split);
+//     LAI_MMA_HALF=0: every product converts its activations itself
+//     (TInferCudaBackend.UseMmaHalf)
 //   - LAI_MMA_ATTENTION=0 (cuda): the prefill attention through attention16
 //     instead of attnmma on the tensor cores (TQwen3Cuda.UseMmaAttention);
 //     LAI_MMA_SPLIT_KEYS, LAI_MMA_SPLIT_GROUPS: its key ranges
@@ -619,6 +621,7 @@ begin
         begin
           cu := TInferCudaBackend.Create;
           cu.UseMma := GetEnvironmentVariable('LAI_MMA') <> '0';
+          cu.UseMmaHalf := GetEnvironmentVariable('LAI_MMA_HALF') <> '0';
           cu.MmaSplitBlocks := EnvInt('LAI_MMA_SPLIT_BLOCKS', cu.MmaSplitBlocks);
           cu.MmaSplitMinK := EnvInt('LAI_MMA_SPLIT_MIN_K', cu.MmaSplitMinK);
           backend := cu;

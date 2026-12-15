@@ -90,6 +90,14 @@ type
     // second tile of rows, two products after each other through the same
     // scratch, then both again in a graph
     procedure MmaSplitEnqueued;
+    /// backlog B31 P3: the activations of the products on the tensor cores
+    // in half floats (UseMmaHalf), enqueued - two products on one input
+    // convert it once, with the same bits as on float activations; converted
+    // again after an upload into the input and after an aborted capture; a
+    // product into its own input (y = x) refused; a capture right after a product
+    // on x converts in the graph; a capture before the scratch exists keeps
+    // the floats; MmaK16 by compute capability
+    procedure MmaHalfInputs;
     /// slice C3 (attention: C5): rmsnorm, addnorm, swiglu, qkrope and attention of
     // tools/cuda/ops.cu against the CPU reference's RmsNorm, Add, SwiGlu, Rope
     // and CausalAttention (a tolerance: float arithmetic, another order),
@@ -1019,10 +1027,11 @@ var
   data: pointer;
   b: PSingleArray;
   e, tol, worst: double;
-  calls, mma, split: Int64;
+  calls, mma, split, conv: Int64;
   blocks: integer;
   pad: PtrInt;
   xb, yb: TInferCuBuffer;
+  y4: TSingleDynArray;
 begin
   if not HasDevice then
     exit;
@@ -1034,16 +1043,19 @@ begin
     // with gemmmma for many rows (UseMma: the tensor cores, half-float
     // inputs), its products split over their inputs (the shapes it takes have
     // few blocks: 37 x 1024 in 4 ranges, 70 x 512 in 2, 20 x 896 in 3 of 320,
-    // 320 and 256 inputs), then not split (MmaSplitBlocks 0) - the others
-    // without it
+    // 320 and 256 inputs), then not split (MmaSplitBlocks 0), then split
+    // again on the kernels of compute 7.5 (MmaK16 false: mma.sync m16n8k8) -
+    // the others without it; every product on the tensor cores also with
+    // UseMmaHalf false: the same bits
     worst := 0;
     blocks := gpu.MmaSplitBlocks; // the default
-    for m := 0 to 5 do
+    for m := 0 to 6 do
     for t := 0 to high(TYPES) do
     begin
       gpu.FastLinear := m >= 1;
       gpu.UseMatvec := m >= 2;
       gpu.UseMma := m >= 4;
+      gpu.MmaK16 := m <> 6; // stays false below compute 8
       if m = 5 then
         gpu.MmaSplitBlocks := 0
       else
@@ -1121,6 +1133,7 @@ begin
         calls := gpu.GpuLinears;
         mma := gpu.MmaLinears;
         split := gpu.MmaSplitLinears;
+        conv := gpu.MmaHalfConversions;
         gpu.Linear(pointer(x), rows, nin, InferWeight(data, kind), nout, b,
           pointer(y2));
         CheckUtf8(gpu.GpuLinears = calls + 1, '% on the device', [INFER_DTYPE_NAME[kind]]);
@@ -1133,15 +1146,29 @@ begin
           // floats, a step of 2^-11 (as the matrix units of Vulkan)
           CheckUtf8(gpu.MmaLinears = mma + 1, '% % x % x % on the tensor cores',
             [INFER_DTYPE_NAME[kind], rows, nin, nout]);
-          CheckUtf8(gpu.MmaSplitLinears = split + ord(m = 4),
+          CheckUtf8(gpu.MmaSplitLinears = split + ord(m <> 5),
             '% % x % x % split (kernels %)', [INFER_DTYPE_NAME[kind], rows, nin,
             nout, m]);
+          // Linear uploads x: converted for every product
+          CheckUtf8(gpu.MmaHalfConversions = conv + 1,
+            '% % x % x % (kernels %): activations converted once',
+            [INFER_DTYPE_NAME[kind], rows, nin, nout, m]);
           tol := 2e-3;
           if e > worst then
             worst := e;
+          // each tile converted by the product itself: the same rounding
+          gpu.UseMmaHalf := false;
+          SetLength(y4, rows * nout);
+          gpu.Linear(pointer(x), rows, nin, InferWeight(data, kind), nout, b,
+            pointer(y4));
+          gpu.UseMmaHalf := true;
+          CheckUtf8(SameBits(pointer(y2), pointer(y4), rows * nout),
+            '% % x % x % (kernels %): the same bits on float activations',
+            [INFER_DTYPE_NAME[kind], rows, nin, nout, m]);
         end
         else
-          CheckUtf8((gpu.MmaLinears = mma) and (gpu.MmaSplitLinears = split),
+          CheckUtf8((gpu.MmaLinears = mma) and (gpu.MmaSplitLinears = split) and
+            (gpu.MmaHalfConversions = conv),
             '% % x % x % (kernels %) not on the tensor cores',
             [INFER_DTYPE_NAME[kind], rows, nin, nout, m]);
         CheckUtf8(e <= tol, '% % x % x % (kernels %): relative error %',
@@ -1157,6 +1184,7 @@ begin
     AddConsole('tensor cores: largest relative error %', [worst]);
     gpu.UseMma := false; // below: gemm8 and the others, exact to 1e-5
     gpu.MmaSplitBlocks := blocks;
+    gpu.MmaK16 := true;
     // MXFP4 scales at the edges, one block per row (0 and 1: subnormal):
     // inputs of 1, so every sum is exact - the same bits on both sides
     for m := 0 to 1 do
@@ -2405,6 +2433,176 @@ begin
     end;
   finally
     ref.Free;
+    gpu.Free;
+  end;
+end;
+
+procedure TTestInferCuda.MmaHalfInputs;
+const
+  // rows, in, out: one tile of 128 rows x 4 x 64 features, not split; out =
+  // in, so that a product may write its own input
+  ROWS = 40;
+  NIN = 256;
+  NOUT = 256;
+var
+  gpu: TInferCudaBackend;
+  x1, x2, x3, r, y: TSingleDynArray;
+  wq1, wq2, wq3: RawByteString;
+  xb, yb, yb2: TInferCuBuffer;
+  exec: TCuHandle;
+  conv, mma: Int64;
+  ops: PtrUInt;
+
+  // y of x and w on float activations (UseMmaHalf false), into yb
+  procedure Reference(const aX: TSingleDynArray; const aW: RawByteString;
+    var aY: TSingleDynArray);
+  begin
+    gpu.UseMmaHalf := false;
+    try
+      xb.Upload(0, pointer(aX), ROWS * NIN * 4);
+      gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(aW), idtQ8_0), NOUT, yb);
+      gpu.Cuda.Synchronize;
+      SetLength(aY, ROWS * NOUT);
+      yb.Download(0, pointer(aY), ROWS * NOUT * 4);
+    finally
+      gpu.UseMmaHalf := true;
+    end;
+  end;
+
+  procedure Expect(aBuffer: TInferCuBuffer; const aRef: TSingleDynArray;
+    aConversions: integer; const aWhat: RawUtf8);
+  begin
+    SetLength(y, ROWS * NOUT);
+    aBuffer.Download(0, pointer(y), ROWS * NOUT * 4);
+    CheckUtf8(SameBits(pointer(y), pointer(aRef), ROWS * NOUT),
+      '%: the bits of float activations', [aWhat]);
+    CheckUtf8(gpu.MmaHalfConversions = conv + aConversions,
+      '%: % conversions, % expected', [aWhat, gpu.MmaHalfConversions - conv,
+      aConversions]);
+    conv := gpu.MmaHalfConversions;
+  end;
+
+begin
+  if not HasDevice then
+    exit;
+  gpu := TInferCudaBackend.Create;
+  xb := nil;
+  yb := nil;
+  yb2 := nil;
+  exec := nil;
+  try
+    CheckUtf8(gpu.MmaK16 = (gpu.Cuda.ComputeMajor >= 8),
+      'mma.sync m16n8k16 from compute 8 on: compute %.%',
+      [gpu.Cuda.ComputeMajor, gpu.Cuda.ComputeMinor]);
+    Check(gpu.UseMmaHalf, 'half activations by default');
+    Fill(x1, ROWS * NIN, 301, 2);
+    Fill(x2, ROWS * NIN, 302, 2);
+    wq1 := RandomQ8(NOUT, NIN, 303);
+    wq2 := RandomQ8(NOUT, NIN, 304);
+    gpu.GpuLock;
+    try
+      // a capture first, before the scratch exists: the product stays on
+      // float activations (gemmmma), nothing converted
+      xb := TInferCuBuffer.Create(gpu.Cuda, ROWS * NIN * 4);
+      yb := TInferCuBuffer.Create(gpu.Cuda, ROWS * NOUT * 4);
+      yb2 := TInferCuBuffer.Create(gpu.Cuda, ROWS * NOUT * 4);
+      gpu.DeviceWeight(pointer(wq1), idtQ8_0, length(wq1));
+      gpu.DeviceWeight(pointer(wq2), idtQ8_0, length(wq2));
+      xb.Upload(0, pointer(x1), ROWS * NIN * 4);
+      mma := gpu.MmaLinears;
+      conv := gpu.MmaHalfConversions;
+      gpu.Cuda.CaptureBegin;
+      try
+        gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq1), idtQ8_0),
+          NOUT, yb2);
+        gpu.Cuda.CaptureEnd(exec); // and launches it
+      except
+        gpu.Cuda.CaptureAbort;
+        raise;
+      end;
+      gpu.Cuda.Synchronize;
+      Check(gpu.MmaLinears = mma + 1, 'captured: on the tensor cores');
+      Reference(x1, wq1, r);
+      Expect(yb2, r, 0, 'captured before the scratch');
+      // two products on one input: converted once
+      Reference(x1, wq2, x3);
+      xb.Upload(0, pointer(x1), ROWS * NIN * 4);
+      gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq1), idtQ8_0), NOUT, yb);
+      gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq2), idtQ8_0), NOUT, yb2);
+      gpu.Cuda.Synchronize;
+      Expect(yb, r, 1, 'first product on x1');
+      Expect(yb2, x3, 0, 'second product on x1');
+      // an upload into x between them: converted again
+      Reference(x2, wq2, r);
+      xb.Upload(0, pointer(x1), ROWS * NIN * 4);
+      gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq1), idtQ8_0), NOUT, yb);
+      xb.Upload(0, pointer(x2), ROWS * NIN * 4);
+      gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq2), idtQ8_0), NOUT, yb2);
+      gpu.Cuda.Synchronize;
+      Expect(yb2, r, 2, 'after an upload into x');
+      // a product into its own input is refused (its blocks would overwrite
+      // inputs others still read), before anything is uploaded or enqueued
+      // (weights not on the device yet)
+      mma := gpu.MmaLinears;
+      ops := gpu.Cuda.Ops;
+      wq3 := RandomQ8(NOUT, NIN, 305);
+      try
+        gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq3), idtQ8_0),
+          NOUT, xb);
+        Check(false, 'y = x refused');
+      except
+        on EInferCuda do
+          Check((gpu.MmaLinears = mma) and (gpu.Cuda.Ops = ops), 'y = x refused');
+      end;
+      // an aborted capture: what it recorded never ran - converted again
+      Reference(x1, wq2, r);
+      xb.Upload(0, pointer(x2), ROWS * NIN * 4);
+      gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq1), idtQ8_0), NOUT, yb);
+      gpu.Cuda.Synchronize;
+      xb.Upload(0, pointer(x1), ROWS * NIN * 4);
+      gpu.Cuda.CaptureBegin;
+      try
+        gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq1), idtQ8_0),
+          NOUT, yb);
+      finally
+        gpu.Cuda.CaptureAbort;
+      end;
+      gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq2), idtQ8_0), NOUT, yb2);
+      gpu.Cuda.Synchronize;
+      Expect(yb2, r, 3, 'after an aborted capture');
+      // a capture right after a product on the same x: the graph converts x
+      // itself - replayed after x changed and another input filled the
+      // scratch, it multiplies the new x
+      gpu.Cuda.GraphFree(exec);
+      xb.Upload(0, pointer(x1), ROWS * NIN * 4);
+      gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq1), idtQ8_0), NOUT, yb);
+      gpu.Cuda.CaptureBegin;
+      try
+        gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq2), idtQ8_0),
+          NOUT, yb2);
+        gpu.Cuda.CaptureEnd(exec); // and launches it
+      except
+        gpu.Cuda.CaptureAbort;
+        raise;
+      end;
+      gpu.Cuda.Synchronize;
+      Reference(x1, wq2, r);
+      Expect(yb2, r, 2, 'captured after a product on x');
+      Reference(x2, wq2, r);
+      xb.Upload(0, pointer(x2), ROWS * NIN * 4);
+      gpu.EnqueueLinear(yb, ROWS, NIN, InferWeight(pointer(wq1), idtQ8_0), NOUT,
+        yb2); // yb: another input, into the scratch
+      gpu.Cuda.GraphLaunch(exec);
+      gpu.Cuda.Synchronize;
+      Expect(yb2, r, 1, 'the graph replayed on a new x');
+    finally
+      gpu.Cuda.GraphFree(exec);
+      yb2.Free;
+      yb.Free;
+      xb.Free;
+      gpu.GpuUnLock;
+    end;
+  finally
     gpu.Free;
   end;
 end;

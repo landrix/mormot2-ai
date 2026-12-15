@@ -51,8 +51,11 @@ type
   TInferCudaBackend = class(TInferCpuFastBackend)
   protected
     fCu: TInferCuda;
-    fLinearModule: TInferCuModule;
-    fLinear, fLinear8, fGemm8, fGemmMma, fSplitSum, fLinear8Ids: TCuHandle;
+    // the kernels of tools/cuda/linear.cu and mma.cu (PTX_MMA80 on compute
+    // capability 8 and newer: fMmaK16)
+    fLinearModule, fMmaModule: TInferCuModule;
+    fLinear, fLinear8, fGemm8, fLinear8Ids: TCuHandle;
+    fGemmMma, fGemmMmaH, fToHalf, fSplitSum: TCuHandle;
     // matvec8 with 1 or 2 features per warp, per LINEAR_DTYPE (2 Q8_0, 3 Q4_K,
     // 4 Q6_K, 5 Q5_0, 7 Q4_0, 8 Q5_1; none for 6 MXFP4)
     fMatvec8: array[1..2, 2..8] of TCuHandle;
@@ -62,6 +65,16 @@ type
     // the partial sums of split-K: MMA_PART_BYTES, made on first use and
     // kept (never freed while an enqueued product may still use it)
     fMmaPart: TInferCuBuffer;
+    // the activations of gemmmmah in half floats (UseMmaHalf): fMmaHalf
+    // (MMA_HALF_BYTES, made on first use and kept) holds those of the
+    // fMmaHalfRows x fMmaHalfIn input at fMmaHalfX while fCu.Ops stays
+    // fMmaHalfOps (no call since could have written x); fMmaHalfX 0: none
+    fMmaHalf: TInferCuBuffer;
+    fMmaHalfX: TCuDevicePtr;
+    fMmaHalfRows, fMmaHalfIn: cardinal;
+    fMmaHalfOps: PtrUInt;
+    fMmaHalfConversions: Int64;
+    fUseMmaHalf, fMmaK16: boolean;
     fMatvecPairsFrom: PtrInt;
     fGpu: TLightLock;
     // the weight cache: parallel arrays, searched linearly (a model has a few
@@ -88,6 +101,21 @@ type
     // shorter) for a product of aBlocks blocks - 1 (aK 0): not split
     function MmaSplits(aIn, aRows, aOut: PtrInt; aBlocks: Int64;
       out aK: cardinal): integer;
+    // true when a gemmmma product may read its aBytes of activations in half
+    // floats from fMmaHalf: UseMmaHalf, within MMA_HALF_BYTES, the scratch
+    // made (not during a capture; none on the device: UseMmaHalf false)
+    function MmaHalfReady(aBytes: Int64): boolean;
+    // the kernels of mma.cu: PTX_MMA80 (aK16) or PTX_MMA
+    procedure LoadMma(aK16: boolean);
+    procedure SetMmaK16(aValue: boolean);
+    // after a product on fMmaHalf: it holds the half floats of the aRows x
+    // aIn input at aX (0: the product did not read them) - when Ops is aOps,
+    // the count before the product plus its own calls
+    procedure MmaHalfKeep(aX: TCuDevicePtr; aRows, aIn: cardinal;
+      aOps: PtrUInt);
+    // raise EInferCuda when the [aRows, aOut] floats at py overlap the
+    // [aRows, aIn] at px
+    procedure CheckOverlap(px, py: TCuDevicePtr; aRows, aIn, aOut: PtrInt);
     // y = x * w^T (+ the bias at pb when hasBias) at the device addresses:
     // the kernel of LinearShape, enqueued or launched (and waited for); a
     // split gemmmma writes its partial sums to fMmaPart, then splitsum
@@ -119,7 +147,8 @@ type
     function DeviceWeight(aData: pointer; aType: TInferDType;
       aBytes: Int64): TInferCuBuffer;
     /// enqueue y = x * w^T (+ aBias), the weights from the cache - GpuLock
-    // held; x and y are [aRows, aIn] and [aRows, aOut] at offset 0; no wait
+    // held; x and y are [aRows, aIn] and [aRows, aOut] at offset 0, in two
+    // buffers (y over x raises EInferCuda, also in EnqueueLinearAt); no wait
     // - aBias ([aOut] floats) from the cache too: upload it beforehand
     // (DeviceWeight) when the call is captured into a graph
     procedure EnqueueLinear(x: TInferCuBuffer; aRows, aIn: PtrInt;
@@ -177,6 +206,25 @@ type
     property MmaSplitMinK: integer read fMmaSplitMinK write fMmaSplitMinK;
     /// how many gemmmma products were split
     property MmaSplitLinears: Int64 read fMmaSplitLinears;
+    /// the products on the tensor cores read their activations in half
+    // floats, converted once per input by tohalf (tools/cuda/mma.cu; as
+    // tohalf.comp on Vulkan): products on the same input one after another
+    // (queries, keys and values; gate and up) convert it once - default
+    // true; the sums are the same bits (the same rounding, done once);
+    // false: every product converts its tiles itself, for comparisons
+    // - an input of more than MMA_HALF_BYTES in half floats stays in floats,
+    // as does a product captured into a graph before the scratch was made
+    property UseMmaHalf: boolean read fUseMmaHalf write fUseMmaHalf;
+    /// how many inputs tohalf converted - for tests
+    property MmaHalfConversions: Int64 read fMmaHalfConversions;
+    /// true when gemmmma runs mma.sync m16n8k16 (PTX_MMA80), false m16n8k8
+    // (PTX_MMA) - by default true from compute capability 8 on; false loads
+    // the kernels of compute 7.5 on any device, for comparisons (true stays
+    // false below compute 8)
+    // - waits for the kernels enqueued; raises during a capture and while
+    // the device is taken (GpuLock, also by this thread); not while a graph
+    // captured before is still launched (its kernels are unloaded)
+    property MmaK16: boolean read fMmaK16 write SetMmaK16;
     /// one row of Q8_0, Q4_0, Q5_0, Q5_1, Q4_K or Q6_K weights (decoding)
     // through matvec8
     // instead of linear8 - default true (with FastLinear; backlog B20)
@@ -219,17 +267,22 @@ const
   /// the weight types gemmmma takes (UseMma, backlog B31 P3): those of the
   // matrix units on Vulkan (COOPMAT_TYPES)
   MMA_TYPES = MATVEC_TYPES;
-  /// the inputs of a step of gemmmma (MM_K in tools/cuda/linear.cu)
+  /// the inputs of a step of gemmmma (MM_K in tools/cuda/mma.cu)
   MMA_K = 32;
-  /// split-K of gemmmma (MmaSplitBlocks, MmaSplitMinK): the minimum range of
-  // Vulkan (GEMM_CM_SPLIT_MIN_K), a larger budget than its 256 groups - on an
-  // RTX 5090 the products of 512 rows of Qwen3-0.6B (linear-bench) took 9.2,
-  // 8.4 and 8.1 ms with 256, 512 and 1024 blocks (2026-12-15), ranges of 128
-  // and 512 inputs 8.2 and 8.7 ms
-  MMA_SPLIT_BLOCKS = 1024;
+  /// split-K of gemmmma (MmaSplitBlocks, MmaSplitMinK): the minimum range and
+  // the budget of Vulkan (GEMM_CM_SPLIT_MIN_K, 256 groups) - on an RTX 5090
+  // the products of Qwen3-0.6B Q8_0 (linear-bench, mma.sync m16n8k16 on half
+  // activations) took 6.02 / 9.52 / 16.1 ms for 512 / 1024 / 2048 rows with
+  // 256 blocks, 6.02 / 10.16 / 16.96 ms with 1024 (the budget of the m16n8k8
+  // kernel on float activations, which needed it at 512 rows) and 9.54 /
+  // 10.85 / 16.09 ms unsplit (2026-12-15)
+  MMA_SPLIT_BLOCKS = 256;
   MMA_SPLIT_MIN_K = 256;
   /// the scratch of the partial sums: splits * rows * outputs floats at most
   MMA_PART_BYTES = 32 shl 20;
+  /// the scratch of the activations in half floats (UseMmaHalf): rows *
+  // inputs * 2 bytes at most - 2048 rows of 8192 inputs
+  MMA_HALF_BYTES = 32 shl 20;
 
 
 { TInferCudaBackend }
@@ -244,9 +297,10 @@ begin
   fLinear := fLinearModule.Kernel('linear');
   fLinear8 := fLinearModule.Kernel('linear8');
   fGemm8 := fLinearModule.Kernel('gemm8');
-  fGemmMma := fLinearModule.Kernel('gemmmma');
-  fSplitSum := fLinearModule.Kernel('splitsum');
   fLinear8Ids := fLinearModule.Kernel('linear8ids');
+  // mma.sync m16n8k16 from compute capability 8 on (Ampere): half the
+  // instructions of m16n8k8 per input
+  LoadMma(fCu.ComputeMajor >= 8);
   for f := low(fMatvec8) to high(fMatvec8) do
     for i := low(fMatvec8[f]) to high(fMatvec8[f]) do
       if MATVEC8_NAME[f, i] <> '' then
@@ -254,6 +308,7 @@ begin
   fFastLinear := true;
   fUseMatvec := true;
   fUseMma := true;
+  fUseMmaHalf := true;
   fMmaSplitBlocks := MMA_SPLIT_BLOCKS;
   fMmaSplitMinK := MMA_SPLIT_MIN_K;
   fMatvecPairsFrom := MATVEC_PAIRS;
@@ -359,13 +414,98 @@ begin
   aK := k;
 end;
 
+procedure TInferCudaBackend.LoadMma(aK16: boolean);
+var
+  m: TInferCuModule;
+  g, h, c, s: TCuHandle;
+begin
+  // the new module and its kernels first: when one fails, the old ones stay
+  if aK16 then
+    m := TInferCuModule.Create(fCu, @PTX_MMA80)
+  else
+    m := TInferCuModule.Create(fCu, @PTX_MMA);
+  try
+    g := m.Kernel('gemmmma');
+    h := m.Kernel('gemmmmah');
+    c := m.Kernel('tohalf');
+    s := m.Kernel('splitsum');
+  except
+    m.Free;
+    raise;
+  end;
+  FreeAndNil(fMmaModule);
+  fMmaModule := m;
+  fGemmMma := g;
+  fGemmMmaH := h;
+  fToHalf := c;
+  fSplitSum := s;
+  fMmaK16 := aK16;
+  fMmaHalfX := 0; // other kernels: convert again
+end;
+
+procedure TInferCudaBackend.SetMmaK16(aValue: boolean);
+begin
+  aValue := aValue and (fCu.ComputeMajor >= 8);
+  if aValue = fMmaK16 then
+    exit;
+  // not while a product may be between LinearShape and its launch
+  if not fGpu.TryLock then
+    raise EInferCuda.CreateUtf8('%.MmaK16 set with the device in use (GpuLock)',
+      [self]);
+  try
+    if fCu.Capturing then
+      raise EInferCuda.CreateUtf8('%.MmaK16 set during a capture', [self]);
+    fCu.Synchronize; // no kernel of the module still enqueued
+    LoadMma(aValue);
+  finally
+    fGpu.UnLock;
+  end;
+end;
+
+function TInferCudaBackend.MmaHalfReady(aBytes: Int64): boolean;
+begin
+  result := false;
+  if not fUseMmaHalf or (aBytes > MMA_HALF_BYTES) then
+    exit;
+  if fMmaHalf = nil then
+  begin
+    // no scratch made during a capture (as fMmaPart)
+    if fCu.Capturing then
+      exit;
+    try
+      fMmaHalf := TInferCuBuffer.Create(fCu, MMA_HALF_BYTES);
+    except
+      on E: EInferCuda do
+      begin
+        // no device memory left: the products convert their tiles
+        // themselves until UseMmaHalf is set again
+        if E.CuResult <> CUDA_ERROR_OUT_OF_MEMORY then
+          raise;
+        fUseMmaHalf := false;
+        exit;
+      end;
+    end;
+  end;
+  result := true;
+end;
+
+procedure TInferCudaBackend.CheckOverlap(px, py: TCuDevicePtr; aRows, aIn,
+  aOut: PtrInt);
+begin
+  // y over x: the blocks of one product would read inputs others overwrite
+  if (py < px + Int64(aRows) * aIn * 4) and (px < py + Int64(aRows) * aOut * 4) then
+    raise EInferCuda.CreateUtf8('%.Linear: y overlaps x', [self]);
+end;
+
 procedure TInferCudaBackend.RunLinear(aEnqueue: boolean; aType: TInferDType;
   aIn, aRows, aOut: PtrInt; pw, px, pb, py: TCuDevicePtr; hasBias: cardinal);
 var
-  rows, nin, nout, dtype, gx, gy, block, ksplit, splits, n, noBias: cardinal;
+  rows, nin, nout, dtype, gx, gy, block, ksplit, splits, n, noBias, n8, gh: cardinal;
   kernel: TCuHandle;
-  part: TCuDevicePtr;
+  part, ph, halfX: TCuDevicePtr;
+  ops, own: PtrUInt;
 begin
+  CheckOverlap(px, py, aRows, aIn, aOut);
   rows := aRows;
   nin := aIn;
   nout := aOut;
@@ -391,10 +531,37 @@ begin
         ksplit := 0;
       end;
     end;
+  // the activations in half floats (UseMmaHalf): converted by tohalf unless
+  // fMmaHalf holds those of px and no call since could have written them;
+  // in stream order before the product
+  // - ops: the calls of every thread and instance before, own: those of
+  // this product - fMmaHalf is kept only when no other call came in between
+  halfX := 0;
+  own := 0;
+  ops := fCu.Ops;
+  if (kernel = fGemmMma) and MmaHalfReady(Int64(rows) * nin * 2) then
+  begin
+    if (fMmaHalfX <> px) or (fMmaHalfRows <> rows) or (fMmaHalfIn <> nin) or
+       (fMmaHalfOps <> ops) then
+    begin
+      fMmaHalfX := 0; // unknown until the product is enqueued
+      ph := fMmaHalf.Ptr;
+      n8 := (rows * nin) shr 3; // nin a multiple of 32 (LinearShape)
+      gh := (n8 + LINEAR_BLOCK - 1) div LINEAR_BLOCK;
+      if gh > 65535 then
+        gh := 65535; // the blocks loop over the values
+      fCu.Enqueue(fToHalf, [@px, @ph, @n8], gh, LINEAR_BLOCK);
+      inc(own, 2); // TInferCuda.Ops counts a call twice
+      inc(fMmaHalfConversions);
+    end;
+    halfX := px;
+    kernel := fGemmMmaH;
+    px := fMmaHalf.Ptr;
+  end;
   if splits <= 1 then
   begin
-    // gemmmma alone has the ksplit parameter
-    if kernel <> fGemmMma then
+    // gemmmma and gemmmmah alone have the ksplit parameter
+    if (kernel <> fGemmMma) and (kernel <> fGemmMmaH) then
       if aEnqueue then
         fCu.Enqueue(kernel, [@pw, @px, @pb, @py, @rows, @nin, @nout, @dtype,
           @hasBias], gx, block, gy)
@@ -407,6 +574,7 @@ begin
     else
       fCu.Launch(kernel, [@pw, @px, @pb, @py, @rows, @nin, @nout, @dtype,
         @hasBias, @ksplit], gx, block, gy);
+    MmaHalfKeep(halfX, rows, nin, ops + own + 2);
     exit;
   end;
   // the partial sums of each range into fMmaPart (grid z), then their sum
@@ -427,6 +595,25 @@ begin
     fCu.Launch(fSplitSum, [@part, @pb, @py, @n, @nout, @splits, @hasBias],
       gx, LINEAR_BLOCK);
   inc(fMmaSplitLinears);
+  MmaHalfKeep(halfX, rows, nin, ops + own + 4); // the product and splitsum
+end;
+
+procedure TInferCudaBackend.MmaHalfKeep(aX: TCuDevicePtr; aRows, aIn: cardinal;
+  aOps: PtrUInt);
+begin
+  if aX = 0 then
+    exit; // not converted: what fMmaHalf holds is unchanged
+  if fCu.Ops <> aOps then
+  begin
+    // another call came in between (another thread or instance): it may
+    // have written x
+    fMmaHalfX := 0;
+    exit;
+  end;
+  fMmaHalfX := aX;
+  fMmaHalfRows := aRows;
+  fMmaHalfIn := aIn;
+  fMmaHalfOps := aOps;
 end;
 
 destructor TInferCudaBackend.Destroy;
@@ -437,6 +624,8 @@ begin
     FreeAndNil(fX);
     FreeAndNil(fY);
     FreeAndNil(fMmaPart);
+    FreeAndNil(fMmaHalf);
+    FreeAndNil(fMmaModule);
     FreeAndNil(fLinearModule);
     FreeAndNil(fCu); // last: the buffers and the module live in its context
   end;
@@ -523,6 +712,7 @@ begin
      (Int64(aIn) > high(integer)) then
     raise EInferCuda.CreateUtf8('%.EnqueueLinear: % rows of % % into %',
       [self, aRows, aIn, INFER_DTYPE_NAME[w.DType], aOut]);
+  CheckOverlap(x.Ptr, y.Ptr, aRows, aIn, aOut); // before any weight upload
   pb := 0;
   if aBias <> nil then
     pb := Weight(aBias, idtF32, Int64(aOut) * 4).Ptr;

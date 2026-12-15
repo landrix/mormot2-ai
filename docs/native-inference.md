@@ -6271,6 +6271,122 @@ the last column):
 | the kernel skips writing a NaN row to `part[]` | 4 | 4224 |
 | the NaN marking reset at each active tile | 1 | 4224 |
 
+**B31 P3, step 4: faster CUDA prefill products (2026-12-15).** After step 3 the products
+were 60 % of the GPU time of a prefill. `gemmmma` now does three things the products on
+Vulkan already did:
+
+- **The instruction form of compute capability 8 and newer.** `mma.sync` m16n8k16 instead
+  of m16n8k8 halves the mma instructions per input; the fragment loads stay the same.
+  `gemmmma` moved from `tools/cuda/linear.cu` into its own module `tools/cuda/mma.cu`,
+  which `build-kernels.sh` builds twice: `PTX_MMA` for compute_75 and `PTX_MMA80` for
+  compute_80. `TInferCudaBackend` loads `PTX_MMA80` on a device of compute capability 8 or
+  newer (`MmaK16`; set to false, it loads the compute 7.5 kernels on any device, for the
+  tests). The dequantization that `linear.cu` and `mma.cu` share is in
+  `tools/cuda/dequant.cuh`, unchanged.
+- **Activations in half floats once per input.** The new kernel `tohalf` converts x into a
+  scratch of 32 MiB, and `gemmmmah` reads it there. The products on the same input one after
+  another (queries, keys and values; gate and up) convert it once. The rounding is the same
+  as inside `gemmmma`, so the sums keep their bits (`UseMmaHalf` false converts each tile in
+  the product, as before; `LAI_MMA_HALF=0` in `llm-bench` and `linear-bench`). An input of
+  more than 32 MiB in half floats stays in floats, as does a product captured into a graph
+  before the scratch was made.
+- **A smaller split budget.** `MmaSplitBlocks` went from 1024 to 256 blocks, the budget of
+  Vulkan. With the faster products the larger budget only helped at 512 rows, and there
+  the two now take the same time.
+
+Whether the scratch still holds the half floats of x is decided by a new counter,
+`TInferCuda.Ops`. It counts every call that may write device memory or change what runs on
+it (Upload, CopyTo, Launch, Enqueue, GraphLaunch and the capture calls), once when the call
+starts and once when it returns. The counter is one for the process, because two
+`TInferCuda` may share the primary context of a device and with it their buffers. A product
+keeps the half floats only when the counter moved by exactly its own calls, so a write by
+any other call in between makes the next product convert again. Writes of other threads
+count when they are ordered with the product's thread, as they must be anyway when they
+write a buffer its kernels read. A product into its own input (y over x) now raises
+`EInferCuda` before anything is uploaded or enqueued; its blocks would overwrite inputs
+that other blocks still read.
+
+Other changes measured and dropped on the way (linear-bench, all products of
+Qwen3-0.6B Q8_0, 512 / 2048 rows, ms):
+
+| | 512 | 2048 |
+|---|---|---|
+| step 3 | 8.08 | 24.06 |
+| m16n8k16 | 6.62 | 19.17 |
+| + activations in half floats (read as halves, a timing probe) | 5.96 | 16.44 |
+| + no dequantization at all (a timing probe) | 5.53 | 14.65 |
+| Vulkan (P2 step 8) | 5.25 | 13.99 |
+
+`ldmatrix`, 16-byte stores into shared memory, double buffering in shared memory, steps of
+64 inputs, `cvt.rn.f16x2.f32` and a Q8_0 dequantization in half-float pairs (exact: the
+product of a half and an int8 rounded once) changed nothing within the noise. A probe
+with a tighter register limit spilled and was slower.
+
+The split budget, with all changes (ms):
+
+| budget | 512 | 1024 | 2048 |
+|---|---|---|---|
+| 1024 | 6.02 | 10.16 | 16.96 |
+| 512 | 6.00 | 9.84 | 16.98 |
+| 256 | 6.02 | 9.52 | 16.10 |
+| none | 9.54 | 10.85 | 16.09 |
+
+All products, step 3 against step 4 (ms): 8.09 → 6.00 at 512 rows, 13.83 → 9.52 at 1024 and
+24.13 → 16.10 at 2048.
+
+RTX 5090, Qwen3-0.6B Q8_0, prefill in tokens/s (the better of two runs), decode 64 tokens
+unchanged at about 520 tokens/s:
+
+| | pp512 | pp1024 | pp2048 | pp4096 |
+|---|---|---|---|---|
+| step 3 | 39,240 | 45,080 | 43,020 | 38,440 |
+| step 4, `LAI_MMA_HALF=0` | 43,650 | 53,180 | 49,420 | 44,290 |
+| step 4 | 45,410 | 54,920 | 51,700 | 45,240 |
+| Vulkan (P2 step 8, for comparison) | 59,640 | 65,350 | 60,180 | 51,230 |
+
+The profile (`LAI_CUDA_PROFILE=1`), GPU time in ms, step 3 → step 4:
+
+| | pp512 | pp2048 |
+|---|---|---|
+| `gemmmma` → `gemmmmah` | 7.84 → 6.95 | 27.1 → 23.8 |
+| `splitsum` | 1.30 → 0.77 | 4.0 → 1.45 |
+| `tohalf` (4 per layer) | – → 0.40 | – → 1.03 |
+| all | 12.37 → 11.21 | 44.87 → 39.86 |
+
+The products are still the largest share (59 % at pp2048), `attnmma` follows with 20 %.
+
+Tests:
+
+- `LinearMatchesReference` runs the shapes on the tensor cores also on the compute 7.5
+  kernels (`MmaK16` false), checks one conversion per product and the same bits with
+  `UseMmaHalf` false.
+- The new `MmaHalfInputs` enqueues products on device buffers:
+  - two products on one input convert it once, with the bits of float activations;
+  - an upload into x between them converts again;
+  - an aborted capture converts again;
+  - a capture right after a product on x converts inside the graph, and the graph
+    replayed after x changed and another input filled the scratch multiplies the new x;
+  - a capture before the scratch exists keeps the floats;
+  - y = x is refused before any upload (`Ops` unchanged);
+  - `MmaK16` follows the compute capability.
+
+The CUDA test class passes, 0 of 4686 checks failed. The counterproofs, each against the
+tests of its time:
+
+| Counterproof | Checks failed | Of |
+|---|---|---|
+| the cache ignores `Ops` | 9 | 4686 |
+| y over x not refused | 2 | 4686 |
+| `CaptureAbort` not counted | 2 | 4686 |
+| `CaptureBegin` not counted | 2 | 4686 |
+| `tohalf` swaps the halves of a pair | 278 | 4683 |
+
+The first test run crashed: an unsplit product on half floats got 9 of its 10 kernel
+parameters. The reviews (Claude and Codex, five rounds) found that the first counter
+belonged to one `TInferCuda` and missed writes through another one sharing the context,
+that a product into its own input was a race on float activations, and that switching
+`MmaK16` was not safe against a failing module load or another thread.
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further

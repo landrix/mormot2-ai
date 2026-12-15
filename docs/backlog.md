@@ -108,31 +108,47 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
     - Halbfloat-Grenze wie bei `flashcm.comp` (Codex-Review 2026-12-15, am Kernel
       dokumentiert, nicht behoben): Ein unendlicher Wert im Halbfloat-Cache macht über die
       gemeinsamen Wertekacheln mehr Zeilen NaN als bei `attention16`.
-  - *Offen nach P3 Schritt 3:* (a) erledigt (Schritt 3); der größte Posten sind jetzt die
-    Produkte, siehe (b). (b) Die Produkte selbst: bei 512
-    Zeilen 7,8 ms (Profil nach P3 Schritt 3) gegen 5,3 ms auf Vulkan (Schritt 3, mit 32x32
-    je Subgruppe und Halbfloats einmal je Eingabe seither weniger); Kandidaten wie auf Vulkan: Aktivierungen
-    einmal in Halbfloats statt je Block umrechnen, `ldmatrix`, längere K-Schritte, und
-    `splitsum` (bei pp512 ein Sechstel der Produkte) wie auf Vulkan (P2 Schritt 7) mit den
-    Teilsummen von O und down in `addnorm` falten. (g) Das CUDA-Profil bläht ohne Graphen
-    die kleinen Decode-Kernel auf (5,92 statt 3,04 ms je Token): Die GPU läuft zwischen den
-    zusätzlichen Event-Aufrufen leer, und der Launch durch den Host fällt dann zwischen die
-    beiden Events einer Operation. Für Anteile taugt es, für absolute Zeiten kleiner Kernel
-    ohne Graphen nicht. Kein Plan, solange niemand diese Zahlen braucht; sonst Events nur um
-    Gruppen von Operationen (Review 2026-12-15). (h) Ein eigener Kernel namens `copy`,
-    `upload`, `download`, `graph` oder `kernel` wird im CUDA-Profil mit diesen
-    Operationen zusammengezählt (dokumentiert, kein mitgelieferter Kernel heißt so; Codex-
-    Review 2026-12-15). Nächster Schritt nur bei Bedarf: Operationsart mit in den Schlüssel.
-    (c) Das Split-Budget (1024 Blöcke) ist nur auf der RTX 5090 gemessen; auf kleineren
-    NVIDIA-GPUs ggf. an der Zahl der Multiprozessoren ausrichten. (d) m16n8k16 (ab
-    `compute_80`) bräuchte ein zweites PTX-Ziel. (e) Halbfloat-Bereich (Codex-Review
-    2026-12-15, dokumentiert an `UseMma`, nicht behoben): eine Aktivierung oder ein
-    entpacktes Gewicht, das über den größten Halbfloat (65504) hinaus rundet, wird auf den
-    Tensor-Kernen unendlich, wo `gemm8` rechnet
-    (wie auf den Matrix-Einheiten von Vulkan); kein Test hält die Grenze fest. Nächster
-    Schritt wie auf Vulkan offen: Zeilen mit einer Zweierpotenz skalieren, dann ein
-    Grenzfall-Test. (f) Kein Test erzwingt eine gescheiterte Anlage des 32-MiB-Puffers
-    (Rückfall auf einen Launch, `MmaSplitBlocks` 0) - dieselbe Lücke wie auf Vulkan.
+  - **P3 Schritt 4 (schnellere CUDA-Prefill-Produkte) erledigt 2026-12-15:** `gemmmma` in
+    eigenem Modul `mma.cu` (m16n8k16 ab `compute_80`, `PTX_MMA80`), Aktivierungen einmal je
+    Eingabe in Halbfloats (`tohalf`, `gemmmmah`, Schlüssel über `TInferCuda.Ops`),
+    Split-Budget 256. Siehe `CHANGELOG.md` und `native-inference.md`, „B31 P3, step 4“.
+    - RTX CUDA, pp512/1024/2048/4096: 39.240 / 45.080 / 43.020 / 38.440 -> 45.410 / 54.920 /
+      51.700 / 45.240 (Vulkan 59.640 / 65.350 / 60.180 / 51.230).
+    - GPU-Zeit bei pp2048: 39,9 statt 44,9 ms. Davon `gemmmmah` 23,8 ms (59 %), `attnmma`
+      8,0, `splitsum` 1,45, `tohalf` 1,0.
+  - *Offen nach P3 Schritt 4:* (b) Die Produkte selbst: alle Produkte bei 512 / 2048 Zeilen
+    6,0 / 16,1 ms gegen 5,25 / 14,0 auf Vulkan. Eine Messprobe ohne jede Dequantisierung
+    kam auf 5,53 / 14,65; die Lücke liegt also im Lade- und Entpackpfad der Gewichte, nicht in
+    der ALU-Arbeit (eine bitgleiche Q8_0-Entpackung in Halbfloat-Paaren brachte nichts;
+    `ldmatrix`, 16-Byte-Stores, doppelter Shared-Puffer, K-Schritte von 64 ebenfalls nicht).
+    Kandidaten: Gewichte als ganze Blöcke laden statt 8 Bytes je Thread; `tohalf` (1,0 ms
+    bei pp2048) entfallen lassen, indem `addnorm`, `swiglu` und `attnmerge` x gleich auch
+    in Halbfloats schreiben (wie `HalfInputOf` auf Vulkan); `splitsum` wie auf Vulkan (P2
+    Schritt 7) mit den Teilsummen von O und down in `addnorm` falten. (g) Das CUDA-Profil
+    bläht ohne Graphen die kleinen Decode-Kernel auf (5,92 statt 3,04 ms je Token): Die GPU
+    läuft zwischen den zusätzlichen Event-Aufrufen leer, und der Launch durch den Host fällt
+    dann zwischen die beiden Events einer Operation. Für Anteile taugt es, für absolute
+    Zeiten kleiner Kernel ohne Graphen nicht. Kein Plan, solange niemand diese Zahlen
+    braucht; sonst Events nur um Gruppen von Operationen (Review 2026-12-15). (h) Ein eigener
+    Kernel namens `copy`, `upload`, `download`, `graph` oder `kernel` wird im CUDA-Profil mit
+    diesen Operationen zusammengezählt (dokumentiert, kein mitgelieferter Kernel heißt so;
+    Codex-Review 2026-12-15). Nächster Schritt nur bei Bedarf: Operationsart mit in den
+    Schlüssel. (c) Das Split-Budget (jetzt 256 Blöcke) ist nur auf der RTX 5090 gemessen; auf
+    kleineren NVIDIA-GPUs ggf. an der Zahl der Multiprozessoren ausrichten. Der Pfad für
+    `compute_75` (`PTX_MMA`) läuft in den Tests auf der RTX (`MmaK16` false), auf echter
+    Turing-Hardware ist er nicht gemessen. (e) Halbfloat-Bereich (Codex-Review 2026-12-15,
+    dokumentiert an `UseMma`, nicht behoben): eine Aktivierung oder ein entpacktes Gewicht,
+    das über den größten Halbfloat (65504) hinaus rundet, wird auf den Tensor-Kernen
+    unendlich, wo `gemm8` rechnet (wie auf den Matrix-Einheiten von Vulkan); kein Test hält
+    die Grenze fest. Nächster Schritt wie auf Vulkan offen: Zeilen mit einer Zweierpotenz
+    skalieren, dann ein Grenzfall-Test. (f) Kein Test erzwingt eine gescheiterte Anlage des
+    32-MiB-Puffers der Teilsummen oder der Halbfloats (Rückfall auf einen Launch bzw. auf
+    Float-Aktivierungen) - dieselbe Lücke wie auf Vulkan. (i) Der Halbfloat-Cache erkennt
+    Schreibzugriffe anderer Threads nur, wenn sie zum Thread des Produkts geordnet sind
+    (Lock oder Warten dazwischen). Codex-Review 2026-12-15, Runden 3 bis 5: ungeordnete
+    Schreibzugriffe in einen Puffer, den ein Produkt liest, sind ohne Cache genauso ein
+    Wettlauf; dokumentiert an `TInferCuda.Ops`, nicht weiter abgesichert. Nächster Schritt
+    nur, wenn ein Aufrufer Puffer zwischen Threads ohne Ordnung teilt.
 - **Scheiben:** P0 Erkennung und P1 Kernel erledigt (2026-12-14, siehe `CHANGELOG.md`).
   P0: nur die RTX 5090
   meldet die Erweiterung (15 Produkte, darunter f16·f16→f32 16x16x16); MoltenVK 1.4.2 auf
