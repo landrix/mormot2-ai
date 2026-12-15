@@ -224,6 +224,11 @@ type
     // (work groups of 128, 512, 1024) against the CPU - rows of a decode step
     // and of a prefill, widths that are no multiple of the group
     procedure RowNormsMatchCpu;
+    /// B31 P2 step 6: addnorm.comp (every group size), swiglu.comp (plain and
+    // clamped) and attnmerge.comp (heads of 128 and 512, with and without
+    // sinks) built -DXHALF against their plain builds - the same floats bit for
+    // bit, and the half floats those of tohalf.comp from them
+    procedure HalfWritingKernelsMatchPlain;
     /// D6e2: tiny Gemma 4 on the device against the CPU - the model with
     // experts beside the dense block in F32 (a cache of floats and of half
     // floats), Q8_0 at load, the dense model, the tiny GGUF files (routed on
@@ -1934,6 +1939,71 @@ var
   id: integer;
   seq: TIntegerDynArray;
   units, cmRuns: Int64;
+  lf: array[0..2] of TSingleDynArray;
+  conv, fills, merged: array[0..2] of Int64;
+  mode: integer;
+  keys: integer;
+  fused: boolean;
+
+  procedure HalfScratchRefused(aGpu: TInferVulkanBackend; aModel: TQwen3Model);
+  const
+    ROWS = 64;
+  var
+    bx, by, h: TInferVkBuffer;
+    hidden, ffn: PtrInt;
+    most: Int64;
+    raised, batching: boolean;
+  begin
+    hidden := aModel.Config.Hidden;
+    ffn := aModel.FfnWidth(0);
+    most := aGpu.MaxLinearBytes;
+    bx := nil;
+    by := nil;
+    batching := false;
+    try
+      bx := TInferVkBuffer.Create(aGpu.Vulkan, ROWS * hidden * 4, true);
+      by := TInferVkBuffer.Create(aGpu.Vulkan, ROWS * ffn * 4, true);
+      aGpu.Vulkan.BatchBegin;
+      batching := true;
+      h := aGpu.HalfInputOf(bx, ROWS, hidden, aModel.Layers[0].Gate.DType);
+      if CheckFailed(h <> nil, 'HalfInputOf gives the scratch') then
+        exit;
+      raised := false;
+      try
+        aGpu.HalfInputWritten(by, ROWS, hidden);
+      except
+        on E: EInferVulkan do
+          raised := Pos('another or no buffer', E.Message) > 0;
+      end;
+      Check(raised, 'HalfInputWritten for another buffer than reserved');
+      raised := false;
+      try
+        aGpu.RecordLinear(bx, ROWS, hidden, aModel.Layers[0].Gate, ffn, h);
+      except
+        on E: EInferVulkan do
+          raised := Pos('half input scratch', E.Message) > 0;
+      end;
+      Check(raised, 'a product into the half input scratch');
+      // a matrix in parts (of at most 4 KiB) writes y by row copies from aTemp
+      aGpu.MaxLinearBytes := 4096;
+      raised := false;
+      try
+        aGpu.RecordLinear(bx, ROWS, hidden, aModel.Layers[0].Gate, ffn, h, true, by);
+      except
+        // not another error (the parts are not uploaded: no upload in a batch)
+        on E: EInferVulkan do
+          raised := Pos('half input scratch', E.Message) > 0;
+      end;
+      Check(raised, 'a matrix in parts into the half input scratch');
+    finally
+      aGpu.MaxLinearBytes := most;
+      if batching then
+        aGpu.Vulkan.BatchAbort;
+      by.Free;
+      bx.Free;
+    end;
+  end;
+
 begin
   if not HasDevice then
     exit;
@@ -2049,6 +2119,68 @@ begin
           [FILES[f], cmp.Cosine, cf]);
         CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= 0.99),
           '% on the matrix units: %', [FILES[f], InferCompareText(cmp)]);
+        // B31 P2: the norms, SwiGLU and the merge of the key ranges write the
+        // inputs of the products in half floats too (FuseHalfInputs) - the
+        // same logits bit for bit as with tohalf.comp, every input written so
+        // used by the products instead of one conversion (mode 1); mode 2 the
+        // same kernels, their half floats unused (UseHalfInputsWritten false):
+        // the products convert the float output of those kernels, which must
+        // be the same too; key ranges of 64 keys, so that attnmerge.comp makes
+        // the input of the O projection
+        keys := vk.FlashCmSplitKeys;
+        fused := vk.FuseHalfInputs;
+        vk.FlashCmSplitKeys := 64;
+        try
+          for mode := 0 to 2 do
+          begin
+            vk.FuseHalfInputs := mode > 0;
+            gpu.UseHalfInputsWritten := mode < 2;
+            FreeAndNil(c2);
+            c2 := vk.NewContext;
+            SetLength(lf[mode], v);
+            FillCharFast(pointer(lf[mode])^, v * 4, $ff); // NaN until written
+            conv[mode] := gpu.CmHalfConversions;
+            fills[mode] := gpu.CmHalfFills;
+            merged[mode] := vk.FlashCmSplitRuns;
+            vk.Forward(c2, pointer(seq), length(seq), pointer(lf[mode]));
+            conv[mode] := gpu.CmHalfConversions - conv[mode];
+            fills[mode] := gpu.CmHalfFills - fills[mode];
+            merged[mode] := vk.FlashCmSplitRuns - merged[mode];
+          end;
+        finally
+          vk.FuseHalfInputs := fused;
+          gpu.UseHalfInputsWritten := true;
+          vk.FlashCmSplitKeys := keys;
+        end;
+        AddConsole('% prompt of 160: % conversions to half floats, % with the ' +
+          'inputs written in half floats (% inputs, % merged layers)',
+          [FILES[f], conv[0], conv[1], fills[1], merged[1]]);
+        CheckUtf8(CompareMem(pointer(lf[0]), pointer(lf[1]), v * 4),
+          '% the same logits with the inputs in half floats', [FILES[f]]);
+        CheckUtf8(CompareMem(pointer(lf[0]), pointer(lf[2]), v * 4),
+          '% the same logits from the float output of those kernels', [FILES[f]]);
+        if not gpu.UseCmHalf then
+          // no device memory for the scratch: the products convert their
+          // tiles, nothing to count
+          AddConsole('% no half floats once per input: no scratch', [FILES[f]])
+        else
+        begin
+          CheckUtf8((fills[0] = 0) and (fills[2] = 0) and (fills[1] > 0) and
+            (conv[1] + fills[1] = conv[0]) and (conv[2] = conv[0]),
+            '% conversions % -> % (% unused), inputs written % (% unused)',
+            [FILES[f], conv[0], conv[1], conv[2], fills[1], fills[2]]);
+          // flashcm.comp in ranges: the O projection's input from
+          // attnmerge.comp (every layer, as its input is in half floats then
+          // too)
+          if vk.HasFlashCm then
+            CheckUtf8((merged[1] = merged[0]) and (merged[1] > 0) and
+              (conv[1] = 1), '% merged % layers, % conversions left (the ' +
+              'first norm)', [FILES[f], merged[1], conv[1]]);
+          // the scratch only as the half floats of the x it was reserved for
+          // (Codex review): a registration for another buffer and a product
+          // writing the scratch raise
+          HalfScratchRefused(gpu, model);
+        end;
       end;
     finally
       c2.Free;
@@ -4595,6 +4727,239 @@ begin
     end;
   finally
     ref.Free;
+  end;
+end;
+
+procedure TTestInferVulkan.HalfWritingKernelsMatchPlain;
+type
+  TNormPush = record
+    Rows, Cols: cardinal;
+    Eps: single;
+  end;
+  TSwiGluPush = record
+    N: cardinal;
+    Alpha, Limit: single;
+  end;
+  TMergePush = record
+    Rows, Heads, HeadDim, Splits, HasSinks: cardinal;
+  end;
+const
+  NROWS: array[0..2] of PtrInt = (3, 1, 2);
+  NCOLS: array[0..2] of PtrInt = (1000, 5120, 2048);
+  GROUP_SIZES: array[0..2] of PtrInt = (128, 512, 1024);
+  MERGE_DIMS: array[0..1] of PtrInt = (128, 512);
+  MERGE_ROWS = 3;
+  MERGE_HEADS = 4;
+  MERGE_SPLITS = 5;
+var
+  toHalf, plain, xh: TInferVkPipeline;
+  g, k, n, i, j, d, stride: PtrInt;
+  x, t, w: TSingleDynArray;
+  b: array[0..7] of TInferVkBuffer;
+  np: TNormPush;
+  sp: TSwiGluPush;
+  mp: TMergePush;
+
+  function Up(const v: TSingleDynArray): TInferVkBuffer;
+  begin
+    result := TInferVkBuffer.Create(fVk, length(v) * 4, true);
+    try
+      fVk.Upload(result, 0, pointer(v), length(v) * 4);
+    except
+      result.Free;
+      raise;
+    end;
+  end;
+
+  procedure FreeBuffers;
+  var
+    f: PtrInt;
+  begin
+    for f := 0 to high(b) do
+      FreeAndNil(b[f]);
+  end;
+
+  // the aCount floats of aA and aB the same bit for bit; aH (if any) the half
+  // floats tohalf.comp makes of aA
+  procedure Same(aA, aB, aH: TInferVkBuffer; aCount: PtrInt; const aWhat: RawUtf8);
+  var
+    fa, fb: TSingleDynArray;
+    h1, h2: TCardinalDynArray;
+    hc: TInferVkBuffer;
+    n8: cardinal;
+  begin
+    // tohalf.comp converts 8 values at a time
+    CheckUtf8(aCount mod 8 = 0, '%: % values', [aWhat, aCount]);
+    SetLength(fa, aCount);
+    SetLength(fb, aCount);
+    fVk.Download(aA, 0, pointer(fa), aCount * 4);
+    fVk.Download(aB, 0, pointer(fb), aCount * 4);
+    CheckUtf8(CompareMem(pointer(fa), pointer(fb), aCount * 4), '%: the floats',
+      [aWhat]);
+    if aH = nil then
+      exit;
+    hc := TInferVkBuffer.Create(fVk, aCount * 2, true);
+    try
+      n8 := aCount div 8;
+      fVk.Run(toHalf, [aA, hc], @n8, (n8 + 255) div 256);
+      SetLength(h1, aCount div 2);
+      SetLength(h2, aCount div 2);
+      fVk.Download(hc, 0, pointer(h1), aCount * 2);
+      fVk.Download(aH, 0, pointer(h2), aCount * 2);
+      CheckUtf8(CompareMem(pointer(h1), pointer(h2), aCount * 2),
+        '%: the half floats', [aWhat]);
+    finally
+      hc.Free;
+    end;
+  end;
+
+begin
+  // the -DXHALF builds need shaderFloat16: TQwen3Vulkan makes them with CoopMat;
+  // tohalf.comp work groups of 256 (as TInferVulkanBackend checks)
+  if not HasDevice or not fVk.CoopMat or (fVk.MaxInvocations < 256) or
+     (fVk.MaxGroupSizeX < 256) then
+    exit;
+  FillChar(b, SizeOf(b), 0);
+  plain := nil;
+  xh := nil;
+  toHalf := TInferVkPipeline.Create(fVk, @SPV_TOHALF, length(SPV_TOHALF), 2, 4);
+  try
+    // addnorm.comp: x += t, y = norm(x), y in half floats too
+    for g := 0 to high(GROUP_SIZES) do
+    begin
+      if (fVk.MaxInvocations < cardinal(GROUP_SIZES[g])) or
+         (fVk.MaxGroupSizeX < cardinal(GROUP_SIZES[g])) then
+        continue;
+      try
+        case g of
+          0:
+            begin
+              plain := TInferVkPipeline.Create(fVk, @SPV_ADDNORM,
+                length(SPV_ADDNORM), 4, SizeOf(TNormPush));
+              xh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM_XH,
+                length(SPV_ADDNORM_XH), 5, SizeOf(TNormPush));
+            end;
+          1:
+            begin
+              plain := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512,
+                length(SPV_ADDNORM512), 4, SizeOf(TNormPush));
+              xh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512_XH,
+                length(SPV_ADDNORM512_XH), 5, SizeOf(TNormPush));
+            end;
+        else
+          begin
+            plain := TInferVkPipeline.Create(fVk, @SPV_ADDNORM1024,
+              length(SPV_ADDNORM1024), 4, SizeOf(TNormPush));
+            xh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM1024_XH,
+              length(SPV_ADDNORM1024_XH), 5, SizeOf(TNormPush));
+          end;
+        end;
+        for k := 0 to high(NROWS) do
+        begin
+          n := NROWS[k] * NCOLS[k];
+          Fill(x, n, 71 + k, 3);
+          Fill(t, n, 72 + k, 3);
+          Fill(w, NCOLS[k], 73 + k, 1);
+          np.Rows := NROWS[k];
+          np.Cols := NCOLS[k];
+          np.Eps := 1e-6;
+          try
+            b[0] := Up(x);
+            b[1] := Up(x);
+            b[2] := Up(t);
+            b[3] := Up(w);
+            b[4] := TInferVkBuffer.Create(fVk, n * 4, true);
+            b[5] := TInferVkBuffer.Create(fVk, n * 4, true);
+            b[6] := TInferVkBuffer.Create(fVk, n * 2, true);
+            fVk.Run(plain, [b[0], b[2], b[3], b[4]], @np, NROWS[k]);
+            fVk.Run(xh, [b[1], b[2], b[3], b[5], b[6]], @np, NROWS[k]);
+            Same(b[0], b[1], nil, n, FormatUtf8('addnorm % x % in groups of %: ' +
+              'the residual', [NROWS[k], NCOLS[k], GROUP_SIZES[g]]));
+            Same(b[4], b[5], b[6], n, FormatUtf8('addnorm % x % in groups of %',
+              [NROWS[k], NCOLS[k], GROUP_SIZES[g]]));
+          finally
+            FreeBuffers;
+          end;
+        end;
+      finally
+        FreeAndNil(xh);
+        FreeAndNil(plain);
+      end;
+    end;
+    // swiglu.comp, plain and clamped (gpt-oss): two values per invocation
+    try
+      plain := TInferVkPipeline.Create(fVk, @SPV_SWIGLU, length(SPV_SWIGLU), 2,
+        SizeOf(TSwiGluPush));
+      xh := TInferVkPipeline.Create(fVk, @SPV_SWIGLU_XH, length(SPV_SWIGLU_XH), 3,
+        SizeOf(TSwiGluPush));
+      for k := 0 to 1 do
+      begin
+        n := 3000;
+        Fill(x, n, 81 + k, 9);
+        Fill(t, n, 82 + k, 9);
+        sp.N := n;
+        sp.Alpha := 1.702;
+        sp.Limit := 7 * k; // 0: plain
+        try
+          b[0] := Up(x);
+          b[1] := Up(x);
+          b[2] := Up(t);
+          b[3] := TInferVkBuffer.Create(fVk, n * 2, true);
+          fVk.Run(plain, [b[0], b[2]], @sp, (n + 127) div 128);
+          fVk.Run(xh, [b[1], b[2], b[3]], @sp, (n div 2 + 127) div 128);
+          Same(b[0], b[1], b[3], n, FormatUtf8('swiglu % limit %', [n, sp.Limit]));
+        finally
+          FreeBuffers;
+        end;
+      end;
+    finally
+      FreeAndNil(xh);
+      FreeAndNil(plain);
+    end;
+    // attnmerge.comp: the key ranges of rows x heads, with and without sinks
+    try
+      plain := TInferVkPipeline.Create(fVk, @SPV_ATTNMERGE, length(SPV_ATTNMERGE),
+        3, SizeOf(TMergePush));
+      xh := TInferVkPipeline.Create(fVk, @SPV_ATTNMERGE_XH,
+        length(SPV_ATTNMERGE_XH), 4, SizeOf(TMergePush));
+      for k := 0 to 3 do
+      begin
+        d := MERGE_DIMS[k shr 1];
+        stride := d + 2;
+        // per range: d weighted values, the maximum, the sum (positive)
+        Fill(x, MERGE_HEADS * MERGE_ROWS * MERGE_SPLITS * stride, 91 + k, 3);
+        for i := 0 to MERGE_HEADS * MERGE_ROWS * MERGE_SPLITS - 1 do
+        begin
+          j := i * stride + d + 1;
+          x[j] := abs(x[j]) + 0.5;
+        end;
+        Fill(t, MERGE_HEADS, 92 + k, 1);
+        mp.Rows := MERGE_ROWS;
+        mp.Heads := MERGE_HEADS;
+        mp.HeadDim := d;
+        mp.Splits := MERGE_SPLITS;
+        mp.HasSinks := k and 1;
+        n := MERGE_ROWS * MERGE_HEADS * d;
+        try
+          b[0] := Up(x);
+          b[1] := Up(t);
+          b[2] := TInferVkBuffer.Create(fVk, n * 4, true);
+          b[3] := TInferVkBuffer.Create(fVk, n * 4, true);
+          b[4] := TInferVkBuffer.Create(fVk, n * 2, true);
+          fVk.Run(plain, [b[0], b[2], b[1]], @mp, MERGE_HEADS, MERGE_ROWS);
+          fVk.Run(xh, [b[0], b[3], b[1], b[4]], @mp, MERGE_HEADS, MERGE_ROWS);
+          Same(b[2], b[3], b[4], n, FormatUtf8('attnmerge heads of % sinks %',
+            [d, mp.HasSinks]));
+        finally
+          FreeBuffers;
+        end;
+      end;
+    finally
+      FreeAndNil(xh);
+      FreeAndNil(plain);
+    end;
+  finally
+    toHalf.Free;
   end;
 end;
 

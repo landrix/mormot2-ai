@@ -98,6 +98,20 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **The kernels that make the inputs of the products on the matrix units write them in
+  half floats too** (backlog B31, slice P2): `addnorm.comp` (the norms before the attention
+  and the feed-forward block), `swiglu.comp` and `attnmerge.comp` (the merge of the key
+  ranges, the input of the O projection) have `-DXHALF` builds that also store their
+  output into the scratch of `tohalf.comp`, the same conversion - so `tohalf.comp` no
+  longer runs for these inputs. `TInferVulkanBackend.HalfInputOf(x, ...)` gives the scratch
+  where the next products on x will read half floats, `HalfInputWritten` tells them it holds x,
+  `CmHalfFills` counts these inputs; `TQwen3Vulkan.FuseHalfInputs` (on with the matrix
+  units), `LAI_FUSE_HALF=0` in `llm-bench`. Qwen3-0.6B: 111 of 112 conversions of a prompt
+  replaced (left: the norm before layer 0), logits the same bit for bit. RTX 5090,
+  Qwen3-0.6B Q8_0: pp512 51,850 -> 53,770, pp1024 61,060 -> 62,870, pp2048 56,220 -> 57,850,
+  pp4096 48,370 -> 49,520 tokens/s (llama.cpp b12977: 52,000 / 49,200 / 51,500 / 50,400);
+  GPU time of pp512 8.73 -> 8.30 ms.
+
 - **Activations once in half floats for the products on the matrix units** (backlog B31,
   slice P2): the new `tools/vk/tohalf.comp` converts an input once into a scratch of 32
   MiB, and `gemm8.comp -DCOOPMAT -DXHALF` reads it - instead of every work group converting

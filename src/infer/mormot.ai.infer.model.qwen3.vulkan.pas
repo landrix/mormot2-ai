@@ -201,6 +201,11 @@ type
     fFlashCm16: TInferVkPipeline;
     fFlashCmRuns, fFlashCmSplitRuns: Int64;
     fUseFlashCm: boolean;
+    // addnorm.comp, swiglu.comp, attnmerge.comp -DXHALF (B31 P2): their
+    // output in half floats too, for the next products on the matrix units
+    // (TInferVulkanBackend.HalfInputOf) - with CoopMat only (shaderFloat16)
+    fAddNormXh, fSwiGluXh, fMergeXh: TInferVkPipeline;
+    fFuseHalf: boolean;
     fUseFlash, fKvF16, fUseDecode: boolean;
     fDecodeKeys: integer;
     fEpoch: integer; // the backend's WeightEpoch of the uploaded weights
@@ -224,6 +229,16 @@ type
     procedure RecordGlu(aGate, aUp: TInferVkBuffer; aCount: PtrInt);
     /// the dense feed-forward block of layer aLayer: fDevH in, fDevTmp out
     procedure RecordDense(aCtx: TQwen3VkContext; aLayer, aRows: PtrInt);
+    // the buffer for the half floats of x, the input of products of aRows x
+    // aIn on weights of aType, written by the kernel that makes x (nil: the
+    // plain kernel)
+    function HalfOut(aX: TInferVkBuffer; aRows, aIn: PtrInt;
+      aType: TInferDType): TInferVkBuffer;
+    // the residual and the next norm (addnorm.comp): aX += aT, aY = norm(aX)
+    // - aRows of aCols; in half floats too where aFuse and the products on
+    // aY, on weights of aNextType, take them
+    procedure RecordAddNorm(aX, aT, aWeight, aY: TInferVkBuffer; aRows, aCols: PtrInt;
+      aFuse: boolean; aNextType: TInferDType);
     /// Gemma 4 E2B / E4B: the per-layer inputs of every layer from fDevX (the
     // scaled embeddings) and the table rows in fDevPle, into fDevPle
     procedure RecordPerLayerInputs(aCtx: TQwen3VkContext; aRows: PtrInt);
@@ -364,6 +379,15 @@ type
       read fUseFlashCm write fUseFlashCm;
     /// true when the device runs flashcm.comp (UseFlashCm can take it)
     function HasFlashCm: boolean;
+    /// the kernels that make the inputs of the products on the matrix units
+    // (the norms before the attention and the feed-forward block, SwiGLU, the
+    // merge of the key ranges) write them in half floats too, so that
+    // tohalf.comp does not convert them (backlog B31 P2) - the same values;
+    // on by default where the device has the matrix units (CoopMat), used
+    // where the backend reads half floats (TInferVulkanBackend.UseCmHalf,
+    // HalfInputOf); false: for comparisons
+    property FuseHalfInputs: boolean
+      read fFuseHalf write fFuseHalf;
     /// the layers recorded through flashcm.comp so far (for the tests)
     property FlashCmRuns: Int64
       read fFlashCmRuns;
@@ -1001,6 +1025,30 @@ begin
   fQkRope.Name := 'qkrope';
   fQkRope16.Name := 'qkrope';
   fAddNorm.Name := 'addnorm';
+  // the same kernels writing their output in half floats too: float16_t,
+  // which the device has with the matrix units
+  if fVk.CoopMat then
+  begin
+    case wide of
+      1024:
+        fAddNormXh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM1024_XH,
+          length(SPV_ADDNORM1024_XH), 5, SizeOf(TNormPush));
+      512:
+        fAddNormXh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512_XH,
+          length(SPV_ADDNORM512_XH), 5, SizeOf(TNormPush));
+    else
+      fAddNormXh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM_XH,
+        length(SPV_ADDNORM_XH), 5, SizeOf(TNormPush));
+    end;
+    fAddNormXh.Name := 'addnorm';
+    fSwiGluXh := TInferVkPipeline.Create(fVk, @SPV_SWIGLU_XH, length(SPV_SWIGLU_XH),
+      3, SizeOf(TSwiGluPush));
+    fSwiGluXh.Name := 'swiglu';
+    fMergeXh := TInferVkPipeline.Create(fVk, @SPV_ATTNMERGE_XH,
+      length(SPV_ATTNMERGE_XH), 4, SizeOf(TMergePush));
+    fMergeXh.Name := 'attnmerge';
+    fFuseHalf := true;
+  end;
   fAttention512 := TInferVkPipeline.Create(fVk, @SPV_ATTENTION512,
     length(SPV_ATTENTION512), 6, SizeOf(TAttentionPush));
   fAttention512_16 := TInferVkPipeline.Create(fVk, @SPV_ATTENTION512_F16,
@@ -1089,6 +1137,9 @@ begin
   fScatter.Free;
   fGather.Free;
   fFill0.Free;
+  fMergeXh.Free;
+  fSwiGluXh.Free;
+  fAddNormXh.Free;
   fAddNorm.Free;
   fQkRope16.Free;
   fQkRope.Free;
@@ -2131,6 +2182,8 @@ procedure TQwen3Vulkan.RecordDense(aCtx: TQwen3VkContext; aLayer, aRows: PtrInt)
 var
   ly: ^TQwen3Layer;
   h, f: PtrInt;
+  hx: TInferVkBuffer;
+  push: TSwiGluPush;
 begin
   ly := @fModel.Layers[aLayer];
   h := fModel.Config.Hidden;
@@ -2139,8 +2192,53 @@ begin
   // barriers), the activation, down
   fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.Gate, f, aCtx.fDevGate, false);
   fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.Up, f, aCtx.fDevUp);
-  RecordGlu(aCtx.fDevGate, aCtx.fDevUp, aRows * f);
+  // SwiGLU in half floats too where down takes them (two values per
+  // invocation)
+  hx := nil;
+  if fModel.Config.Activation <> daGeluTanh then
+    hx := HalfOut(aCtx.fDevGate, aRows, f, ly^.Down.DType);
+  if hx <> nil then
+  begin
+    push.N := aRows * f;
+    push.Alpha := fModel.Config.SwiGluAlpha;
+    push.Limit := fModel.Config.SwiGluLimit;
+    fVk.BatchDispatch(fSwiGluXh, [aCtx.fDevGate, aCtx.fDevUp, hx], @push,
+      (aRows * f div 2 + 127) div 128);
+    fBackend.HalfInputWritten(aCtx.fDevGate, aRows, f);
+  end
+  else
+    RecordGlu(aCtx.fDevGate, aCtx.fDevUp, aRows * f);
   fBackend.RecordLinear(aCtx.fDevGate, aRows, f, ly^.Down, h, aCtx.fDevTmp);
+end;
+
+function TQwen3Vulkan.HalfOut(aX: TInferVkBuffer; aRows, aIn: PtrInt;
+  aType: TInferDType): TInferVkBuffer;
+begin
+  result := nil;
+  // fAddNormXh: the three -DXHALF builds are made together, with CoopMat
+  if fFuseHalf and (fAddNormXh <> nil) then
+    result := fBackend.HalfInputOf(aX, aRows, aIn, aType);
+end;
+
+procedure TQwen3Vulkan.RecordAddNorm(aX, aT, aWeight, aY: TInferVkBuffer;
+  aRows, aCols: PtrInt; aFuse: boolean; aNextType: TInferDType);
+var
+  push: TNormPush;
+  hx: TInferVkBuffer;
+begin
+  push.Rows := aRows;
+  push.Cols := aCols;
+  push.Eps := fModel.Config.RmsEps;
+  hx := nil;
+  if aFuse then
+    hx := HalfOut(aY, aRows, aCols, aNextType);
+  if hx <> nil then
+  begin
+    fVk.BatchDispatch(fAddNormXh, [aX, aT, aWeight, aY, hx], @push, aRows);
+    fBackend.HalfInputWritten(aY, aRows, aCols);
+  end
+  else
+    fVk.BatchDispatch(fAddNorm, [aX, aT, aWeight, aY], @push, aRows);
 end;
 
 procedure TQwen3Vulkan.RecordPerLayerInputs(aCtx: TQwen3VkContext; aRows: PtrInt);
@@ -2207,9 +2305,9 @@ var
   ly: ^TQwen3Layer;
   p: PSingleArray;
   qk: TQkRopePush;
-  norm: TNormPush;
   att: TAttentionPush;
   merge: TMergePush;
+  hx: TInferVkBuffer;
   split: TSplitGatePush;
   sc: TScalePush;
   sinks: TInferVkBuffer;
@@ -2345,9 +2443,6 @@ begin
     qk.Eps := c.RmsEps;
     qk.VNorm := ord(c.ValueNorm);
     split.N := n * c.Heads;
-    norm.Rows := n;
-    norm.Cols := h;
-    norm.Eps := c.RmsEps;
     att.Rows := n;
     att.Heads := c.Heads;
     att.Past := past;
@@ -2392,7 +2487,6 @@ begin
         qk.Rows := 1;
         qk.Past := at;
         split.N := c.Heads;
-        norm.Rows := 1;
         att.Rows := 1;
         att.Past := at;
         merge.Rows := 1;
@@ -2525,7 +2619,21 @@ begin
           aCtx.fDevValues[src], aCtx.fDevAttn, part, sinks], @att, c.Heads div PtrInt(att.HeadBlock),
           (m + PtrInt(att.RowBlock) - 1) div PtrInt(att.RowBlock), att.Splits);
         if att.Splits > 1 then
-          fVk.BatchDispatch(fMerge, [part, aCtx.fDevAttn, sinks], @merge, c.Heads, m);
+        begin
+          // the merge in half floats too where the O projection takes them
+          // (two values of a head per pair: an even head width)
+          hx := nil;
+          if not c.Spec[l].OutputGate and (hd and 1 = 0) then
+            hx := HalfOut(aCtx.fDevAttn, m, qw, ly^.O.DType);
+          if hx <> nil then
+          begin
+            fVk.BatchDispatch(fMergeXh, [part, aCtx.fDevAttn, sinks, hx], @merge,
+              c.Heads, m);
+            fBackend.HalfInputWritten(aCtx.fDevAttn, m, qw);
+          end
+          else
+            fVk.BatchDispatch(fMerge, [part, aCtx.fDevAttn, sinks], @merge, c.Heads, m);
+        end;
         if c.Spec[l].OutputGate then
           RecordElementwise(fGateMul, [aCtx.fDevAttn, aCtx.fDevGateQ], m * qw);
         fBackend.RecordLinear(aCtx.fDevAttn, m, qw, ly^.O, h, aCtx.fDevTmp, true, nil,
@@ -2535,8 +2643,8 @@ begin
           RecordNorm(aCtx.fDevTmp, m, h, ly^.AttnNorm, aCtx.fDevTmp);
       end;
       // residual and the feed-forward pre-norm, then the block
-      fVk.BatchDispatch(fAddNorm, [aCtx.fDevX, aCtx.fDevTmp, Vector(ly^.PostNorm, h),
-        aCtx.fDevH], @norm, m);
+      RecordAddNorm(aCtx.fDevX, aCtx.fDevTmp, Vector(ly^.PostNorm, h), aCtx.fDevH,
+        m, h, c.Spec[l].Ffn = dfDense, ly^.Gate.DType);
       case c.Spec[l].Ffn of
         dfMoe:
           if device then
@@ -2582,8 +2690,9 @@ begin
       // the per-layer input in, then scales the whole state by the layer
       // scalar in between
       if (l < c.Layers - 1) and (ly^.Scalar = nil) and (w = 0) then
-        fVk.BatchDispatch(fAddNorm, [aCtx.fDevX, aCtx.fDevTmp,
-          Vector(fModel.Layers[l + 1].InputNorm, h), aCtx.fDevH], @norm, m)
+        RecordAddNorm(aCtx.fDevX, aCtx.fDevTmp,
+          Vector(fModel.Layers[l + 1].InputNorm, h), aCtx.fDevH, m, h,
+          c.Spec[l + 1].Mixer = dmAttention, fModel.Layers[l + 1].Q.DType)
       else
       begin
         RecordElementwise(fAdd, [aCtx.fDevX, aCtx.fDevTmp, aCtx.fDevX], m * h);

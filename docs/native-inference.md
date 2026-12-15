@@ -5782,6 +5782,58 @@ barrier would otherwise hide a missing one after `splitsum.comp` (Codex review),
 Q8_0 case of `Gemma4MatchesCpu` loads in batches of 53 sets without it, so that the last
 expert still ends 4 sets before the rest of the layer.
 
+**B31 P2, step 6: the half floats from the kernels that make the activations
+(2026-12-15).** After step 5, `tohalf.comp` still ran once per input: 112 dispatches at pp512, 0.40 ms
+in all, each with a barrier. The kernels that make those inputs now write them in
+half floats too, into the same scratch and with the same conversion (`packFloat2x16` of
+`float16_t` pairs): `addnorm.comp` (the norm before the attention, from the residual of
+the previous layer, and the norm before the feed-forward block), `swiglu.comp` (the input of
+down, two values per invocation) and `attnmerge.comp` (the merged key ranges, the input of
+the O projection). Each has a `-DXHALF` build, created only with `CoopMat` (it needs
+`shaderFloat16`); its float output is the same as before, and the plain builds are
+unchanged. In the norms and the merge, neighbouring values belong to neighbouring
+invocations: the even one packs the pair, its neighbour's value passed through shared
+memory, so each value is computed as before.
+
+`TInferVulkanBackend.HalfInputOf(x, rows, inputs, weight type)` returns the scratch where
+the next products on x would read half floats (the conditions of `LinearShape` and of the
+scratch) and nil otherwise; it records a barrier where the last dispatch had none, forgets
+what the scratch held and notes x and `BatchOps`. The kernel is then the next dispatch, and
+right after it `HalfInputWritten(x, rows, inputs)` keys the scratch to x as a conversion
+would - only if that dispatch was the one operation since, else the products convert x
+again; the products read the scratch while nothing else is recorded. A call for another
+buffer, other rows or inputs than the last `HalfInputOf`, or without one, raises (a later
+reservation for another x may already have overwritten the scratch), and so does a product
+(also of the experts) with the scratch as one of its buffers or as y of a matrix in parts.
+A missed call costs a conversion; the one promise left to the caller is that the dispatch
+between the two calls is the `-DXHALF` kernel writing x. `TQwen3Vulkan.FuseHalfInputs` (on
+with `CoopMat`) uses it for these three kernels in every model it runs where the next
+product takes half floats; the norm before layer 0 (`rmsnorm.comp`), GeGLU (Gemma), a merge
+before an output gate and the norms of the other blocks keep `tohalf.comp`.
+
+RTX 5090, Qwen3-0.6B Q8_0, `LAI_FUSE_HALF=0` / `1` (tokens/s, two runs each, alternating):
+
+| | pp512 | pp1024 | pp2048 | pp4096 |
+|---|---|---|---|---|
+| converted by `tohalf.comp` | 51,850 | 61,060 | 56,220 | 48,370 |
+| written by the kernels | 53,770 | 62,870 | 57,850 | 49,520 |
+| llama.cpp b12977 | 52,000 | 49,200 | 51,500 | 50,400 |
+
+GPU time of pp512 8.73 -> 8.30 ms (`tohalf.comp` 0.40 ms in 112 dispatches -> 0.002 ms in
+one; `swiglu.comp` 0.23 -> 0.17 ms with two values per invocation).
+
+The `Qwen3GgufMatchesCpu` prompt of 160 rows (Q4_K_M, Q8_0, Q5_1, key ranges of 64 so that
+`attnmerge.comp` runs in every layer) gives the same logits bit for bit with and without,
+with 112 conversions without and 1 conversion plus 111 written inputs with; and once more
+with the half floats written but unused (`UseHalfInputsWritten` false), so that the products
+convert the float output of the `-DXHALF` builds - also the same bit for bit. That run sees
+the float output only through its half floats; `HalfWritingKernelsMatchPlain` compares the
+floats of each `-DXHALF` build with its plain build directly (every group size of
+`addnorm.comp`, plain and clamped SwiGLU, heads of 128 and 512 with and without sinks), and
+its half floats with those `tohalf.comp` makes of them - the same bit for bit. Without
+`HalfInputWritten` after the norm, 56 conversions were left; with the two values of a pair
+swapped in `addnorm.comp`, the logits differed - both failed the test.
+
 **B31: subgroups of 32 required where the default width differs (PR #6 by flydev,
 2026-12-15).** The kernels on the matrix units are written for subgroups of 32. flydev's AMD RX
 9060 XT reports 64 by default, but 32 to 64 for a pipeline that requires its width

@@ -68,8 +68,12 @@ type
     fGemmCmHalf, fToHalf: TInferVkPipeline;
     fCmHalf, fCmHalfX: TInferVkBuffer;
     fCmHalfRows, fCmHalfIn: cardinal; // as in TLinearPush
-    fCmHalfOps, fCmHalfConversions, fCmHalfMaxBytes: Int64;
-    fUseCmHalf: boolean;
+    fCmHalfOps, fCmHalfConversions, fCmHalfMaxBytes, fCmHalfFills: Int64;
+    fUseCmHalf, fUseHalfWritten: boolean;
+    // HalfInputOf: the BatchOps then, and the input it gave fCmHalf for
+    fCmHalfPendingOps: Int64;
+    fCmHalfPendingX: TInferVkBuffer;
+    fCmHalfPendingRows, fCmHalfPendingIn: PtrInt;
     // linear8.comp for the experts chosen on the device (-DIDS), both builds
     fLinear8Ids, fLinear8IdsSg: TInferVkPipeline;
     // matvec8.comp with 1 or 2 features per 32 invocations, per LINEAR_DTYPE
@@ -100,6 +104,9 @@ type
     // allow it, else linear.comp - the subgroup builds when UseSubgroups
     function LinearShape(aType: TInferDType; aIn, aRows, aOut: PtrInt;
       out aX, aY: cardinal): TInferVkPipeline;
+    // fCmHalf for aBytes of an input in half floats, made on first use:
+    // false where UseCmHalf is off or the input does not fit
+    function CmHalfReady(aBytes: Int64): boolean;
     // split-K of gemm8.comp -DCOOPMAT: how many input ranges for aGroups work
     // groups (1: none), and the inputs of each in aK
     function CmSplits(aIn, aRows, aOut: PtrInt; aGroups: Int64;
@@ -158,6 +165,28 @@ type
       const w: TInferWeight; aOut: PtrInt; y: TInferVkBuffer;
       aBarrier: boolean = true; aTemp: TInferVkBuffer = nil;
       aBias: PSingleArray = nil);
+    /// the buffer in which the kernel that makes aX - the input of the next
+    // products of aRows x aIn on weights of aType - may write aX in half floats
+    // too (UseCmHalf, backlog B31 P2): then those products read them and
+    // tohalf.comp does not run; nil where they would not read half floats
+    // (no matrix units, too few rows, a weight type outside COOPMAT_TYPES, too
+    // large) - that kernel then makes aX alone
+    // - the checks are those of the input and the weight type; a product of
+    // more outputs than gemm8.comp -DCOOPMAT takes, or another type among the
+    // products on x, reads x in floats (the half floats are then not used)
+    // - records a barrier first where the last dispatch had none (a product
+    // may still read the buffer), and forgets what it held: then record that
+    // kernel as the next dispatch, writing all aRows * aIn values as
+    // tohalf.comp would (packFloat2x16 of float16_t pairs, 8 per uvec4), and
+    // call HalfInputWritten(aX, aRows, aIn) right after it
+    function HalfInputOf(aX: TInferVkBuffer; aRows, aIn: PtrInt;
+      aType: TInferDType): TInferVkBuffer;
+    /// the dispatch recorded right after HalfInputOf wrote x in half floats:
+    // the next products of aRows x aIn on x read them while nothing else is
+    // recorded - only if that dispatch was the one operation in between (else
+    // the products convert x again); raises for another buffer, rows or inputs
+    // than the last HalfInputOf was given, or without it
+    procedure HalfInputWritten(aX: TInferVkBuffer; aRows, aIn: PtrInt);
     /// record y = x * w^T (no bias) as RecordLinear, the aOut x aIn weights of
     // aType at byte aOffset of aWeight (e.g. one expert of a buffer which holds
     // every expert of a layer): aOffset a multiple of the device's
@@ -254,6 +283,15 @@ type
     property UseCmHalf: boolean read fUseCmHalf write fUseCmHalf;
     /// how many inputs tohalf.comp converted - for tests
     property CmHalfConversions: Int64 read fCmHalfConversions;
+    /// how many inputs the kernels that make them wrote in half floats too,
+    // registered for the products (HalfInputWritten) - whether a product then
+    // reads them is not counted (a later NeedRoom submit drops them) - for
+    // tests
+    property CmHalfFills: Int64 read fCmHalfFills;
+    /// false: the half floats a kernel wrote (HalfInputWritten) are not used,
+    // the products convert its float output again - for tests of that output
+    // (true by default)
+    property UseHalfInputsWritten: boolean read fUseHalfWritten write fUseHalfWritten;
     /// the bytes of an input in half floats at most (UseCmHalf): 32 MiB by
     // default, the size of the buffer - lower for tests of the inputs that
     // stay in floats
@@ -427,6 +465,7 @@ begin
   fCmSplitGroups := GEMM_CM_SPLIT_GROUPS;
   fCmSplitMinK := GEMM_CM_SPLIT_MIN_K;
   fCmHalfMaxBytes := GEMM_CM_HALF_BYTES;
+  fUseHalfWritten := true;
   if (fVk.ApiVersion >= VK_API_VERSION_1_1) and
      (fVk.SubgroupStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
      (fVk.SubgroupOperations and (VK_SUBGROUP_FEATURE_BASIC_BIT or
@@ -728,6 +767,10 @@ begin
   if (aTemp = x) or (y = x) or (aTemp = y) then
     raise EInferVulkan.CreateUtf8('%.RecordLinear: x, y and aTemp of a matrix ' +
       'in parts must differ', [self]);
+  // the row copies would overwrite the half floats the next part reads
+  if (fCmHalf <> nil) and (y = fCmHalf) then
+    raise EInferVulkan.CreateUtf8('%.RecordLinear: y is the half input scratch',
+      [self]);
   if (aTemp = nil) or (aTemp.Size < Int64(aRows) * part * 4) then
     raise EInferVulkan.CreateUtf8('%.RecordLinear: % % x % in parts of % ' +
       'needs a buffer of % x % floats', [self, INFER_DTYPE_NAME[w.DType], aOut,
@@ -796,6 +839,85 @@ begin
   aK := k;
 end;
 
+function TInferVulkanBackend.CmHalfReady(aBytes: Int64): boolean;
+begin
+  result := false;
+  if not fUseCmHalf or (fGemmCmHalf = nil) or (aBytes > GEMM_CM_HALF_BYTES) or
+     (aBytes > fCmHalfMaxBytes) or
+     (GEMM_CM_HALF_BYTES > fVk.MaxStorageRange) then // fCmHalf is bound whole
+    exit;
+  if fCmHalf = nil then
+    try
+      fCmHalf := TInferVkBuffer.Create(fVk, GEMM_CM_HALF_BYTES, true);
+    except
+      on EInferVulkan do
+      begin
+        // no device memory left: the products convert their tiles from now on
+        fUseCmHalf := false;
+        exit;
+      end;
+    end;
+  result := true;
+end;
+
+function TInferVulkanBackend.HalfInputOf(aX: TInferVkBuffer; aRows, aIn: PtrInt;
+  aType: TInferDType): TInferVkBuffer;
+begin
+  result := nil;
+  // nothing pending until this call succeeds: a HalfInputWritten without it
+  // raises - also one for the x of an earlier reservation, whose halves the
+  // kernel recorded since may have overwritten
+  fCmHalfPendingX := nil;
+  fCmHalfPendingRows := 0;
+  fCmHalfPendingIn := 0;
+  // the products on x would take fGemmCm (LinearShape) and read fCmHalf
+  // (RecordProduct)
+  if (aX = nil) or (aX = fCmHalf) or fPlainLinear or not fUseGemm or not fUseCoopMat or (fGemmCm = nil) or
+     not (aType in COOPMAT_TYPES) or (aRows < GEMM_ROWS) or (aRows > 65535) or
+     (aIn < GEMM_CM_K) or (aIn mod GEMM_CM_K <> 0) or
+     (aIn mod INFER_DTYPE_BLOCK[aType] <> 0) or
+     not CmHalfReady(Int64(aRows) * aIn * 2) then
+    exit;
+  // a product recorded without a barrier may still read fCmHalf; from now on
+  // it holds no input until HalfInputWritten
+  fVk.BatchBarrier;
+  fCmHalfX := nil;
+  fCmHalfPendingOps := fVk.BatchOps;
+  fCmHalfPendingX := aX;
+  fCmHalfPendingRows := aRows;
+  fCmHalfPendingIn := aIn;
+  result := fCmHalf;
+end;
+
+procedure TInferVulkanBackend.HalfInputWritten(aX: TInferVkBuffer; aRows, aIn: PtrInt);
+var
+  pending: boolean;
+  rows, ins: PtrInt;
+begin
+  pending := (aX <> nil) and (aX = fCmHalfPendingX) and
+    (aRows = fCmHalfPendingRows) and (aIn = fCmHalfPendingIn) and (aRows >= 1) and
+    (aIn >= 1);
+  rows := fCmHalfPendingRows;
+  ins := fCmHalfPendingIn;
+  // one call per reservation, also when it raises
+  fCmHalfPendingX := nil;
+  fCmHalfPendingRows := 0;
+  fCmHalfPendingIn := 0;
+  if not pending then
+    raise EInferVulkan.CreateUtf8('%.HalfInputWritten: % rows of % after ' +
+      'HalfInputOf(% rows of %) for another or no buffer', [self, aRows, aIn,
+      rows, ins]);
+  // the writing kernel the one operation since HalfInputOf: anything else
+  // might have written x after it
+  if not fUseHalfWritten or (fVk.BatchOps <> fCmHalfPendingOps + 1) then
+    exit;
+  fCmHalfX := aX;
+  fCmHalfRows := cardinal(aRows);
+  fCmHalfIn := cardinal(aIn);
+  fCmHalfOps := fVk.BatchOps;
+  inc(fCmHalfFills);
+end;
+
 procedure TInferVulkanBackend.RecordProduct(pipe: TInferVkPipeline;
   const aBuffers: array of TInferVkBuffer; aOffset, aBytes: Int64;
   var aPush; gx, gy: cardinal; aBarrier, aSplit: boolean);
@@ -814,43 +936,37 @@ begin
   // y = x would also leave fCmHalf holding the old x as if it were current
   if aBuffers[3] = aBuffers[1] then
     raise EInferVulkan.CreateUtf8('%.RecordProduct: y is x', [self]);
+  // fCmHalf (HalfInputOf gives it out) only as the half floats of x: a product
+  // writing it would leave its key on the old x (Codex review)
   for i := 0 to 3 do
+  begin
+    if (fCmHalf <> nil) and (aBuffers[i] = fCmHalf) then
+      raise EInferVulkan.CreateUtf8('%.RecordProduct: buffer % is the half ' +
+        'input scratch', [self, i]);
     b[i] := aBuffers[i];
+  end;
   // the activations in half floats: converted unless fCmHalf holds them and
   // nothing was recorded since (which could have written x)
   n := Int64(push.Rows) * push.InCount * 2;
-  if (pipe = fGemmCm) and fUseCmHalf and (fGemmCmHalf <> nil) and
-     (n <= GEMM_CM_HALF_BYTES) and (n <= fCmHalfMaxBytes) and
-     (GEMM_CM_HALF_BYTES <= fVk.MaxStorageRange) then // fCmHalf is bound whole
+  if (pipe = fGemmCm) and CmHalfReady(n) then
   begin
-    if fCmHalf = nil then
-      try
-        fCmHalf := TInferVkBuffer.Create(fVk, GEMM_CM_HALF_BYTES, true);
-      except
-        on EInferVulkan do
-          // no device memory left: the products convert their tiles from now on
-          fUseCmHalf := false;
-      end;
-    if fCmHalf <> nil then
+    if (fCmHalfX <> b[1]) or (fCmHalfRows <> push.Rows) or
+       (fCmHalfIn <> push.InCount) or (fCmHalfOps <> fVk.BatchOps) then
     begin
-      if (fCmHalfX <> b[1]) or (fCmHalfRows <> push.Rows) or
-         (fCmHalfIn <> push.InCount) or (fCmHalfOps <> fVk.BatchOps) then
-      begin
-        // a product recorded without a barrier may still read fCmHalf
-        fVk.BatchBarrier;
-        hp.N8 := cardinal(n shr 4);
-        groups := (hp.N8 + 255) shr 8;
-        if groups > 65535 then
-          groups := 65535; // tohalf.comp loops over the values
-        fVk.BatchDispatch(fToHalf, [b[1], fCmHalf], @hp, cardinal(groups), 1, 1, true);
-        inc(fCmHalfConversions);
-        fCmHalfX := b[1];
-        fCmHalfRows := push.Rows;
-        fCmHalfIn := push.InCount;
-      end;
-      pipe := fGemmCmHalf;
-      b[1] := fCmHalf;
+      // a product recorded without a barrier may still read fCmHalf
+      fVk.BatchBarrier;
+      hp.N8 := cardinal(n shr 4);
+      groups := (hp.N8 + 255) shr 8;
+      if groups > 65535 then
+        groups := 65535; // tohalf.comp loops over the values
+      fVk.BatchDispatch(fToHalf, [b[1], fCmHalf], @hp, cardinal(groups), 1, 1, true);
+      inc(fCmHalfConversions);
+      fCmHalfX := b[1];
+      fCmHalfRows := push.Rows;
+      fCmHalfIn := push.InCount;
     end;
+    pipe := fGemmCmHalf;
+    b[1] := fCmHalf;
   end;
   s := 1;
   if aSplit and ((pipe = fGemmCm) or (pipe = fGemmCmHalf)) then
@@ -970,6 +1086,12 @@ begin
      (aBase and 3 <> 0) or (aIds = nil) then
     raise EInferVulkan.CreateUtf8('%.RecordLinearIds: % slots of % % into %',
       [self, aSlots, aIn, INFER_DTYPE_NAME[aType], aOut]);
+  // fCmHalf only as the half floats of x, as in RecordProduct (Codex review):
+  // a product recorded without a barrier may still read it
+  if (fCmHalf <> nil) and ((aWeight = fCmHalf) or (x = fCmHalf) or
+     (aBias = fCmHalf) or (y = fCmHalf) or (aIds = fCmHalf)) then
+    raise EInferVulkan.CreateUtf8('%.RecordLinearIds: a buffer is the half ' +
+      'input scratch', [self]);
   push.Rows := 1;
   push.InCount := aIn;
   push.OutCount := aOut;

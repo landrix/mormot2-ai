@@ -7,7 +7,14 @@
 //   waits out the latency of its loads, LOCAL decides how many it does one
 //   after the other
 // - the four buffers never overlap (restrict): loads may pass the stores
+// - XHALF (backlog B31 P2): y in half floats too, into yh (binding 4) as
+//   tohalf.comp writes them (packFloat2x16 of float16_t pairs) - the input of
+//   the next products on the matrix units, which then need no conversion; y
+//   itself is the same (cols even; built only for devices with shaderFloat16)
 #version 450
+#ifdef XHALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 
 #ifndef LOCAL
 #define LOCAL 128
@@ -19,6 +26,9 @@ layout(std430, binding = 0) restrict buffer BufX { float x[]; };
 layout(std430, binding = 1) restrict readonly buffer BufT { float tt[]; };
 layout(std430, binding = 2) restrict readonly buffer BufW { float w[]; };
 layout(std430, binding = 3) restrict writeonly buffer BufY { float y[]; };
+#ifdef XHALF
+layout(std430, binding = 4) restrict writeonly buffer BufH { uint yh[]; };
+#endif
 
 layout(push_constant) uniform Push {
   uint rows, cols;
@@ -47,6 +57,27 @@ void main()
     barrier();
   }
   float inv = inversesqrt(partial[0] / float(p.cols) + p.eps);
+#ifdef XHALF
+  // each invocation its values as above; the even ones pack them with their
+  // neighbour's, passed through partial (the whole work group loops alike)
+  barrier(); // partial[0] read by all before it is refilled
+  for (uint c0 = 0u; c0 < p.cols; c0 += uint(LOCAL))
+  {
+    uint c = c0 + t;
+    float a = 0.0;
+    if (c < p.cols)
+    {
+      a = w[c] * (x[base + c] * inv);
+      y[base + c] = a;
+    }
+    partial[t] = a;
+    barrier();
+    if (((t & 1u) == 0u) && (c < p.cols))
+      yh[(base + c) >> 1] = packFloat2x16(f16vec2(a, partial[t + 1u]));
+    barrier();
+  }
+#else
   for (uint c = t; c < p.cols; c += uint(LOCAL))
     y[base + c] = w[c] * (x[base + c] * inv);
+#endif
 }

@@ -88,6 +88,18 @@ ARGS+=("SPV_GEMM8_CM=$TMP/gemm8_cm.spv")
 "$GLSLANG" -V --target-env vulkan1.1 -Os -DCOOPMAT -DXHALF ${CM_FLAGS:-} -o "$TMP/gemm8_cm_xh.spv" gemm8.comp > "$TMP/gemm8_cm_xh.log" || { cat "$TMP/gemm8_cm_xh.log"; exit 1; }
 "$GLSLANG" -V --target-env vulkan1.1 -Os -o "$TMP/tohalf.spv" tohalf.comp > "$TMP/tohalf.log" || { cat "$TMP/tohalf.log"; exit 1; }
 ARGS+=("SPV_GEMM8_CM_XH=$TMP/gemm8_cm_xh.spv" "SPV_TOHALF=$TMP/tohalf.spv")
+# the kernels that make the inputs of those products, writing them in half
+# floats too (B31 P2): float16_t, so SPIR-V 1.3 and shaderFloat16 as above
+for g in "" 512 1024; do
+  l=
+  [ -n "$g" ] && l=-DLOCAL=$g
+  "$GLSLANG" -V --target-env vulkan1.1 -Os -DXHALF $l -o "$TMP/addnorm${g}_xh.spv" addnorm.comp > "$TMP/addnorm${g}_xh.log" || { cat "$TMP/addnorm${g}_xh.log"; exit 1; }
+  ARGS+=("SPV_ADDNORM${g}_XH=$TMP/addnorm${g}_xh.spv")
+done
+for n in swiglu attnmerge; do
+  "$GLSLANG" -V --target-env vulkan1.1 -Os -DXHALF -o "$TMP/${n}_xh.spv" $n.comp > "$TMP/${n}_xh.log" || { cat "$TMP/${n}_xh.log"; exit 1; }
+  ARGS+=("SPV_$(echo "$n" | tr a-z A-Z)_XH=$TMP/${n}_xh.spv")
+done
 # flashcm.comp: the prefill attention on the matrix units (backlog B31 P2), a
 # half-float cache only; FA_FLAGS (e.g. '-DNSG=8 -DKT=64') tries other tiles -
 # with FLASH_CM_* of mormot.ai.infer.model.qwen3.vulkan.pas to match

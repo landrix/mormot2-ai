@@ -3,15 +3,56 @@
 // - limit > 0 (gpt-oss, slice D5d2): the clamped SwiGLU, (clamp(up, -limit,
 //   limit) + 1) * g * sigmoid(alpha * g) with g = min(gate, limit), clamped
 //   by comparison as the CPU (a NaN stays a NaN)
+// - XHALF (backlog B31 P2): two values per invocation, also into gh
+//   (binding 2) in half floats as tohalf.comp writes them (packFloat2x16 of
+//   float16_t pairs) - the input of the next products on the matrix units;
+//   g itself is the same (n even; built only for devices with shaderFloat16)
 #version 450
+#ifdef XHALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 
 layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) buffer BufG { float g[]; };
 layout(std430, binding = 1) readonly buffer BufU { float u[]; };
+#ifdef XHALF
+layout(std430, binding = 2) writeonly buffer BufH { uint gh[]; };
+#endif
 
 layout(push_constant) uniform Push { uint n; float alpha, limit; } p;
 
+#ifdef XHALF
+float act(uint i)
+{
+  float a = g[i];
+  if (p.limit > 0.0)
+  {
+    float b = u[i];
+    if (a > p.limit)
+      a = p.limit;
+    if (b > p.limit)
+      b = p.limit;
+    else if (b < -p.limit)
+      b = -p.limit;
+    float sg = 1.0 / (1.0 + exp(-(a * p.alpha)));
+    return (b + 1.0) * (a * sg);
+  }
+  return (a / (1.0 + exp(-a))) * u[i];
+}
+
+void main()
+{
+  uint i = 2u * gl_GlobalInvocationID.x;
+  if (i >= p.n)
+    return;
+  float a = act(i);
+  float b = act(i + 1u);
+  g[i] = a;
+  g[i + 1u] = b;
+  gh[i >> 1] = packFloat2x16(f16vec2(a, b));
+}
+#else
 void main()
 {
   uint i = gl_GlobalInvocationID.x;
@@ -33,3 +74,4 @@ void main()
   else
     g[i] = (a / (1.0 + exp(-a))) * u[i];
 }
+#endif

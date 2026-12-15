@@ -10,7 +10,14 @@
 //   CHUNK ranges at a time in shared memory, one exp per range instead of one
 //   per range and output dimension (backlog B22 2e, as tools/cuda/ops.cu)
 // - headDim up to 4 * 128 (512); shared memory 4.5 KB
+// - XHALF (backlog B31 P2): y in half floats too, into yh (binding 3) as
+//   tohalf.comp writes them (packFloat2x16 of float16_t pairs) - the input of
+//   the O projection on the matrix units; y itself is the same (headDim
+//   even; built only for devices with shaderFloat16)
 #version 450
+#ifdef XHALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 
 #define CHUNK 1024u
 
@@ -19,6 +26,9 @@ layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer BufP { float part[]; };
 layout(std430, binding = 1) writeonly buffer BufY { float y[]; };
 layout(std430, binding = 2) readonly buffer BufS { float sinks[]; };
+#ifdef XHALF
+layout(std430, binding = 3) writeonly buffer BufH { uint yh[]; };
+#endif
 
 layout(push_constant) uniform Push {
   uint rows, heads, headDim, splits;
@@ -83,10 +93,31 @@ void main()
     }
     barrier(); // ws is refilled by the next chunk
   }
+#ifdef XHALF
+  // each invocation its values as below; the even ones pack them with their
+  // neighbour's, passed through red (the whole work group loops alike)
+  barrier(); // red[0] (den) read by all before it is refilled
+  for (uint c = 0u; c < 4u; c++)
+  {
+    uint k = t + c * 128u;
+    float a = 0.0;
+    if (k < d)
+    {
+      a = acc[c] / den;
+      y[(r * p.heads + h) * d + k] = a;
+    }
+    red[t] = a;
+    barrier();
+    if (((t & 1u) == 0u) && (k < d))
+      yh[((r * p.heads + h) * d + k) >> 1] = packFloat2x16(f16vec2(a, red[t + 1u]));
+    barrier();
+  }
+#else
   for (uint c = 0u; c < 4u; c++)
   {
     uint k = t + c * 128u;
     if (k < d)
       y[(r * p.heads + h) * d + k] = acc[c] / den;
   }
+#endif
 }

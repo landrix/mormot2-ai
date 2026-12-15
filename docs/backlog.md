@@ -81,7 +81,7 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
 
 | Szenario | mormot2-ai | llama.cpp | Verhältnis |
 |---|---|---|---|
-| pp512 | 16.270 (23.700 nach B31 P1, 35.700 nach P2 Schritt 1, 41.100 nach Schritt 2, 50.200 nach Schritt 3, 51.600 nach Schritt 5) | 51.843 | 0,31 (0,46; 0,69; 0,79; 0,97; 1,00) |
+| pp512 | 16.270 (23.700 nach B31 P1, 35.700 nach P2 Schritt 1, 41.100 nach Schritt 2, 50.200 nach Schritt 3, 51.600 nach Schritt 5, 53.800 nach Schritt 6) | 51.843 | 0,31 (0,46; 0,69; 0,79; 0,97; 1,00; 1,04) |
 | tg128 @ d512 | 467 | 522 | 0,90 |
 | tg128 @ d0 | 461 (494 nach B32) | 563 | 0,82 (0,88) |
 
@@ -176,11 +176,18 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
     Schichten flushen oder die Stückzeilen nach Rechenleistung begrenzen.
   - *Plan (offen; (1), (2) und (3) erledigt - Split-K, 32×32 je Subgruppe, Aktivierungen
     einmal je Eingabe in Halbfloats mit gepackten Stores, siehe `CHANGELOG.md` und
-    `native-inference.md`, „B31 P2, step 4“ und „step 5“; RTX Vulkan pp512/1024/2048/4096
-    jetzt 51.600 / 60.800 / 56.200 / 48.000):* (4) Fusionen für den Rest (~1 ms), darunter
-    die Halbfloats gleich von den Kerneln schreiben lassen, die die Aktivierungen erzeugen
-    (Normen, SwiGLU, Attention): spart die 112 Dispatches von `tohalf.comp` (0,41 ms bei
-    pp512). pp4096 bleibt bei 0,95 von llama.cpp (Attention, siehe oben). Eingänge über
+    `native-inference.md`, „B31 P2, step 4“ und „step 5“; aus (4) die Halbfloats aus den
+    erzeugenden Kerneln, „step 6“ (2026-12-15): RTX Vulkan pp512/1024/2048/4096 jetzt
+    53.800 / 62.900 / 57.900 / 49.500, GPU-Zeit pp512 8,30 ms):* (4) weitere Fusionen:
+    `splitsum.comp` (0,57 ms in 140 Dispatches bei pp512) in den nachfolgenden Kernel
+    falten (`addnorm`, `qkrope`, `swiglu` summieren die Teilsummen selbst); die erste
+    Norm vor Schicht 0 (`rmsnorm.comp`), GeGLU (Gemma), die Normen der übrigen Blöcke
+    und ein Merge vor einem Ausgangs-Gate nutzen `tohalf.comp` weiter. Die Bitgleichheit
+    der `-DXHALF`-Builds prüft `HalfWritingKernelsMatchPlain` auf jedem Gerät, auf dem die
+    Tests laufen; gemessen ist sie bisher nur auf der RTX. `swiglu.comp` dispatcht ab etwa
+    16 Mio. Werten (`-DXHALF`; schlicht ab 8,4 Mio.) mehr als die garantierten 65535
+    Workgroups (älter als Schritt 6, Claude-Review 2026-12-15; Desktop-GPUs erlauben mehr) -
+    bei Bedarf im Shader über die Werte schleifen. pp4096 bleibt bei 0,98 von llama.cpp (Attention, siehe oben). Eingänge über
     32 MiB in Halbfloats bleiben in floats (die Stückzeilen begrenzen Zeilen × breiteste
     elementweise Zeile auf 65535 × 128 Werte, also 16 MiB, den Eingang der O-Projektion auf
     das Doppelte; eine breite DeltaNet-Ausgangsprojektion kann darüber liegen); der Zwischenspeicher wird erst beim ersten
