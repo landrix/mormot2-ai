@@ -5886,6 +5886,18 @@ split products at 512 rows, 3 checks of `Qwen3GgufMatchesCpu` failed; `addnorm.c
 to fill their mantissas: `Fill` gives multiples of 2^-22, whose sums are exact in any
 order).
 
+Mixed weight types in Q, K and V (added after a review the same day): `Qwen3GgufMatchesCpu`
+turns every K matrix of the Q8_0 file into the floats of its blocks (exact: a half float
+times a byte), which runs on the device but not on the matrix units, and runs one chunk of
+1024 rows before and after. Before, Q, K and V (256 + 128 + 128 work groups) fill the budget
+together and only O and down split, 56 products; after, the three share no budget and V
+(128 work groups) splits on its own as well, 84 - with the logits of both within cosine 0.99.
+Counterproof: `SideGroups` passing a product off the matrix units over instead of giving -1 -
+56 products with K as floats (Q and V together 384 work groups), 1 check failed. Gate and up
+of mixed types have no such test: the one left on the matrix units counts the same with the
+other passed over or with no shared budget - its own work groups against the same budget - at
+any width, so only a check of `TQwen3Vulkan.SideGroups` itself would tell them apart.
+
 **B31 P2, step 8: `addnorm.comp` on two columns per invocation (2026-12-15).** After step 7,
 `addnorm.comp` took 0.56 ms of the 7.60 ms of pp512 in 55 dispatches - about 10 us each, for
 some 15 MB (x read and written, four blocks of partial sums, y, its half floats), much of it

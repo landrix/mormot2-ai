@@ -184,9 +184,13 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
     Fusionen: `splitsum.comp` läuft nur noch für das down des letzten Layers (dort folgt
     `add.comp` statt `addnorm.comp`); `addnorm.comp` arbeitet seit Schritt 8 (2026-12-15,
     `native-inference.md`, „step 8“) auf Spaltenpaaren (0,56 -> 0,34 ms bei pp512); nebeneinander zählen nur Q/K/V und gate/up (DeltaNet-Projektionen und Experten
-    nicht); kein Test deckt gemischte Gewichtstypen in Q/K/V bzw. gate/up ab (`SideGroups`
-    liefert dort -1, kein gemeinsames Budget) - alle Fixtures sind einheitlich quantisiert,
-    eine Fixture mit z. B. F32-K neben Q8_0-Q/V würde es prüfen (Codex-Review 2026-12-15); die erste
+    nicht); gemischte Gewichtstypen in gate/up sind ungetestet (Q/K/V prüft
+    `Qwen3GgufMatchesCpu` seit 2026-12-15 mit F32-K, `native-inference.md` „step 7“; bleibt
+    nur eines der beiden auf den Matrix-Einheiten, zählt es mit und ohne Fehler gleich - bei
+    jeder Breite, prüfen ließe es sich nur direkt an `TQwen3Vulkan.SideGroups`); bei
+    gemischten Q/K/V rechnet V seine Eingabe erneut in Halbfloats um (K dazwischen erhöht
+    `BatchOps`, `RecordProduct` prüft `fCmHalfOps`: eine Barriere und `tohalf.comp` mehr je
+    Layer, Review 2026-12-15) - nur für solche Modelle, ungemessen; die erste
     Norm vor Schicht 0 (`rmsnorm.comp`), GeGLU (Gemma), die Normen der übrigen Blöcke
     und ein Merge vor einem Ausgangs-Gate nutzen `tohalf.comp` weiter. Die Bitgleichheit
     der `-DXHALF`-Builds prüft `HalfWritingKernelsMatchPlain` auf jedem Gerät, auf dem die

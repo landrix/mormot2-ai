@@ -2068,6 +2068,99 @@ var
     end;
   end;
 
+  // Q, K and V of different weight types (Codex review of B31 P2 step 7):
+  // every K matrix as the floats of its Q8_0 blocks - on the device, but not
+  // on the matrix units - so the three share no split budget
+  // (TQwen3Vulkan.SideGroups gives -1) and each splits on its own work groups;
+  // one chunk of 1024 rows: Q, K and V (256 + 128 + 128 work groups) fill the
+  // budget together, only O and down split (2 per layer); with K as floats V
+  // splits too (3) - the budget shared regardless, K counting nothing, V
+  // would not (Q and V 384 work groups)
+  procedure MixedSideGroups;
+  var
+    l, b, i, n: PtrInt;
+    ly: ^TQwen3Layer;
+    keep: array of TInferWeight;
+    k32: array of TSingleDynArray;
+    q: PInferBlockQ8_0Array;
+    d: single;
+    ids: TIntegerDynArray;
+    ref, mixed: TSingleDynArray;
+    s: array[0..1] of Int64;
+    rows: PtrInt;
+    m: integer;
+    cm: TInferCompare;
+  begin
+    // every K read as Q8_0 blocks below: a file may type its tensors apart
+    for l := 0 to model.Config.Layers - 1 do
+      if model.Layers[l].K.DType <> idtQ8_0 then
+      begin
+        AddConsole('SKIP % mixed Q, K and V: K of layer % is not Q8_0',
+          [FILES[f], l]);
+        exit;
+      end;
+    SetLength(ids, 1024);
+    for i := 0 to high(ids) do
+      ids[i] := seq[i mod length(seq)];
+    SetLength(ref, v);
+    SetLength(mixed, v);
+    SetLength(keep, model.Config.Layers);
+    SetLength(k32, model.Config.Layers);
+    rows := Qwen3VulkanChunkRows;
+    Qwen3VulkanChunkRows := 1024;
+    try
+      for m := 0 to 1 do
+      begin
+        if m = 1 then
+        begin
+          for l := 0 to model.Config.Layers - 1 do
+          begin
+            ly := @model.Layers[l];
+            n := model.Config.Spec[l].KvHeads * model.Config.Spec[l].HeadDim *
+              model.Config.Hidden;
+            SetLength(k32[l], n);
+            q := ly^.K.Data;
+            // d * qs: a half float times a byte, exact in a single
+            for b := 0 to n div 32 - 1 do
+            begin
+              d := InferHalfToSingle(q^[b].d);
+              for i := 0 to 31 do
+                k32[l][b * 32 + i] := d * q^[b].qs[i];
+            end;
+            keep[l] := ly^.K;
+            ly^.K.Data := pointer(k32[l]);
+            ly^.K.DType := idtF32;
+          end;
+          gpu.ClearWeights; // up again with the next forward
+        end;
+        FreeAndNil(c2);
+        c2 := vk.NewContext;
+        s[m] := gpu.CmSplitLinears;
+        if m = 0 then
+          vk.Forward(c2, pointer(ids), length(ids), pointer(ref))
+        else
+          vk.Forward(c2, pointer(ids), length(ids), pointer(mixed));
+        s[m] := gpu.CmSplitLinears - s[m];
+      end;
+    finally
+      Qwen3VulkanChunkRows := rows;
+      for l := 0 to high(keep) do
+        if keep[l].Data <> nil then
+        begin
+          ly := @model.Layers[l];
+          ly^.K := keep[l];
+        end;
+      gpu.ClearWeights;
+    end;
+    CheckUtf8(s[0] = 2 * model.Config.Layers, '% 1024 rows: % products in ' +
+      'input ranges', [FILES[f], s[0]]);
+    CheckUtf8(s[1] = 3 * model.Config.Layers, '% 1024 rows, K as floats: % ' +
+      'products in input ranges', [FILES[f], s[1]]);
+    cm := InferCompare(pointer(mixed), pointer(ref), v, 0.05, 0.02);
+    CheckUtf8((cm.NonFinite = 0) and (cm.Cosine >= 0.99), '% K as floats: %',
+      [FILES[f], InferCompareText(cm)]);
+  end;
+
 begin
   if not HasDevice then
     exit;
@@ -2294,6 +2387,9 @@ begin
           // writing the scratch raise
           HalfScratchRefused(gpu, model);
         end;
+        // last: it changes the weights of the model
+        if (gpu.CmSplitGroups > 0) and (model.Layers[0].K.DType = idtQ8_0) then
+          MixedSideGroups; // which checks the K of every layer
       end;
     finally
       c2.Free;

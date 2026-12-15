@@ -119,7 +119,8 @@ the full reports of the inference engine are in
   pp512. RTX 5090, Qwen3-0.6B Q8_0: pp512 53,800 -> 58,020, pp1024 62,880 -> 64,420,
   pp2048 58,010 -> 59,440, pp4096 49,590 -> 50,680 tokens/s (llama.cpp b12977: 52,000 /
   49,200 / 51,500 / 50,400). The logits change in their last bits (another order of the
-  sums).
+  sums). `Qwen3GgufMatchesCpu` checks Q, K and V of mixed types too (K as floats: off the
+  matrix units, so no shared budget; 84 instead of 56 split products at 1024 rows).
 - **The kernels that make the inputs of the products on the matrix units write them in
   half floats too** (backlog B31, slice P2): `addnorm.comp` (the norms before the attention
   and the feed-forward block), `swiglu.comp` and `attnmerge.comp` (the merge of the key
