@@ -45,7 +45,14 @@ uses
 
 type
   /// a CUDA call failed, or no usable device
-  EInferCuda = class(EInferError);
+  EInferCuda = class(EInferError)
+  protected
+    fCuResult: integer;
+  public
+    /// the result of the failed driver call (a CUresult, e.g.
+    // CUDA_ERROR_OUT_OF_MEMORY) - 0 when no driver call failed
+    property CuResult: integer read fCuResult;
+  end;
 
   TCuResult = integer;
   TCuDevice = integer;
@@ -268,6 +275,7 @@ const
     {$ifdef OSWINDOWS} 'nvcuda.dll' {$else} 'libcuda.so.1' {$endif OSWINDOWS};
 
   CUDA_SUCCESS = 0;
+  CUDA_ERROR_OUT_OF_MEMORY = 2;
   CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK = 8;
   CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16;
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75;
@@ -484,6 +492,7 @@ end;
 procedure TInferCuda.Check(aResult: TCuResult; const aCall: RawUtf8);
 var
   name: PAnsiChar;
+  e: EInferCuda;
 begin
   if aResult = CUDA_SUCCESS then
     exit;
@@ -491,8 +500,10 @@ begin
   if Assigned(fApi.GetErrorName) and
      (fApi.GetErrorName(aResult, name) <> CUDA_SUCCESS) then
     name := nil;
-  raise EInferCuda.CreateUtf8('CUDA: % failed with % (%)',
+  e := EInferCuda.CreateUtf8('CUDA: % failed with % (%)',
     [aCall, aResult, name]);
+  e.fCuResult := aResult;
+  raise e;
 end;
 
 procedure TInferCuda.Use;

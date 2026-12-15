@@ -12,6 +12,21 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **The CUDA prefill products on the tensor cores** (backlog B31, slice P3 step 1): the new
+  kernel `gemmmma` in `tools/cuda/linear.cu` computes products of 16 rows or more of Q8_0,
+  Q4_0, Q5_0, Q5_1, Q4_K and Q6_K weights with `mma.sync` (half-float inputs, sums in
+  float, as `gemm8.comp -DCOOPMAT` on Vulkan; F32 and MXFP4 stay on `gemm8`), loading the
+  next step while the tensor cores add the current one, and splits the inputs of products
+  with few blocks (`TInferCudaBackend.MmaSplitBlocks`, default 1024 blocks;
+  `MmaSplitMinK`, 256 inputs), the partial sums summed by the new kernel `splitsum` in a
+  fixed order. `TInferCudaBackend.UseMma` (default true) switches it, `LAI_MMA=0` in
+  `llm-bench` and `linear-bench`. RTX 5090, Qwen3-0.6B Q8_0: all products of 512 rows
+  14.91 -> 8.11 ms; prefill pp512/1024/2048/4096 23,980 / 26,480 / 21,200 / 15,350 ->
+  35,630 / 35,940 / 27,370 / 18,400 tokens/s, decode unchanged. The results differ from
+  `gemm8` within the tolerance of the matrix units (largest relative error 4.3e-4 in the
+  tests); as there, a value that rounds past the largest half float (65504) becomes
+  infinite. Without device memory for the 32 MiB of partial sums a product runs unsplit.
+  `EInferCuda.CuResult` holds the result of the failed driver call.
 - **The matrix units on GPUs whose default subgroups are not 32** (backlog B31, PR #6 by
   flydev): where a device runs shaders at another width by default but lets a compute
   pipeline require 32 (`VK_EXT_subgroup_size_control`; flydev's AMD RX 9060 XT: 64, 32 to 64), the

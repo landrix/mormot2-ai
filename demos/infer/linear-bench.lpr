@@ -28,7 +28,10 @@
 //   backend's default); LAI_CM_SPLIT_GROUPS, LAI_CM_SPLIT_MIN_K: their split-K
 //   (CmSplitGroups, CmSplitMinK; groups 0: no split); LAI_CM_HALF=0: their
 //   activations not converted to half floats beforehand (UseCmHalf) - with
-//   it, the matrices of a group share one conversion (tohalf in the profile)
+//   it, the matrices of a group share one conversion (tohalf in the profile);
+//   LAI_MMA=0: CUDA prefill products without the tensor cores (UseMma);
+//   LAI_MMA_SPLIT_BLOCKS, LAI_MMA_SPLIT_MIN_K: their split-K
+//   (MmaSplitBlocks, MmaSplitMinK; blocks 0: no split)
 //
 //   usage: linear-bench file.gguf [vulkan | cuda] [rounds=5]
 //   e.g.   linear-bench qwen3.8-27b-q4_k_m.gguf cuda
@@ -150,6 +153,11 @@ var
   t0, t1: Int64;
 begin
   be := TInferCudaBackend.Create;
+  be.UseMma := GetEnvironmentVariable('LAI_MMA') <> '0';
+  be.MmaSplitBlocks := StrToIntDef(GetEnvironmentVariable('LAI_MMA_SPLIT_BLOCKS'),
+    be.MmaSplitBlocks);
+  be.MmaSplitMinK := StrToIntDef(GetEnvironmentVariable('LAI_MMA_SPLIT_MIN_K'),
+    be.MmaSplitMinK);
   if GetEnvironmentVariable('LAI_PAIRS') <> '' then
     be.MatvecPairsFrom := StrToInt(GetEnvironmentVariable('LAI_PAIRS'));
   if GetEnvironmentVariable('LAI_MATVEC') <> '' then
@@ -169,6 +177,15 @@ begin
       for g := 0 to high(groups) do
         for i := 0 to high(groups[g].Data) do
           be.DeviceWeight(groups[g].Data[i], groups[g].DType, groups[g].Bytes);
+      // one product of each group outside the graphs: the scratch of
+      // split-K is made then (never during a capture)
+      for g := 0 to high(groups) do
+      begin
+        w.DType := groups[g].DType;
+        w.Data := groups[g].Data[0];
+        be.EnqueueLinear(x, rows, groups[g].InCount, w, groups[g].OutCount, y);
+      end;
+      be.Cuda.Synchronize;
       // one graph per group: every round over its matrices
       for g := 0 to high(groups) do
       begin
@@ -211,6 +228,9 @@ begin
         be.Cuda.GraphFree(groups[g].Exec);
       be.GpuUnLock;
     end;
+    // counted as enqueued or captured, not per graph launch
+    ConsoleWrite('products recorded: % on the tensor cores, % of them split',
+      [be.MmaLinears, be.MmaSplitLinears]);
   finally
     y.Free;
     x.Free;

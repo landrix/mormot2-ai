@@ -52,11 +52,16 @@ type
   protected
     fCu: TInferCuda;
     fLinearModule: TInferCuModule;
-    fLinear, fLinear8, fGemm8, fLinear8Ids: TCuHandle;
+    fLinear, fLinear8, fGemm8, fGemmMma, fSplitSum, fLinear8Ids: TCuHandle;
     // matvec8 with 1 or 2 features per warp, per LINEAR_DTYPE (2 Q8_0, 3 Q4_K,
     // 4 Q6_K, 5 Q5_0, 7 Q4_0, 8 Q5_1; none for 6 MXFP4)
     fMatvec8: array[1..2, 2..8] of TCuHandle;
-    fFastLinear, fUseMatvec: boolean;
+    fFastLinear, fUseMatvec, fUseMma: boolean;
+    fMmaLinears, fMmaSplitLinears: Int64;
+    fMmaSplitBlocks, fMmaSplitMinK: integer;
+    // the partial sums of split-K: MMA_PART_BYTES, made on first use and
+    // kept (never freed while an enqueued product may still use it)
+    fMmaPart: TInferCuBuffer;
     fMatvecPairsFrom: PtrInt;
     fGpu: TLightLock;
     // the weight cache: parallel arrays, searched linearly (a model has a few
@@ -72,12 +77,23 @@ type
     function Weight(aData: pointer; aType: TInferDType;
       aBytes: Int64): TInferCuBuffer;
     function Scratch(var aBuffer: TInferCuBuffer; aBytes: Int64): TInferCuBuffer;
-    // the kernel and grid of a Linear: gemm8 for GEMM_ROWS rows or more,
+    // the kernel and grid of a Linear: gemmmma (UseMma, MMA_TYPES) or gemm8
+    // for GEMM_ROWS rows or more,
     // matvec8 for one row of MATVEC_TYPES when UseMatvec (Q4_K only at
     // a weight address aWeight that is a multiple of 16: it reads 16-byte
     // words), linear8 when the inputs allow, linear otherwise
     procedure LinearShape(aType: TInferDType; aIn, aRows, aOut: PtrInt;
       aWeight: TCuDevicePtr; out aKernel: TCuHandle; out aX, aY, aBlock: cardinal);
+    // split-K of gemmmma: how many input ranges (of aK inputs, the last one
+    // shorter) for a product of aBlocks blocks - 1 (aK 0): not split
+    function MmaSplits(aIn, aRows, aOut: PtrInt; aBlocks: Int64;
+      out aK: cardinal): integer;
+    // y = x * w^T (+ the bias at pb when hasBias) at the device addresses:
+    // the kernel of LinearShape, enqueued or launched (and waited for); a
+    // split gemmmma writes its partial sums to fMmaPart, then splitsum
+    // adds them (and the bias) into y
+    procedure RunLinear(aEnqueue: boolean; aType: TInferDType; aIn, aRows,
+      aOut: PtrInt; pw, px, pb, py: TCuDevicePtr; hasBias: cardinal);
   public
     /// the CPU part as TInferCpuFastBackend.Create, plus the CUDA device
     // (TInferCuda.Create: raises EInferCuda without one)
@@ -138,6 +154,29 @@ type
     /// the fast kernels of tools/cuda/linear.cu (linear8, matvec8, gemm8) - default
     // true; false: the plain linear kernel only (the tests compare both)
     property FastLinear: boolean read fFastLinear write fFastLinear;
+    /// products of GEMM_ROWS rows or more on the tensor cores (gemmmma,
+    // backlog B31 P3): the activations and the dequantized weights rounded
+    // to half floats, their products summed in float - default true (with
+    // FastLinear); for Q8_0, Q4_0, Q5_0, Q5_1, Q4_K and Q6_K as on Vulkan
+    // (F32 stays exact on gemm8; MXFP4 scales may leave the half-float range)
+    // - as on the matrix units of Vulkan, an activation or a dequantized
+    // weight that rounds past the largest half float (65504) becomes infinite
+    // there, where gemm8 keeps it: e.g. a Q8_0 block of scale 1024 with a
+    // quant of 64 (65536)
+    property UseMma: boolean read fUseMma write fUseMma;
+    /// how many products LinearShape gave gemmmma (enqueued or launched)
+    property MmaLinears: Int64 read fMmaLinears;
+    /// split-K on the tensor cores (as CmSplitGroups on Vulkan): the budget
+    // of blocks (MMA_SPLIT_BLOCKS) - a gemmmma product of n blocks cuts its
+    // inputs into MmaSplitBlocks div n ranges at most, whose partial sums
+    // splitsum adds in a fixed order: a matrix of few outputs then fills
+    // the GPU; 0: never split (set when the device had no memory for the
+    // scratch of 32 MiB)
+    property MmaSplitBlocks: integer read fMmaSplitBlocks write fMmaSplitBlocks;
+    /// the inputs of one such range at least (MMA_SPLIT_MIN_K)
+    property MmaSplitMinK: integer read fMmaSplitMinK write fMmaSplitMinK;
+    /// how many gemmmma products were split
+    property MmaSplitLinears: Int64 read fMmaSplitLinears;
     /// one row of Q8_0, Q4_0, Q5_0, Q5_1, Q4_K or Q6_K weights (decoding)
     // through matvec8
     // instead of linear8 - default true (with FastLinear; backlog B20)
@@ -160,7 +199,8 @@ const
 
   /// the threads of a block of linear, linear8 and matvec8 in tools/cuda/linear.cu
   LINEAR_BLOCK = 128;
-  /// the threads of a gemm8 block (a tile of 64 rows x 64 features)
+  /// the threads of a gemm8 block (a tile of 64 rows x 64 features), and of
+  // a gemmmma block (128 rows x 64 features, 8 warps)
   GEMM_BLOCK = 256;
   /// from this many rows on a Linear runs gemm8 (as GEMM_ROWS on Vulkan)
   GEMM_ROWS = 16;
@@ -176,6 +216,20 @@ const
   /// the weight types matvec8 takes (backlog B20; B16/B2: the 32-value
   // blocks Q4_0, Q5_0, Q5_1 since 7b)
   MATVEC_TYPES = [idtQ8_0, idtQ4_0, idtQ5_0, idtQ5_1, idtQ4_K, idtQ6_K];
+  /// the weight types gemmmma takes (UseMma, backlog B31 P3): those of the
+  // matrix units on Vulkan (COOPMAT_TYPES)
+  MMA_TYPES = MATVEC_TYPES;
+  /// the inputs of a step of gemmmma (MM_K in tools/cuda/linear.cu)
+  MMA_K = 32;
+  /// split-K of gemmmma (MmaSplitBlocks, MmaSplitMinK): the minimum range of
+  // Vulkan (GEMM_CM_SPLIT_MIN_K), a larger budget than its 256 groups - on an
+  // RTX 5090 the products of 512 rows of Qwen3-0.6B (linear-bench) took 9.2,
+  // 8.4 and 8.1 ms with 256, 512 and 1024 blocks (2026-12-15), ranges of 128
+  // and 512 inputs 8.2 and 8.7 ms
+  MMA_SPLIT_BLOCKS = 1024;
+  MMA_SPLIT_MIN_K = 256;
+  /// the scratch of the partial sums: splits * rows * outputs floats at most
+  MMA_PART_BYTES = 32 shl 20;
 
 
 { TInferCudaBackend }
@@ -190,6 +244,8 @@ begin
   fLinear := fLinearModule.Kernel('linear');
   fLinear8 := fLinearModule.Kernel('linear8');
   fGemm8 := fLinearModule.Kernel('gemm8');
+  fGemmMma := fLinearModule.Kernel('gemmmma');
+  fSplitSum := fLinearModule.Kernel('splitsum');
   fLinear8Ids := fLinearModule.Kernel('linear8ids');
   for f := low(fMatvec8) to high(fMatvec8) do
     for i := low(fMatvec8[f]) to high(fMatvec8[f]) do
@@ -197,6 +253,9 @@ begin
         fMatvec8[f, i] := fLinearModule.Kernel(MATVEC8_NAME[f, i]);
   fFastLinear := true;
   fUseMatvec := true;
+  fUseMma := true;
+  fMmaSplitBlocks := MMA_SPLIT_BLOCKS;
+  fMmaSplitMinK := MMA_SPLIT_MIN_K;
   fMatvecPairsFrom := MATVEC_PAIRS;
 end;
 
@@ -212,7 +271,17 @@ begin
   // number of 18-byte blocks starts 2-aligned only, review B2): the plain
   // kernel then, which reads bytes
   whole := aWeight and 3 = 0;
-  if fFastLinear and whole and (aRows >= GEMM_ROWS) and (aIn and 31 = 0) then
+  if fFastLinear and whole and fUseMma and (aRows >= GEMM_ROWS) and
+     (aIn and 31 = 0) and (aType in MMA_TYPES) then
+  begin
+    // 128 rows x 64 features per block, on the tensor cores
+    aKernel := fGemmMma;
+    aX := (aOut + 63) shr 6;
+    aY := (aRows + 127) shr 7;
+    aBlock := GEMM_BLOCK;
+    inc(fMmaLinears);
+  end
+  else if fFastLinear and whole and (aRows >= GEMM_ROWS) and (aIn and 31 = 0) then
   begin
     // 64 rows x 64 features per block
     aKernel := fGemm8;
@@ -251,6 +320,115 @@ begin
   end;
 end;
 
+function TInferCudaBackend.MmaSplits(aIn, aRows, aOut: PtrInt; aBlocks: Int64;
+  out aK: cardinal): integer;
+var
+  s, most: Int64;
+  k: PtrInt;
+begin
+  result := 1;
+  aK := 0;
+  // no scratch made during a capture: a graph splits once a product outside
+  // one made it (the graphs of the models have single rows: no gemmmma)
+  if (aBlocks < 1) or (fMmaSplitBlocks <= 0) or (aBlocks >= fMmaSplitBlocks) or
+     (fCu.Capturing and (fMmaPart = nil)) then
+    exit;
+  s := fMmaSplitBlocks div aBlocks; // rounded down, as CmSplits
+  // ranges of MmaSplitMinK inputs or more
+  if fMmaSplitMinK > MMA_K then
+    most := aIn div fMmaSplitMinK
+  else
+    most := aIn div MMA_K;
+  if s > most then
+    s := most;
+  // the partial sums within fMmaPart; the grid along z: at most 65535
+  most := MMA_PART_BYTES div (Int64(aRows) * aOut * 4);
+  if s > most then
+    s := most;
+  if s > 65535 then
+    s := 65535;
+  if s <= 1 then
+    exit;
+  // whole steps of MMA_K per range, the last one shorter
+  k := (aIn + s - 1) div s;
+  k := (k + MMA_K - 1) div MMA_K * MMA_K;
+  s := (aIn + k - 1) div k;
+  if s <= 1 then
+    exit;
+  result := s;
+  aK := k;
+end;
+
+procedure TInferCudaBackend.RunLinear(aEnqueue: boolean; aType: TInferDType;
+  aIn, aRows, aOut: PtrInt; pw, px, pb, py: TCuDevicePtr; hasBias: cardinal);
+var
+  rows, nin, nout, dtype, gx, gy, block, ksplit, splits, n, noBias: cardinal;
+  kernel: TCuHandle;
+  part: TCuDevicePtr;
+begin
+  rows := aRows;
+  nin := aIn;
+  nout := aOut;
+  dtype := LINEAR_DTYPE[aType];
+  LinearShape(aType, aIn, aRows, aOut, pw, kernel, gx, gy, block);
+  ksplit := 0; // gemmmma: all inputs
+  splits := 1;
+  if kernel = fGemmMma then
+    splits := MmaSplits(aIn, aRows, aOut, Int64(gx) * gy, ksplit);
+  if (splits > 1) and (fMmaPart = nil) then
+    try
+      fMmaPart := TInferCuBuffer.Create(fCu, MMA_PART_BYTES);
+    except
+      on E: EInferCuda do
+      begin
+        // no device memory left for the scratch: no split-K until
+        // MmaSplitBlocks is set again, the product in one launch (as on
+        // Vulkan, Codex review); any other failure of the device goes on
+        if E.CuResult <> CUDA_ERROR_OUT_OF_MEMORY then
+          raise;
+        fMmaSplitBlocks := 0;
+        splits := 1;
+        ksplit := 0;
+      end;
+    end;
+  if splits <= 1 then
+  begin
+    // gemmmma alone has the ksplit parameter
+    if kernel <> fGemmMma then
+      if aEnqueue then
+        fCu.Enqueue(kernel, [@pw, @px, @pb, @py, @rows, @nin, @nout, @dtype,
+          @hasBias], gx, block, gy)
+      else
+        fCu.Launch(kernel, [@pw, @px, @pb, @py, @rows, @nin, @nout, @dtype,
+          @hasBias], gx, block, gy)
+    else if aEnqueue then
+      fCu.Enqueue(kernel, [@pw, @px, @pb, @py, @rows, @nin, @nout, @dtype,
+        @hasBias, @ksplit], gx, block, gy)
+    else
+      fCu.Launch(kernel, [@pw, @px, @pb, @py, @rows, @nin, @nout, @dtype,
+        @hasBias, @ksplit], gx, block, gy);
+    exit;
+  end;
+  // the partial sums of each range into fMmaPart (grid z), then their sum
+  // and the bias into y - stream order: the next product writes fMmaPart
+  // after splitsum read it
+  part := fMmaPart.Ptr;
+  noBias := 0;
+  n := rows * nout; // splits * n floats within MMA_PART_BYTES (MmaSplits)
+  fCu.Enqueue(kernel, [@pw, @px, @pb, @part, @rows, @nin, @nout, @dtype,
+    @noBias, @ksplit], gx, block, gy, splits);
+  gx := (n + LINEAR_BLOCK - 1) div LINEAR_BLOCK;
+  if gx > 65535 then
+    gx := 65535; // the blocks loop over the values
+  if aEnqueue then
+    fCu.Enqueue(fSplitSum, [@part, @pb, @py, @n, @nout, @splits, @hasBias],
+      gx, LINEAR_BLOCK)
+  else
+    fCu.Launch(fSplitSum, [@part, @pb, @py, @n, @nout, @splits, @hasBias],
+      gx, LINEAR_BLOCK);
+  inc(fMmaSplitLinears);
+end;
+
 destructor TInferCudaBackend.Destroy;
 begin
   if fCu <> nil then
@@ -258,6 +436,7 @@ begin
     ClearWeights;
     FreeAndNil(fX);
     FreeAndNil(fY);
+    FreeAndNil(fMmaPart);
     FreeAndNil(fLinearModule);
     FreeAndNil(fCu); // last: the buffers and the module live in its context
   end;
@@ -354,28 +533,15 @@ end;
 procedure TInferCudaBackend.EnqueueLinearAt(x: TInferCuBuffer; aRows, aIn: PtrInt;
   aType: TInferDType; aWeight: TCuDevicePtr; aOut: PtrInt; y: TInferCuBuffer;
   aBias: TCuDevicePtr);
-var
-  pw, px, pb, py: TCuDevicePtr;
-  rows, nin, nout, dtype, hasBias, gx, gy, block: cardinal;
-  kernel: TCuHandle;
 begin
   if not GpuLinear(aType, aIn) or (aRows < 1) or (aRows > 65535) or
      (aOut < 1) or (Int64(aOut) > high(integer)) or
      (Int64(aIn) > high(integer)) or (aWeight = 0) then
     raise EInferCuda.CreateUtf8('%.EnqueueLinearAt: % rows of % % into %',
       [self, aRows, aIn, INFER_DTYPE_NAME[aType], aOut]);
-  pw := aWeight;
-  px := x.Ptr;
-  pb := aBias; // never read without a bias
-  py := y.Ptr;
-  rows := aRows;
-  nin := aIn;
-  nout := aOut;
-  dtype := LINEAR_DTYPE[aType];
-  hasBias := ord(aBias <> 0);
-  LinearShape(aType, aIn, aRows, aOut, pw, kernel, gx, gy, block);
-  fCu.Enqueue(kernel, [@pw, @px, @pb, @py, @rows, @nin, @nout, @dtype,
-    @hasBias], gx, block, gy);
+  // aBias: never read without a bias
+  RunLinear(true, aType, aIn, aRows, aOut, aWeight, x.Ptr, aBias, y.Ptr,
+    ord(aBias <> 0));
 end;
 
 function TInferCudaBackend.GpuLinearIds(aType: TInferDType; aIn: PtrInt): boolean;
@@ -471,9 +637,7 @@ procedure TInferCudaBackend.Linear(x: PSingleArray; aRows, aIn: PtrInt;
 var
   wbytes: Int64;
   wb, bb, xb, yb: TInferCuBuffer;
-  pw, px, pb, py: TCuDevicePtr;
-  rows, nin, nout, dtype, hasBias, gx, gy, block: cardinal;
-  kernel: TCuHandle;
+  pb: TCuDevicePtr;
 begin
   // grid y holds the rows (at most 65535), grid x the outputs
   if not GpuLinear(w.DType, aIn) or (aRows < 1) or (aRows > 65535) or
@@ -493,20 +657,11 @@ begin
     xb := Scratch(fX, Int64(aRows) * aIn * 4);
     yb := Scratch(fY, Int64(aRows) * aOut * 4);
     xb.Upload(0, x, Int64(aRows) * aIn * 4);
-    pw := wb.Ptr;
-    px := xb.Ptr;
     pb := 0; // never read without a bias
     if bb <> nil then
       pb := bb.Ptr;
-    py := yb.Ptr;
-    rows := aRows;
-    nin := aIn;
-    nout := aOut;
-    dtype := LINEAR_DTYPE[w.DType];
-    hasBias := ord(bias <> nil);
-    LinearShape(w.DType, aIn, aRows, aOut, pw, kernel, gx, gy, block);
-    fCu.Launch(kernel, [@pw, @px, @pb, @py, @rows, @nin, @nout, @dtype,
-      @hasBias], gx, block, gy);
+    RunLinear(false, w.DType, aIn, aRows, aOut, wb.Ptr, xb.Ptr, pb, yb.Ptr,
+      ord(bias <> nil));
     yb.Download(0, y, Int64(aRows) * aOut * 4);
     inc(fGpuLinears);
   finally

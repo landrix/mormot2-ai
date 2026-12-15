@@ -605,6 +605,208 @@ extern "C" __global__ void gemm8(const unsigned int* w, const float* x,
   }
 }
 
+// ---- backlog B31 P3: gemmmma, gemm8 on the tensor cores - the CUDA form of
+// tools/vk/gemm8.comp -DCOOPMAT: the activations and the dequantized weights
+// rounded to half floats, their products summed in float by mma.sync
+// (m16n8k8, f16 x f16 -> f32: the shape compute_75 has), the bias added
+// after; same parameters as gemm8, another arithmetic (half-float inputs: a
+// tolerance against the CPU, as on Vulkan)
+// - a block of 256 = 8 warps computes a tile of MM_ROWS rows (grid y) x
+//   MM_FEAT features (grid x): warp w the rows 32 (w & 3) .. + 31 of it and
+//   the features 32 (w >> 2) .. + 31, as 2 x 4 products of 16 x 8 - 32
+//   floats of sums per thread
+// - per step of MM_K inputs: the activations (thread t: 16 of row t / 2) and
+//   the weights (thread t: 8 of feature t / 4, weights8) staged in shared
+//   memory as half-float pairs, MM_STRIDE words per row: 20 words put the
+//   eight rows a fragment load reads in different banks
+// - nin a multiple of 32 (Q8_0 and the 32-value blocks) / 256 (K-quants);
+//   x 16-byte aligned
+#define MM_ROWS 128
+#define MM_FEAT 64
+#define MM_K 32
+#define MM_STRIDE 20
+
+// two floats as a half-float pair: a in the low half (the lower index)
+__device__ __forceinline__ unsigned int halfPair(float a, float b)
+{
+  unsigned int r;
+  asm("{\n .reg .f16 lo, hi;\n cvt.rn.f16.f32 lo, %1;\n cvt.rn.f16.f32 hi, %2;\n"
+      " mov.b32 %0, {lo, hi};\n}" : "=r"(r) : "f"(a), "f"(b));
+  return r;
+}
+
+// c += a (16 x 8, row-major) * b (8 x 8, column-major), one warp: lane
+// g * 4 + q holds a0 = row g, a1 = row g + 8 (inputs 2q, 2q + 1 each),
+// b0 = column g (inputs 2q, 2q + 1), c0 c1 = row g, c2 c3 = row g + 8
+// (columns 2q, 2q + 1)
+__device__ __forceinline__ void mma16x8x8(float* c, unsigned int a0,
+  unsigned int a1, unsigned int b0)
+{
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+    "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+    : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+    : "r"(a0), "r"(a1), "r"(b0));
+}
+
+// the inputs of one step of gemmmma: 16 activations of row r as half-float
+// pairs, 8 dequantized weights of feature o - zero beyond the last row or
+// feature
+__device__ __forceinline__ void mmaLoad(const float4* x4, const unsigned int* w,
+  unsigned int dtype, unsigned long long rowBytes, unsigned int rows,
+  unsigned int nin, unsigned int nout, unsigned int r, unsigned int o,
+  unsigned int k0, unsigned int xk, unsigned int lk, unsigned int* xw, float* wv)
+{
+  if (r < rows)
+  {
+    unsigned long long xi = ((unsigned long long)r * nin + k0 + xk) >> 2;
+#pragma unroll
+    for (unsigned int i = 0u; i < 4u; i++)
+    {
+      float4 v = x4[xi + i];
+      xw[2u * i] = halfPair(v.x, v.y);
+      xw[2u * i + 1u] = halfPair(v.z, v.w);
+    }
+  }
+  else
+#pragma unroll
+    for (unsigned int i = 0u; i < 8u; i++)
+      xw[i] = 0u;
+  if (o < nout)
+    weights8(w, dtype, o * rowBytes, k0 + lk, wv);
+  else
+#pragma unroll
+    for (unsigned int k = 0u; k < 8u; k++)
+      wv[k] = 0.0f;
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemmmma(const unsigned int* w,
+  const float* x, const float* bias, float* y, unsigned int rows,
+  unsigned int nin, unsigned int nout, unsigned int dtype, unsigned int hasBias,
+  unsigned int ksplit)
+{
+  __shared__ unsigned int xs[MM_ROWS * MM_STRIDE];
+  __shared__ unsigned int ws[MM_FEAT * MM_STRIDE];
+  unsigned int t = threadIdx.x;
+  unsigned int lane = t & 31u;
+  unsigned int warp = t >> 5;
+  unsigned int g = lane >> 2;
+  unsigned int q = lane & 3u;
+  unsigned int r0 = blockIdx.y * MM_ROWS;
+  unsigned int o0 = blockIdx.x * MM_FEAT;
+  unsigned int wr = (warp & 3u) * 32u;
+  unsigned int wc = (warp >> 2) * 32u;
+  unsigned long long rowBytes = rowBytesOf(dtype, nin);
+  const float4* x4 = reinterpret_cast<const float4*>(x);
+  // split-K: the inputs kb0 .. ke - 1 for block z, its sums to the z-th
+  // [rows, nout] of y (partial sums without the bias: splitsum adds them)
+  unsigned int kb0 = 0u;
+  unsigned int ke = nin;
+  if (ksplit)
+  {
+    kb0 = blockIdx.z * ksplit;
+    ke = min(nin, kb0 + ksplit);
+    y += (unsigned long long)blockIdx.z * rows * nout;
+  }
+  // staging: activations of row t / 2, inputs 16 (t & 1) .. + 15; weights of
+  // feature t / 4, inputs 8 (t & 3) .. + 7
+  unsigned int xr = t >> 1;
+  unsigned int xk = (t & 1u) * 16u;
+  unsigned int ls = t >> 2;
+  unsigned int lk = (t & 3u) * 8u;
+  float acc[2][4][4];
+#pragma unroll
+  for (unsigned int i = 0u; i < 2u; i++)
+#pragma unroll
+    for (unsigned int j = 0u; j < 4u; j++)
+#pragma unroll
+      for (unsigned int k = 0u; k < 4u; k++)
+        acc[i][j][k] = 0.0f;
+  // the inputs of the first step; then those of the next one loaded while
+  // the tensor cores add the current one (the loads of a step take about as
+  // long as its products: without, each step waited for its own)
+  unsigned int xw[8];
+  float wv[8];
+  unsigned int r = r0 + xr;
+  unsigned int o = o0 + ls;
+  mmaLoad(x4, w, dtype, rowBytes, rows, nin, nout, r, o, kb0, xk, lk, xw, wv);
+  for (unsigned int k0 = kb0; k0 < ke; k0 += MM_K)
+  {
+    __syncthreads(); // the previous step has read xs / ws
+#pragma unroll
+    for (unsigned int i = 0u; i < 8u; i++)
+      xs[xr * MM_STRIDE + (xk >> 1) + i] = xw[i];
+#pragma unroll
+    for (unsigned int i = 0u; i < 4u; i++)
+      ws[ls * MM_STRIDE + (lk >> 1) + i] = halfPair(wv[2u * i], wv[2u * i + 1u]);
+    __syncthreads();
+    if (k0 + MM_K < ke)
+      mmaLoad(x4, w, dtype, rowBytes, rows, nin, nout, r, o, k0 + MM_K, xk, lk,
+        xw, wv);
+#pragma unroll
+    for (unsigned int kb = 0u; kb < MM_K / 2u; kb += 4u) // 8 inputs a step
+    {
+      unsigned int a[2][2], b[4];
+#pragma unroll
+      for (unsigned int i = 0u; i < 2u; i++)
+      {
+        unsigned int ra = wr + 16u * i + g;
+        a[i][0] = xs[ra * MM_STRIDE + kb + q];
+        a[i][1] = xs[(ra + 8u) * MM_STRIDE + kb + q];
+      }
+#pragma unroll
+      for (unsigned int j = 0u; j < 4u; j++)
+        b[j] = ws[(wc + 8u * j + g) * MM_STRIDE + kb + q];
+#pragma unroll
+      for (unsigned int i = 0u; i < 2u; i++)
+#pragma unroll
+        for (unsigned int j = 0u; j < 4u; j++)
+          mma16x8x8(acc[i][j], a[i][0], a[i][1], b[j]);
+    }
+  }
+#pragma unroll
+  for (unsigned int i = 0u; i < 2u; i++)
+#pragma unroll
+    for (unsigned int h = 0u; h < 2u; h++)
+    {
+      unsigned int r = r0 + wr + 16u * i + 8u * h + g;
+      if (r < rows)
+#pragma unroll
+        for (unsigned int j = 0u; j < 4u; j++)
+#pragma unroll
+          for (unsigned int c = 0u; c < 2u; c++)
+          {
+            unsigned int o = o0 + wc + 8u * j + 2u * q + c;
+            if (o < nout)
+            {
+              float b = 0.0f;
+              if (hasBias)
+                b = bias[o];
+              y[(unsigned long long)r * nout + o] = acc[i][j][2u * h + c] + b;
+            }
+          }
+    }
+}
+
+// y[i] = part[i] + part[n + i] + ... + bias[i % nout]: the partial sums of a
+// split-K gemmmma in a fixed order (the result does not depend on the
+// blocks; tools/vk/splitsum.comp) - n = rows * nout values, splits partial
+// sums one after another in part; the blocks loop over the values
+extern "C" __global__ void splitsum(const float* part, const float* bias,
+  float* y, unsigned int n, unsigned int nout, unsigned int splits,
+  unsigned int hasBias)
+{
+  unsigned int stride = gridDim.x * blockDim.x;
+  for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+  {
+    float s = part[i];
+    for (unsigned int k = 1u; k < splits; k++)
+      s += part[(unsigned long long)k * n + i];
+    if (hasBias)
+      s += bias[i % nout];
+    y[i] = s;
+  }
+}
+
 // ---- backlog B20: matvec8, the CUDA port of tools/vk/matvec8.comp - one
 // token row (decoding) of Q8_0, Q4_0, Q5_0, Q5_1 (B2/B16 7b), Q4_K or Q6_K
 // weights, same parameters as linear8 (rows is 1), the dequantization of

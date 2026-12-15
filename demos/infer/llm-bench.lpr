@@ -50,6 +50,10 @@
 //   - LAI_FOLD_SUMS=0 (vulkan): the partial sums of the split O and down
 //     projections summed by splitsum.comp, not by addnorm.comp
 //     (TQwen3Vulkan.FoldSplitSums)
+//   - LAI_MMA=0 (cuda): the prefill products without the tensor cores
+//     (gemm8 instead of gemmmma, TInferCudaBackend.UseMma);
+//     LAI_MMA_SPLIT_BLOCKS, LAI_MMA_SPLIT_MIN_K: their split-K
+//     (TInferCudaBackend.MmaSplitBlocks, MmaSplitMinK; blocks 0: no split)
 //   - LAI_TELEMETRY=1: CPU and board readings during the timed prefill and
 //     decode (mormot.ai.telemetry, every LAI_TELEMETRY_MS = 100 ms), with
 //     the tokens per joule of the board running the model (cuda, vulkan: the
@@ -605,6 +609,9 @@ begin
         else
         begin
           cu := TInferCudaBackend.Create;
+          cu.UseMma := GetEnvironmentVariable('LAI_MMA') <> '0';
+          cu.MmaSplitBlocks := EnvInt('LAI_MMA_SPLIT_BLOCKS', cu.MmaSplitBlocks);
+          cu.MmaSplitMinK := EnvInt('LAI_MMA_SPLIT_MIN_K', cu.MmaSplitMinK);
           backend := cu;
           Qwen3CudaChunkRows := EnvInt('LAI_CHUNK_ROWS', Qwen3CudaChunkRows);
           dev := TQwen3Cuda.Create(model, cu);

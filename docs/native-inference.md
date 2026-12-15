@@ -5972,6 +5972,107 @@ of one row uses neither the products on the matrix units nor `flashcm.comp` (bot
 rows), so the cause is open. `CoopMatProduct` prints both widths and runs `coopmat16.comp`
 on such a device too.
 
+**B31 P3, step 1: the CUDA prefill products on the tensor cores (2026-12-15).** CUDA ran
+every product of 16 rows or more through `gemm8` (64 rows x 64 features per block, float
+arithmetic). The new kernel `gemmmma` in `tools/cuda/linear.cu` is its counterpart to
+`gemm8.comp -DCOOPMAT`: the activations and the dequantized weights rounded to half floats,
+their products summed in float by `mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32` (inline
+PTX; m16n8k8 is the shape of `compute_75`, the target of the kernels), the bias added after.
+A block of 8 warps computes 128 rows x 64 features, each warp 32 x 32 as 2 x 4 products of
+16 x 8; per step of 32 inputs the activations and the weights (`weights8`, the dequantization
+of `gemm8`) wait in shared memory as half-float pairs, 20 words per row so that the eight rows
+of a fragment load fall into different banks. `TInferCudaBackend.UseMma` (default true) takes
+it for the types of the matrix units on Vulkan (Q8_0, Q4_0, Q5_0, Q5_1, Q4_K, Q6_K); F32 stays
+exact on `gemm8`, MXFP4 too (its scales may leave the half-float range). `LAI_MMA=0` in
+`llm-bench` and `linear-bench` turns it off.
+
+Two changes made it pay off, measured with `linear-bench` (`LAI_ROWS=512`, Qwen3-0.6B Q8_0,
+RTX 5090, us per matrix, outputs x inputs):
+
+| 512 rows | `gemm8` | `gemmmma` | + loads ahead | + split-K |
+|---|---|---|---|---|
+| 1024 x 1024 | 38.7 | 45.1 | 42.7 | 23.6 |
+| 1024 x 2048 | 77.3 | 88.2 | 84.0 | 39.5 |
+| 2048 x 1024 | 63.6 | 46.0 | 44.1 | 40.6 |
+| 1024 x 3072 | 128.6 | 149.0 | 143.6 | 52.6 |
+| 3072 x 1024 | 92.8 | 66.8 | 56.3 | 54.8 |
+| all matrices once | 14.91 ms | 14.19 ms | 13.15 ms | 8.11 ms |
+
+- **Loads ahead:** each thread loads the activations and weights of the next step into
+  registers while the tensor cores add the current one; before, every step waited for its
+  own loads.
+- **Split-K, as on Vulkan (step 3):** a product of 1024 outputs at 512 rows has 16 x 4 = 64
+  blocks for the 170 multiprocessors, and its time grew with the inputs. A product of n
+  blocks now cuts its inputs into at most `MmaSplitBlocks` div n ranges (default 1024
+  blocks, `MMA_SPLIT_BLOCKS`) of at least `MmaSplitMinK` (256) inputs, only the last one
+  shorter: one block per tile and range (grid z), the partial sums in a scratch buffer of 32
+  MiB (made at the first split and kept), summed with the bias by the new kernel `splitsum`
+  in a fixed order - the result does not depend on the blocks. The whole products of 512
+  rows took 9.17, 8.39 and 8.11 ms with budgets of 256, 512 and 1024 blocks, ranges of 128
+  and 512 inputs 8.20 and 8.66 ms (budget 1024). No scratch is made during a graph capture:
+  a captured product splits once one outside a capture made it (`linear-bench` runs one per
+  group first; the graphs of the models have single rows, which never reach `gemmmma`).
+  `LAI_MMA_SPLIT_BLOCKS` and `LAI_MMA_SPLIT_MIN_K` set both in the two benches.
+
+At 2048 rows all products took 48.8 ms on `gemm8`, 26.0 ms on `gemmmma` without split-K and
+24.3 ms with it. `llm-bench` on the same file (tokens/s, two runs each, alternating with the
+build of B31 P2 step 8):
+
+| CUDA | pp512 | pp1024 | pp2048 | pp4096 |
+|---|---|---|---|---|
+| `gemm8` | 23,980 | 26,480 | 21,200 | 15,350 |
+| `gemmmma`, budget 256 | 33,530 | 34,980 | 26,860 | 18,180 |
+| `gemmmma`, budget 1024 | 35,630 | 35,940 | 27,370 | 18,400 |
+| Vulkan (step 8) | 59,640 | 65,350 | 60,180 | 51,230 |
+
+Decode is unchanged (1.84 ms per token at depth 512 both ways; one row never takes
+`gemmmma`). The prefill of pp2048 runs in two chunks of 1024 rows (`Qwen3CudaChunkRows`),
+whose products took 13.84 ms in `linear-bench` (`LAI_ROWS=1024`): about 28 of its 74 ms. The
+remainder - attention, which on Vulkan runs on the matrix units since step 2, and the
+element-wise kernels - is not broken down by a CUDA profile yet.
+
+As on the matrix units of Vulkan, an activation or a dequantized weight that rounds past
+the largest half float (65504) becomes infinite on the tensor cores where `gemm8` keeps it
+(e.g. a Q8_0 block of scale 1024 with a quant of 64, Codex review); `UseMma` documents it.
+Where the device has no memory for the scratch of 32 MiB (`CUDA_ERROR_OUT_OF_MEMORY`, now
+in `EInferCuda.CuResult`), `RunLinear` runs the product unsplit and sets `MmaSplitBlocks`
+to 0 until it is set again, as `RecordProduct` on Vulkan; any other failure is raised.
+
+Tests:
+- `LinearMatchesReference` runs the shapes `gemmmma` takes on the tensor cores split
+  (37 x 1024 x 33 in 4 ranges of 256 inputs, 70 x 512 x 130 in 2, 20 x 896 x 33 in 3 of 320,
+  320 and 256; the last not for the K-quants) and unsplit (`MmaSplitBlocks` 0), counts both
+  (`MmaLinears`, `MmaSplitLinears`) and checks the other kernels do not change; tolerance
+  2e-3 as on the matrix units of Vulkan, largest relative error 4.3e-4, the second call from
+  the weight cache bit-identical. These run through `Linear` (`splitsum` launched).
+- `MmaSplitEnqueued` takes the path of the models (`EnqueueLinear`): Q8_0, Q4_K and Q6_K at
+  129 x 1024 x 33 with `MmaSplitBlocks` 6 - two tiles of rows, 3 ranges of 352, 352 and 320
+  inputs (ending inside the 256-value blocks of the K-quants) - two products after each
+  other through the same scratch (weights and bias uploaded beforehand: an upload waits for
+  the stream), the first with a bias, then both again in a graph (the same bits); it checks
+  the partition itself (`MmaSplits`) too.
+- The model tests run their prefill on the tensor cores with the tolerances of Vulkan's
+  matrix units (`TinyQwen3MatchesCpu` chunks 2e-3, measured 5.1e-4; `Qwen35MatchesCpu`
+  cosine 0.99 for the Q8_0 model quantized at load, measured down to 0.9948 for the prompt
+  and 0.99483 for a decode step over its cache - the GGUF case keeps 0.98), `Gemma4PerLayerMatchesCpu` a
+  second pass on them. Each checks that its quantized prompt ran products on the tensor
+  cores; `TinyQwen3MatchesCpu` and `Gemma4PerLayerMatchesCpu` also that the runs without
+  them ran none. The tiny models have fewer than 256 inputs per product, so they never split.
+
+CUDA class on the RTX: 0 of 4,069 failed. Counterproofs:
+- `splitsum` without the last range: the 16 split shapes of `LinearMatchesReference` failed,
+  none unsplit.
+- The second rows of the A fragment read from the first (a1 from row g): 197 checks, split
+  and unsplit and in seven model tests, the tensor-core pass of `Gemma4PerLayerMatchesCpu`
+  among them (cosine 0.18).
+- `EnqueueLinearAt` without the tensor cores: 11 checks, the counts of `MmaSplitEnqueued`
+  and of the three model tests.
+- The enqueued `splitsum` without the bias: the first product of `MmaSplitEnqueued` for all
+  three types (with a bias of 1 only Q8_0 failed, the K-quant sums hid it: now 50), and the
+  real Qwen2.5 GGUF files (`Qwen25GgufMatchesCpu`).
+- Each range started at the 256-value block before it: 14 checks, `MmaSplitEnqueued` for
+  all three types and 20 x 896 in `LinearMatchesReference`.
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further

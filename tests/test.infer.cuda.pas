@@ -76,6 +76,11 @@ type
     // multiple of 16 (matvec8, which reads 16-byte words) and at one that is
     // not (linear8)
     procedure LinearMatchesReference;
+    /// backlog B31 P3: split products on the tensor cores enqueued, as the
+    // models run them - ranges ending inside a 256-value K-quant block, a
+    // second tile of rows, two products after each other through the same
+    // scratch, then both again in a graph
+    procedure MmaSplitEnqueued;
     /// slice C3 (attention: C5): rmsnorm, addnorm, swiglu, qkrope and attention of
     // tools/cuda/ops.cu against the CPU reference's RmsNorm, Add, SwiGlu, Rope
     // and CausalAttention (a tolerance: float arithmetic, another order),
@@ -208,6 +213,8 @@ type
   TQwen3CuContextAccess = class(TQwen3CuContext);
   /// access to the protected strides of the experts
   TQwen3CudaAccess = class(TQwen3Cuda);
+  /// access to the split-K choice of gemmmma
+  TInferCudaBackendAccess = class(TInferCudaBackend);
 
 /// deterministic pseudo-random values in [-aScale, aScale)
 procedure Fill(var aValues: TSingleDynArray; aCount: PtrInt; aSeed: cardinal;
@@ -763,8 +770,9 @@ var
   wq, padded: RawByteString;
   data: pointer;
   b: PSingleArray;
-  e: double;
-  calls: Int64;
+  e, tol, worst: double;
+  calls, mma, split: Int64;
+  blocks: integer;
   pad: PtrInt;
   xb, yb: TInferCuBuffer;
 begin
@@ -774,12 +782,24 @@ begin
   ref := TInferCpuBackend.Create;
   try
     // the plain linear kernel, then the fast ones: one row through linear8,
-    // through matvec8 with one feature per warp, with two
-    for m := 0 to 3 do
+    // through matvec8 with one feature per warp, with two; last the fast ones
+    // with gemmmma for many rows (UseMma: the tensor cores, half-float
+    // inputs), its products split over their inputs (the shapes it takes have
+    // few blocks: 37 x 1024 in 4 ranges, 70 x 512 in 2, 20 x 896 in 3 of 320,
+    // 320 and 256 inputs), then not split (MmaSplitBlocks 0) - the others
+    // without it
+    worst := 0;
+    blocks := gpu.MmaSplitBlocks; // the default
+    for m := 0 to 5 do
     for t := 0 to high(TYPES) do
     begin
       gpu.FastLinear := m >= 1;
       gpu.UseMatvec := m >= 2;
+      gpu.UseMma := m >= 4;
+      if m = 5 then
+        gpu.MmaSplitBlocks := 0
+      else
+        gpu.MmaSplitBlocks := blocks;
       if m = 3 then
         gpu.MatvecPairsFrom := 0
       else
@@ -851,11 +871,32 @@ begin
         // back for other data of the same size (the cache is keyed by it)
         gpu.ClearWeights;
         calls := gpu.GpuLinears;
+        mma := gpu.MmaLinears;
+        split := gpu.MmaSplitLinears;
         gpu.Linear(pointer(x), rows, nin, InferWeight(data, kind), nout, b,
           pointer(y2));
         CheckUtf8(gpu.GpuLinears = calls + 1, '% on the device', [INFER_DTYPE_NAME[kind]]);
         e := RelError(pointer(y2), pointer(y1), rows * nout);
-        CheckUtf8(e <= 1e-5, '% % x % x % (kernels %): relative error %',
+        tol := 1e-5;
+        if (m >= 4) and (rows >= 16) and (kind in [idtQ8_0, idtQ4_0, idtQ5_0,
+           idtQ5_1, idtQ4_K, idtQ6_K]) then
+        begin
+          // these on the tensor cores, nothing else: inputs rounded to half
+          // floats, a step of 2^-11 (as the matrix units of Vulkan)
+          CheckUtf8(gpu.MmaLinears = mma + 1, '% % x % x % on the tensor cores',
+            [INFER_DTYPE_NAME[kind], rows, nin, nout]);
+          CheckUtf8(gpu.MmaSplitLinears = split + ord(m = 4),
+            '% % x % x % split (kernels %)', [INFER_DTYPE_NAME[kind], rows, nin,
+            nout, m]);
+          tol := 2e-3;
+          if e > worst then
+            worst := e;
+        end
+        else
+          CheckUtf8((gpu.MmaLinears = mma) and (gpu.MmaSplitLinears = split),
+            '% % x % x % (kernels %) not on the tensor cores',
+            [INFER_DTYPE_NAME[kind], rows, nin, nout, m]);
+        CheckUtf8(e <= tol, '% % x % x % (kernels %): relative error %',
           [INFER_DTYPE_NAME[kind], rows, nin, nout, m, e]);
         // again, from the weight cache: the same bits
         SetLength(y3, rows * nout);
@@ -865,6 +906,9 @@ begin
           '% cached weights', [INFER_DTYPE_NAME[kind]]);
       end;
     end;
+    AddConsole('tensor cores: largest relative error %', [worst]);
+    gpu.UseMma := false; // below: gemm8 and the others, exact to 1e-5
+    gpu.MmaSplitBlocks := blocks;
     // MXFP4 scales at the edges, one block per row (0 and 1: subnormal):
     // inputs of 1, so every sum is exact - the same bits on both sides
     for m := 0 to 1 do
@@ -1812,6 +1856,144 @@ begin
 end;
 
 
+procedure TTestInferCuda.MmaSplitEnqueued;
+const
+  // rows, in, out: 2 blocks of 128 rows x 64 features - with MmaSplitBlocks
+  // 6, 3 ranges of 352, 352 and 320 inputs (not multiples of 256)
+  ROWS = 129;
+  NIN = 1024;
+  NOUT = 33;
+  KINDS: array[0..2] of TInferDType = (idtQ8_0, idtQ4_K, idtQ6_K);
+var
+  gpu: TInferCudaBackend;
+  ref: TInferCpuBackend;
+  t, o, i: PtrInt;
+  kind: TInferDType;
+  x, bias, wd, r1, r2, y1, y2, s1, s2: TSingleDynArray;
+  wq1, wq2: RawByteString;
+  xb, yb1, yb2: TInferCuBuffer;
+  exec: TCuHandle;
+  split: Int64;
+  e1, e2: double;
+  k: cardinal;
+begin
+  if not HasDevice then
+    exit;
+  gpu := TInferCudaBackend.Create;
+  ref := TInferCpuBackend.Create;
+  try
+    gpu.MmaSplitBlocks := 6;
+    // the partition the products below get (2 blocks): 3 ranges of 352
+    i := TInferCudaBackendAccess(gpu).MmaSplits(NIN, ROWS, NOUT, 2, k);
+    CheckUtf8((i = 3) and (k = 352), 'the ranges of % x % x %: % of % inputs',
+      [ROWS, NIN, NOUT, i, k]);
+    for t := 0 to high(KINDS) do
+    begin
+      kind := KINDS[t];
+      Fill(x, ROWS * NIN, 61 + t, 3);
+      // a bias large enough that the K-quant sums (hundreds and more) differ
+      // by more than the tolerance without it (the second product checks the
+      // sums alone)
+      Fill(bias, NOUT, 71 + t, 50);
+      if kind = idtQ8_0 then
+      begin
+        wq1 := RandomQ8(NOUT, NIN, 81 + t);
+        wq2 := RandomQ8(NOUT, NIN, 91 + t);
+      end
+      else
+      begin
+        wq1 := RandomK(kind, NOUT, NIN, 81 + t);
+        wq2 := RandomK(kind, NOUT, NIN, 91 + t);
+      end;
+      // the references: the first product with a bias, the second without
+      SetLength(wd, NOUT * NIN);
+      SetLength(r1, ROWS * NOUT);
+      SetLength(r2, ROWS * NOUT);
+      for o := 0 to NOUT - 1 do
+        InferRowToF32(pointer(wq1), kind, o, NIN, @wd[o * NIN]);
+      ref.Linear(pointer(x), ROWS, NIN, InferWeight(pointer(wd), idtF32), NOUT,
+        pointer(bias), pointer(r1));
+      for o := 0 to NOUT - 1 do
+        InferRowToF32(pointer(wq2), kind, o, NIN, @wd[o * NIN]);
+      ref.Linear(pointer(x), ROWS, NIN, InferWeight(pointer(wd), idtF32), NOUT,
+        nil, pointer(r2));
+      SetLength(y1, ROWS * NOUT);
+      SetLength(y2, ROWS * NOUT);
+      exec := nil;
+      xb := nil;
+      yb1 := nil;
+      yb2 := nil;
+      gpu.GpuLock;
+      try
+        xb := TInferCuBuffer.Create(gpu.Cuda, ROWS * NIN * 4);
+        yb1 := TInferCuBuffer.Create(gpu.Cuda, ROWS * NOUT * 4);
+        yb2 := TInferCuBuffer.Create(gpu.Cuda, ROWS * NOUT * 4);
+        xb.Upload(0, pointer(x), ROWS * NIN * 4);
+        // the weights and the bias on the device beforehand: an upload waits
+        // for the stream, so the second product would never follow the first
+        // without a gap (the keys of EnqueueLinear: data, type, bytes)
+        gpu.DeviceWeight(pointer(wq1), kind, length(wq1));
+        gpu.DeviceWeight(pointer(wq2), kind, length(wq2));
+        gpu.DeviceWeight(pointer(bias), idtF32, NOUT * 4);
+        split := gpu.MmaSplitLinears;
+        // i = 0 enqueued, i = 1 in a graph (the weights, the bias and the
+        // scratch from i = 0: nothing is made during a capture)
+        for i := 0 to 1 do
+        begin
+          FillChar(pointer(y1)^, ROWS * NOUT * 4, 0);
+          yb1.Upload(0, pointer(y1), ROWS * NOUT * 4);
+          yb2.Upload(0, pointer(y1), ROWS * NOUT * 4);
+          if i = 1 then
+            gpu.Cuda.CaptureBegin;
+          try
+            gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq1), kind),
+              NOUT, yb1, pointer(bias));
+            gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq2), kind),
+              NOUT, yb2);
+            if i = 1 then
+              gpu.Cuda.CaptureEnd(exec); // and launches it
+          except
+            if i = 1 then
+              gpu.Cuda.CaptureAbort;
+            raise;
+          end;
+          gpu.Cuda.Synchronize;
+          yb1.Download(0, pointer(y1), ROWS * NOUT * 4);
+          yb2.Download(0, pointer(y2), ROWS * NOUT * 4);
+          // the tolerance of the tensor cores (LinearMatchesReference)
+          e1 := RelError(pointer(y1), pointer(r1), ROWS * NOUT);
+          e2 := RelError(pointer(y2), pointer(r2), ROWS * NOUT);
+          CheckUtf8((e1 <= 2e-3) and (e2 <= 2e-3),
+            '% % x % x % split, run %: relative errors % and %',
+            [INFER_DTYPE_NAME[kind], ROWS, NIN, NOUT, i, e1, e2]);
+          if i = 0 then
+          begin
+            s1 := copy(y1);
+            s2 := copy(y2);
+          end
+          else
+            CheckUtf8(SameBits(pointer(y1), pointer(s1), ROWS * NOUT) and
+              SameBits(pointer(y2), pointer(s2), ROWS * NOUT),
+              '% split in a graph: the same bits', [INFER_DTYPE_NAME[kind]]);
+        end;
+        // 2 products x 2 runs, each split (counted when enqueued or captured)
+        CheckUtf8(gpu.MmaSplitLinears = split + 4, '% split products: %',
+          [INFER_DTYPE_NAME[kind], gpu.MmaSplitLinears - split]);
+      finally
+        gpu.Cuda.GraphFree(exec);
+        yb2.Free;
+        yb1.Free;
+        xb.Free;
+        gpu.GpuUnLock;
+      end;
+      gpu.ClearWeights;
+    end;
+  finally
+    ref.Free;
+    gpu.Free;
+  end;
+end;
+
 procedure TTestInferCuda.TinyQwen3MatchesCpu;
 const
   PROMPT = 300; // more than one chunk of the device forward pass (256)
@@ -1837,7 +2019,7 @@ var
   c3: TQwen3CuContext;
   l3: TSingleDynArray;
   chunk: PtrInt;
-  runs: Int64;
+  runs, before: Int64;
 begin
   if not HasDevice then
     exit;
@@ -1875,7 +2057,11 @@ begin
       SetLength(l1, PROMPT * v);
       SetLength(l2, PROMPT * v);
       model.Forward(c1, pointer(ids), PROMPT, pointer(l1), true);
+      before := gpu.MmaLinears;
       vk.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
+      // the Q8_0 file on the tensor cores (UseMma), the F32 one never
+      CheckUtf8((gpu.MmaLinears > before) = odd(k), 'case %: % products on the ' +
+        'tensor cores', [k, gpu.MmaLinears - before]);
       Check(c2.Length = PROMPT, 'context length');
       // the same prompt in one chunk of 1024 rows (Qwen3CudaChunkRows; the
       // tests run with 256): every row as in two chunks
@@ -1891,8 +2077,15 @@ begin
       end;
       e := RelError(pointer(l3), pointer(l2), PROMPT * v);
       AddConsole('one chunk of % rows against two: relative error %', [PROMPT, e]);
-      CheckUtf8(e <= TOL[vk.KvF16] / 10, 'one chunk of % rows as two: relative error %',
-        [PROMPT, e]);
+      // on the tensor cores (the Q8_0 file) a row differing by rounding may
+      // tip an activation's rounding to half floats, a step of 2^-11 -
+      // measured 5.1e-4 (LinearMatchesReference: 2e-3), as on Vulkan
+      if odd(k) and gpu.UseMma then
+        CheckUtf8(e <= 2e-3, 'one chunk of % rows as two: relative error %',
+          [PROMPT, e])
+      else
+        CheckUtf8(e <= TOL[vk.KvF16] / 10, 'one chunk of % rows as two: ' +
+          'relative error %', [PROMPT, e]);
       Check(c2.KvF16 = vk.KvF16, 'the cache format of KvF16');
       if k and 1 = 0 then
       begin
@@ -4441,6 +4634,7 @@ var
   id: integer;
   quant: boolean;
   qcos: double;
+  before: Int64;
 begin
   if not HasDevice then
     exit;
@@ -4515,6 +4709,12 @@ begin
         qcos := 0.995;
         if k = 6 then
           qcos := 0.98;
+        if (k <> 6) and gpu.UseMma then
+          // the prompt on the tensor cores (backlog B31 P3): half-float
+          // activations, measured 2026-12-15 down to 0.9948 (RTX 5090), as on
+          // Vulkan - and the decode steps after it, single rows (matvec8) but
+          // over the cache of that prompt: measured down to 0.99483 (step 1)
+          qcos := 0.99;
         dev := TQwen3Cuda.Create(model, gpu);
         dev.KvF16 := k in [1, 4];
         c1 := model.NewContext;
@@ -4523,9 +4723,13 @@ begin
         SetLength(l2, PROMPT * v);
         SetLength(l3, v);
         model.Forward(c1, pointer(ids), PROMPT, pointer(l1), true);
+        before := gpu.MmaLinears;
         dev.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
         if quant then
         begin
+          // the relaxed cosine needs the tensor cores to have run
+          CheckUtf8(gpu.MmaLinears > before, 'Qwen3.5 % prompt on the tensor ' +
+            'cores', [k]);
           cmp := InferCompare(pointer(l2), pointer(l1), PROMPT * v, 0.5, 0.5);
           AddConsole(FormatString('Qwen3.5 % prompt: %', [k, InferCompareText(cmp)]));
           CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= qcos),
@@ -5315,6 +5519,10 @@ var
   l4, steps, pre: TSingleDynArray;
   seq: TIntegerDynArray;
   cd, cc: double;
+  pass: integer;
+  mma: boolean;
+  name: RawUtf8;
+  before: Int64;
 begin
   if not HasDevice then
     exit;
@@ -5325,7 +5533,12 @@ begin
   // the cache of an earlier one (the last 3 of 8: sliding ones on layer 3,
   // the full one on 4 - ple-k: other sources), twice as wide feed-forward
   // blocks in those (ple); P = 8 (ple) and 32 (ple32, also quantized)
-  for k := 0 to high(NAMES) do
+  // two passes: first without the tensor cores (backlog B31 P3) with every
+  // check, then the quantized variants once more on them (activations as
+  // half floats) - without the check of a decode step against a prefill,
+  // which holds both to float activations (DTOL), as on Vulkan
+  for pass := 0 to 1 do
+  for k := ord(pass = 1) * 5 to high(NAMES) do
   begin
     gpu := TInferCudaBackend.Create;
     ref := TInferCpuFastBackend.Create;
@@ -5336,6 +5549,11 @@ begin
     c3 := nil;
     c4 := nil;
     try
+      mma := pass = 1;
+      gpu.UseMma := mma;
+      name := NAMES[k];
+      if mma then
+        name := name + ' on the tensor cores';
       case k of
         0, 1:
           model := NewDecoderModel(MakePath([dir, 'ple']), ref);
@@ -5359,7 +5577,7 @@ begin
       end;
       CheckUtf8((model.Config.PerLayerInput > 0) and
         (model.Config.Spec[model.Config.Layers - 1].KvShare > 0),
-        '% per-layer inputs and shared layers', [NAMES[k]]);
+        '% per-layer inputs and shared layers', [name]);
       v := model.Config.VocabSize;
       SetLength(ids, PROMPT);
       seed := 61 + k;
@@ -5379,16 +5597,20 @@ begin
       SetLength(l2, PROMPT * v);
       SetLength(l3, v);
       model.Forward(c1, pointer(ids), PROMPT, pointer(l1), true);
+      before := gpu.MmaLinears;
       dev.Forward(c2, pointer(ids), PROMPT, pointer(l2), true);
+      // the second pass really on the tensor cores, the first never
+      CheckUtf8((gpu.MmaLinears > before) = mma, 'Gemma 4 % prompt: % products ' +
+        'on the tensor cores', [name, gpu.MmaLinears - before]);
       if quant then
       begin
         cmp := InferCompare(pointer(l2), pointer(l1), PROMPT * v, 0.5, 0.5);
-        AddConsole(FormatString('Gemma 4 % prompt: %', [NAMES[k], InferCompareText(cmp)]));
+        AddConsole(FormatString('Gemma 4 % prompt: %', [name, InferCompareText(cmp)]));
         CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= QCOS[false]),
-          'Gemma 4 % prompt logits: %', [NAMES[k], InferCompareText(cmp)]);
+          'Gemma 4 % prompt logits: %', [name, InferCompareText(cmp)]);
         // the size too (a cosine misses a factor; measured within 0.3 %)
         CheckUtf8(Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.02,
-          'Gemma 4 % prompt logits: norm % against %', [NAMES[k], cmp.NormActual,
+          'Gemma 4 % prompt logits: norm % against %', [name, cmp.NormActual,
           cmp.NormReference]);
         // the rows on both sides of the chunk border, each on its own
         for i := 255 to 256 do
@@ -5396,10 +5618,11 @@ begin
           cmp := InferCompare(@l2[i * v], @l1[i * v], v, 0.5, 0.5);
           CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= QCOS[true]) and
             (Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.1),
-            'Gemma 4 % prompt row %: %', [NAMES[k], i, InferCompareText(cmp)]);
+            'Gemma 4 % prompt row %: %', [name, i, InferCompareText(cmp)]);
         end;
-        // against the F32 model on the CPU: the device (float activations) no
-        // farther than the CPU (Q8_0 activations) - measured Q8_0 0.959 and
+        // against the F32 model on the CPU: the device (float activations,
+        // half floats on the tensor cores) no farther than the CPU (Q8_0
+        // activations) - measured Q8_0 0.959 and
         // 0.937, Q4_0 0.474 both (tiny random weights lose much to Q4_0)
         m32 := NewDecoderModel(MakePath([dir, 'ple32']), ref);
         try
@@ -5413,13 +5636,13 @@ begin
         cd := InferCompare(pointer(l2), pointer(l4), PROMPT * v, 0.5, 0.5).Cosine;
         cc := InferCompare(pointer(l1), pointer(l4), PROMPT * v, 0.5, 0.5).Cosine;
         CheckUtf8(cd >= cc - 0.01, 'Gemma 4 % against F32: device % CPU %',
-          [NAMES[k], cd, cc]);
+          [name, cd, cc]);
       end
       else
       begin
         e := RelError(pointer(l2), pointer(l1), PROMPT * v);
         CheckUtf8(e <= TOL[dev.KvF16], 'Gemma 4 % prompt logits: relative error %',
-          [NAMES[k], e]);
+          [name, e]);
       end;
       // decoding: graphs (c2) against launches (c4, the same prompt first),
       // the weights forgotten before the last step (uploaded again before
@@ -5442,7 +5665,7 @@ begin
           gpu.ClearWeights;
         dev.Forward(c2, @id, 1, pointer(l2));
         CheckUtf8(CompareMem(pointer(l2), pointer(l3), v * 4),
-          'Gemma 4 % decode step %: a graph the bits of the launches', [NAMES[k], i]);
+          'Gemma 4 % decode step %: a graph the bits of the launches', [name, i]);
         SetLength(steps, 6 * v);
         MoveFast(l2[0], steps[i * v], v * 4);
         if quant then
@@ -5451,37 +5674,40 @@ begin
           // and its size (a cosine misses a factor): measured within 4 %
           CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= DCOS) and
             (Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.2),
-            'Gemma 4 % decode step %: %', [NAMES[k], i, InferCompareText(cmp)]);
+            'Gemma 4 % decode step %: %', [name, i, InferCompareText(cmp)]);
         end
         else
         begin
           e := RelError(pointer(l2), pointer(l1), v);
           CheckUtf8(e <= STEPTOL[dev.KvF16], 'Gemma 4 % decode step %: relative error %',
-            [NAMES[k], i, e]);
+            [name, i, e]);
         end;
       end;
       // the cache of the device in the format asked for
       CheckUtf8(c2.KvF16 = (k = 1), 'Gemma 4 % cache of half floats: %',
-        [NAMES[k], c2.KvF16]);
+        [name, c2.KvF16]);
       // the same 321 tokens as one prefill in another context of the device,
       // whose cache grew before (330 other tokens, then Reset): it copies no
       // rows - its last 6 rows those of the decode steps, row by row
-      SetLength(seq, 321);
-      MoveFast(ids[0], seq[0], PROMPT * SizeOf(integer));
-      MoveFast(ids[200], seq[PROMPT], 15 * SizeOf(integer));
-      MoveFast(ids[0], seq[PROMPT + 15], 6 * SizeOf(integer));
-      SetLength(pre, 321 * v);
-      c3 := dev.NewContext;
-      dev.Forward(c3, pointer(ids), PROMPT, nil);
-      dev.Forward(c3, @ids[100], 30, nil);
-      c3.Reset;
-      dev.Forward(c3, pointer(seq), 321, pointer(pre), true);
-      FreeAndNil(c3);
-      for i := 0 to 5 do
+      if not mma then
       begin
-        e := RelError(@pre[(315 + i) * v], @steps[i * v], v);
-        CheckUtf8(e <= DTOL, 'Gemma 4 % decode step % against a prefill: relative ' +
-          'error %', [NAMES[k], i, e]);
+        SetLength(seq, 321);
+        MoveFast(ids[0], seq[0], PROMPT * SizeOf(integer));
+        MoveFast(ids[200], seq[PROMPT], 15 * SizeOf(integer));
+        MoveFast(ids[0], seq[PROMPT + 15], 6 * SizeOf(integer));
+        SetLength(pre, 321 * v);
+        c3 := dev.NewContext;
+        dev.Forward(c3, pointer(ids), PROMPT, nil);
+        dev.Forward(c3, @ids[100], 30, nil);
+        c3.Reset;
+        dev.Forward(c3, pointer(seq), 321, pointer(pre), true);
+        FreeAndNil(c3);
+        for i := 0 to 5 do
+        begin
+          e := RelError(@pre[(315 + i) * v], @steps[i * v], v);
+          CheckUtf8(e <= DTOL, 'Gemma 4 % decode step % against a prefill: relative ' +
+            'error %', [name, i, e]);
+        end;
       end;
       // back to 3 tokens, far behind the window of 5: the device keeps every
       // row (the shared layers read those of their source), the CPU computes
@@ -5498,13 +5724,13 @@ begin
         cmp := InferCompare(pointer(l2), pointer(l1), 20 * v, 0.5, 0.5);
         CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= QCOS[false]) and
           (Abs(cmp.NormActual / cmp.NormReference - 1) <= 0.05),
-          'Gemma 4 % branch at 3: %', [NAMES[k], InferCompareText(cmp)]);
+          'Gemma 4 % branch at 3: %', [name, InferCompareText(cmp)]);
       end
       else
       begin
         e := RelError(pointer(l2), pointer(l1), 20 * v);
         CheckUtf8(e <= TOL[dev.KvF16], 'Gemma 4 % branch at 3: relative error %',
-          [NAMES[k], e]);
+          [name, e]);
       end;
     finally
       c4.Free;

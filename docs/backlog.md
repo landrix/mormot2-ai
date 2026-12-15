@@ -95,6 +95,28 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   Akkumulator F32) für den Prefill, mit dem heutigen `gemm8` als Rückfall, wo ein Treiber die
   Erweiterung nicht meldet. Für CUDA dasselbe über Tensor-Core-`mma` (Prefill dort heute
   etwa 90 % von Vulkan).
+- **P3 Schritt 1 (CUDA-Produkte auf den Tensor-Kernen) erledigt 2026-12-15** - siehe
+  `CHANGELOG.md` und `native-inference.md`, „B31 P3, step 1“: `gemmmma` mit Vorausladen und
+  Split-K, RTX CUDA pp512/1024/2048/4096 23.980 / 26.480 / 21.200 / 15.350 -> 35.630 /
+  35.940 / 27.370 / 18.400 (Vulkan 59.640 / 65.350 / 60.180 / 51.230).
+  - *Offen nach P3 Schritt 1:* (a) Attention im CUDA-Prefill auf den Tensor-Kernen (das
+    Gegenstück zu `flashcm.comp`): bei pp2048 (zwei Stücke von 1024 Zeilen) sind die Produkte
+    nur noch etwa 28 von 74 ms (`linear-bench` mit `LAI_ROWS=1024`: 13,84 ms je Stück), der
+    Rest ist ohne CUDA-Profil nicht aufgeteilt - zuerst messen (Profil je Kernel, wie
+    `LAI_VULKAN_PROFILE`). (b) Die Produkte selbst: bei 512 Zeilen 8,1 ms gegen 5,3 ms auf
+    Vulkan (Schritt 3, mit 32x32 je Subgruppe und Halbfloats einmal je Eingabe seither
+    weniger); Kandidaten wie auf Vulkan: Aktivierungen einmal in Halbfloats statt je Block
+    umrechnen, `ldmatrix`, längere K-Schritte, `splitsum` in den folgenden Kernel falten.
+    (c) Das Split-Budget (1024 Blöcke) ist nur auf der RTX 5090 gemessen; auf kleineren
+    NVIDIA-GPUs ggf. an der Zahl der Multiprozessoren ausrichten. (d) m16n8k16 (ab
+    `compute_80`) bräuchte ein zweites PTX-Ziel. (e) Halbfloat-Bereich (Codex-Review
+    2026-12-15, dokumentiert an `UseMma`, nicht behoben): eine Aktivierung oder ein
+    entpacktes Gewicht, das über den größten Halbfloat (65504) hinaus rundet, wird auf den
+    Tensor-Kernen unendlich, wo `gemm8` rechnet
+    (wie auf den Matrix-Einheiten von Vulkan); kein Test hält die Grenze fest. Nächster
+    Schritt wie auf Vulkan offen: Zeilen mit einer Zweierpotenz skalieren, dann ein
+    Grenzfall-Test. (f) Kein Test erzwingt eine gescheiterte Anlage des 32-MiB-Puffers
+    (Rückfall auf einen Launch, `MmaSplitBlocks` 0) - dieselbe Lücke wie auf Vulkan.
 - **Scheiben:** P0 Erkennung und P1 Kernel erledigt (2026-12-14, siehe `CHANGELOG.md`).
   P0: nur die RTX 5090
   meldet die Erweiterung (15 Produkte, darunter f16·f16→f32 16x16x16); MoltenVK 1.4.2 auf
