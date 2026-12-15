@@ -98,10 +98,13 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
 - **Scheiben:** P0 Erkennung und P1 Kernel erledigt (2026-12-14, siehe `CHANGELOG.md`).
   P0: nur die RTX 5090
   meldet die Erweiterung (15 Produkte, darunter f16·f16→f32 16x16x16); MoltenVK 1.4.2 auf
-  dem M5 Pro, Adreno X1-85 und Lavapipe melden sie nicht - Kernel nur auf der RTX testbar.
-  Pipelines mit Koop-Matrizen verlangen volle Subgruppen (`computeFullSubgroups`), und die Breite
-  der Arbeitsgruppe muss ein Vielfaches von `SubgroupSize` sein (VUID-...-flags-02759): der
-  Kernel läuft nur bei 32, andere Subgruppenbreiten bräuchten eine andere Kachelform.
+  dem M5 Pro, Adreno X1-85 und Lavapipe melden sie nicht - Kernel damals nur auf der RTX getestet.
+  Pipelines mit Koop-Matrizen verlangen volle Subgruppen (`computeFullSubgroups`); die Kernel
+  sind für Subgruppen von 32 geschrieben. Wo die Vorgabebreite abweicht und eine Pipeline 32
+  verlangen darf (flydevs RX 9060 XT: Vorgabe 64, wählbar 32 bis 64), verlangt sie 32 (PR #6 von flydev, 2026-12-15,
+  `CoopSubgroupSize`/`CoopMaxSubgroups`, siehe `CHANGELOG.md`); andere Breiten bräuchten eine
+  andere Kachelform. Offen: Decode bei Tiefe 512 auf der RX 9060 XT damit etwa 4 % langsamer,
+  Ursache unbekannt (Decode nutzt die Kernel nicht).
   P1: `gemm8.comp -DCOOPMAT`, pp512 mit `llm-bench` 16.220 → 23.700; Linear-Kernel im
   Profil 24,0 von 30,2 ms → 14,1 von 20,4 ms GPU-Zeit (Attention 4,2 ms).
 - **Offen P2 (Tuning):** Gemessen auf der RTX (pp512, Qwen3-0.6B Q8_0), Subgruppen × K-Schritt

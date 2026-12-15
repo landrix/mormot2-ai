@@ -12,6 +12,15 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **The matrix units on GPUs whose default subgroups are not 32** (backlog B31, PR #6 by
+  flydev): where a device runs shaders at another width by default but lets a compute
+  pipeline require 32 (`VK_EXT_subgroup_size_control`; flydev's AMD RX 9060 XT: 64, 32 to 64), the
+  pipelines on the matrix units now require 32 and the others keep the default.
+  `TInferVulkan.CoopSubgroupSize` is their width, `CoopMaxSubgroups` the most subgroups in one
+  of their work groups, checked by each kernel against its own count. Measured by flydev on
+  the RX 9060 XT (Qwen3-0.6B Q8_0): pp512 4,277 -> 12,921, pp4096 2,534 -> 11,679 tokens/s;
+  decode at depth 512 273.7 -> 261.9 tokens/s, cause open. Devices with subgroups of 32 by
+  default are unchanged.
 - **Speech recognition on the CPU** (`mormot.ai.asr`, `.asr.native`,
   `mormot.ai.infer.audio`, `.infer.model.qwen3asr`, `.infer.asr.qwen3`, demo
   `demos/asr/transcribe`; backlog B30, slices A0-A4 of

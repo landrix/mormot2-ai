@@ -627,6 +627,10 @@ type
     /// aFullSubgroups creates the pipeline with
     // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT, which the
     // shaders on the matrix units need (SPIR-V 1.3); only with TInferVulkan.CoopMat
+    // - such a pipeline runs at TInferVulkan.CoopSubgroupSize, which is 32 also
+    // where the device's default width differs and it lets a pipeline require 32:
+    // its work group must be one-dimensional (local_size_x only), a multiple of
+    // 32 invocations, and hold at most TInferVulkan.CoopMaxSubgroups subgroups
     constructor Create(aOwner: TInferVulkan; aSpirv: PCardinal; aWords: PtrInt;
       aBuffers, aPushSize: integer; aFullSubgroups: boolean = false);
     destructor Destroy; override;
@@ -832,7 +836,7 @@ type
     fMaxStorageRange, fMaxInvocations, fMaxGroupSizeX, fMaxSharedMemory: cardinal;
     fMinStorageAlign: TVkDeviceSize;
     fApiVersion, fSubgroupSize, fSubgroupStages, fSubgroupOperations: cardinal;
-    fCoopSubgroupSize: cardinal;
+    fCoopSubgroupSize, fCoopMaxSubgroups: cardinal;
     fRequireSubgroup32: boolean;
     fPortability: boolean;
     // the matrix units (B31): enabled, and the products the device lists
@@ -1014,6 +1018,13 @@ type
     // another width by default but lets a compute pipeline require 32 (AMD:
     // 64 by default, 32 to 64) - 0 without CoopMat
     property CoopSubgroupSize: cardinal read fCoopSubgroupSize;
+    /// the most subgroups of CoopSubgroupSize in one work group of a pipeline
+    // that requires full subgroups: maxComputeWorkgroupSubgroups where 32 is
+    // required (VkPhysicalDeviceSubgroupSizeControlProperties, at most
+    // MaxInvocations / 32), else MaxInvocations / CoopSubgroupSize - 0 without
+    // CoopMat; each kernel
+    // checks it against its own count of subgroups
+    property CoopMaxSubgroups: cardinal read fCoopMaxSubgroups;
     property SubgroupStages: cardinal read fSubgroupStages;
     property SubgroupOperations: cardinal read fSubgroupOperations;
     /// true on a portability implementation such as MoltenVK: the device lists
@@ -1623,13 +1634,22 @@ begin
         fRequireSubgroup32 := (fSubgroupSize <> 32) and
           (sc.subgroupSizeControl <> 0) and
           (scp.minSubgroupSize <= 32) and (scp.maxSubgroupSize >= 32) and
-          (scp.maxComputeWorkgroupSubgroups >= 8) and
+          (scp.maxComputeWorkgroupSubgroups > 0) and
           (scp.requiredSubgroupSizeStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0);
         fCoopSubgroupSize := fSubgroupSize;
         if fRequireSubgroup32 then
-          fCoopSubgroupSize := 32
+        begin
+          fCoopSubgroupSize := 32;
+          fCoopMaxSubgroups := scp.maxComputeWorkgroupSubgroups;
+          if fCoopMaxSubgroups > fMaxInvocations div 32 then
+            fCoopMaxSubgroups := fMaxInvocations div 32;
+        end
         else
+        begin
           sc.subgroupSizeControl := 0;
+          if fSubgroupSize > 0 then
+            fCoopMaxSubgroups := fMaxInvocations div fSubgroupSize;
+        end;
         dinfo.pNext := @cm;
         names[dinfo.enabledExtensionCount] := VK_KHR_COOPERATIVE_MATRIX;
         names[dinfo.enabledExtensionCount + 1] := VK_KHR_SHADER_FLOAT16_INT8;

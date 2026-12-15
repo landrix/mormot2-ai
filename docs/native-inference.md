@@ -5569,7 +5569,8 @@ the units, then two lanes per query row take the online softmax in floats (maxim
 exchanged through shared memory, basic subgroup operations only), and P·V is again a
 product on the units, added to the output in floats. Shared memory: 31,232 bytes.
 
-It runs on a device with matrix units (`CoopMat`) and subgroups of 32 that gives a work
+It runs on a device with matrix units (`CoopMat`) and subgroups of 32 on them
+(`CoopSubgroupSize`, see "subgroups of 32 required" below) that gives a work
 group 128 invocations and its 31,232 bytes (more than `gemm8.comp -DCOOPMAT` takes), for
 16 rows or more, heads of a multiple of 16 values up to 128, no attention scale of its own
 (`AttentionScale` 0; attention sinks as `flash.comp` takes them), and only with a KV cache
@@ -5777,6 +5778,32 @@ conversion; its products sharing the scratch of split-K run without the conversi
 barrier would otherwise hide a missing one after `splitsum.comp` (Codex review), and the
 Q8_0 case of `Gemma4MatchesCpu` loads in batches of 53 sets without it, so that the last
 expert still ends 4 sets before the rest of the layer.
+
+**B31: subgroups of 32 required where the default width differs (PR #6 by flydev,
+2026-12-15).** The kernels on the matrix units are written for subgroups of 32. flydev's AMD RX
+9060 XT reports 64 by default, but 32 to 64 for a pipeline that requires its width
+(`VK_EXT_subgroup_size_control`), so they stayed off there. Where the default width is not 32
+and the device lets compute pipelines require 32, `TInferVulkan` now enables
+`subgroupSizeControl` and creates every pipeline with full subgroups with
+`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` of 32; all other pipelines keep the
+default width. `CoopSubgroupSize` is the width of those pipelines, `CoopMaxSubgroups` the most
+subgroups in one of their work groups (`maxComputeWorkgroupSubgroups` with a required width,
+at most `MaxInvocations / 32`, else `MaxInvocations / CoopSubgroupSize`): `gemm8.comp -DCOOPMAT` needs 8, `flashcm.comp` 4,
+`coopmat16.comp` 1, and each checks its own count. A device with 32 by default (NVIDIA,
+Apple) takes the same path as before.
+
+Measured by flydev (RX 9060 XT, AMD driver 26.11.2, Windows 11, Qwen3-0.6B Q8_0, tokens/s,
+median of 5 runs, token hashes as before for each prompt size):
+
+| | pp512 | pp1024 | pp2048 | pp4096 | tg128 @ d0 | tg128 @ d512 |
+|---|---|---|---|---|---|---|
+| before (e70df09) | 4,277 | 4,601 | 3,682 | 2,534 | 277.7 | 273.7 |
+| subgroups of 32 required | 12,921 | 13,021 | 12,518 | 11,679 | 277.3 | 261.9 |
+
+Decode at depth 512 lost about 4 % there and comes back with `LAI_VULKAN_COOPMAT=0`; decode
+of one row uses neither the products on the matrix units nor `flashcm.comp` (both from 16
+rows), so the cause is open. `CoopMatProduct` prints both widths and runs `coopmat16.comp`
+on such a device too.
 
 ### After that — as needed
 

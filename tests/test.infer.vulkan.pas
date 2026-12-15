@@ -411,16 +411,23 @@ begin
   AddConsole('%', [fVk.CoopMatText]);
   CheckUtf8(PosEx(#10 + ONE + #10, #10 + fVk.CoopMatText + #10) > 0,
     'the product CoopMat needs is listed: %', [fVk.CoopMatText]);
+  // the width of the pipelines on the matrix units: 32 also where the default
+  // width differs and the device lets a pipeline require 32 (AMD: 64)
+  AddConsole('subgroups of % (pipelines on the matrix units: %, at most % per work group)',
+    [fVk.SubgroupSize, fVk.CoopSubgroupSize, fVk.CoopMaxSubgroups]);
   if fVk.CoopSubgroupSize <> 32 then
   begin
     // coopmat16.comp is one work group of 32 invocations; a required run must
     // not pass without the product
     CheckUtf8(GetEnvironmentVariable('LAI_REQUIRE_COOPMAT') <> '1',
-      'LAI_REQUIRE_COOPMAT=1 but subgroups of % (coopmat16.comp needs 32)',
-      [fVk.SubgroupSize]);
-    AddConsole('SKIP coopmat16.comp: subgroups of %', [fVk.SubgroupSize]);
+      'LAI_REQUIRE_COOPMAT=1 but subgroups of % on the matrix units (coopmat16.comp needs 32)',
+      [fVk.CoopSubgroupSize]);
+    AddConsole('SKIP coopmat16.comp: subgroups of % on the matrix units',
+      [fVk.CoopSubgroupSize]);
     exit;
   end;
+  if CheckFailed(fVk.CoopMaxSubgroups >= 1, 'one subgroup per work group') then
+    exit;
   // small integers: every partial sum stays within 627, exact even where the
   // matrix units sum in halves; periods of 31 and 29 (prime to 16): swapped
   // rows and columns or a wrong row stride (checked for all strides 1..32 of
@@ -1781,11 +1788,17 @@ begin
     flash := vk.UseFlash;
     flashCm := vk.UseFlashCm;
     cmKeys := vk.FlashCmSplitKeys;
-    // where the backend computes on the matrix units, flashcm.comp is there
-    // and on by default for heads up to 128 values without a scale of their
-    // own (and the 31,232 bytes of shared memory it takes, more
-    // than gemm8.comp) - checked before the loop below switches it
-    if gpu.UseCoopMat and (gpu.Vulkan.MaxSharedMemory >= 32768) and
+    // where the device has matrix units with subgroups of 32 and work groups
+    // of 4 of them (FLASH_CM_NSG; the products of the backend need 8, so this
+    // does not depend on UseCoopMat), flashcm.comp is there and on by default
+    // for heads up to 128 values without a scale of their own (and the 31,232
+    // bytes of shared memory it takes) - checked before the loop below
+    // switches it
+    if gpu.Vulkan.CoopMat and (gpu.Vulkan.CoopSubgroupSize = 32) and
+       (gpu.Vulkan.CoopMaxSubgroups >= 4) and
+       (gpu.Vulkan.SubgroupStages and VK_SHADER_STAGE_COMPUTE_BIT <> 0) and
+       (gpu.Vulkan.SubgroupOperations and VK_SUBGROUP_FEATURE_BASIC_BIT <> 0) and
+       (gpu.Vulkan.MaxSharedMemory >= 31232) and // FLASH_CM_SHARED
        (model.Config.HeadDim <= 128) and (model.Config.AttentionScale = 0) then
       CheckUtf8(vk.HasFlashCm and flashCm, '% flashcm.comp there and on', [aName]);
     // the layers flashcm.comp may take: attention without a sliding window
