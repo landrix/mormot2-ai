@@ -925,6 +925,9 @@ begin
   // the row norms with work groups of 1024 or 512 where the device has them:
   // a decode step norms one row, so one work group waits out the latency of
   // its loads (backlog B20: 4 of 25 ms per token of Qwen3.8-27B with 128)
+  // - addnorm.comp with half as many invocations, each on two columns
+  // (B31 P2): as many rounds of loads, two per round, and the work groups
+  // of a prefill (one per row) fit the GPU more at once
   wide := 128;
   if (fVk.MaxInvocations >= 1024) and (fVk.MaxGroupSizeX >= 1024) then
     wide := 1024
@@ -1047,10 +1050,10 @@ begin
     length(SPV_QKROPE_F16), 8, SizeOf(TQkRopePush));
   case wide of
     1024:
-      fAddNorm := TInferVkPipeline.Create(fVk, @SPV_ADDNORM1024,
-        length(SPV_ADDNORM1024), 4, SizeOf(TAddNormPush));
+      fAddNorm := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512,
+        length(SPV_ADDNORM512), 4, SizeOf(TAddNormPush));
     512:
-      fAddNorm := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512, length(SPV_ADDNORM512),
+      fAddNorm := TInferVkPipeline.Create(fVk, @SPV_ADDNORM256, length(SPV_ADDNORM256),
         4, SizeOf(TAddNormPush));
   else
     fAddNorm := TInferVkPipeline.Create(fVk, @SPV_ADDNORM, length(SPV_ADDNORM), 4,
@@ -1066,11 +1069,11 @@ begin
   begin
     case wide of
       1024:
-        fAddNormXh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM1024_XH,
-          length(SPV_ADDNORM1024_XH), 5, SizeOf(TAddNormPush));
-      512:
         fAddNormXh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512_XH,
           length(SPV_ADDNORM512_XH), 5, SizeOf(TAddNormPush));
+      512:
+        fAddNormXh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM256_XH,
+          length(SPV_ADDNORM256_XH), 5, SizeOf(TAddNormPush));
     else
       fAddNormXh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM_XH,
         length(SPV_ADDNORM_XH), 5, SizeOf(TAddNormPush));
@@ -2298,6 +2301,8 @@ begin
   push.Eps := fModel.Config.RmsEps;
   push.Splits := aSplits;
   hx := nil;
+  // the -DXHALF build packs column pairs: HalfInputOf gives a buffer only
+  // for aCols a multiple of GEMM_CM_K, so never for an odd count
   if aFuse then
     hx := HalfOut(aY, aRows, aCols, aNextType);
   if hx <> nil then

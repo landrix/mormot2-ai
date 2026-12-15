@@ -52,12 +52,14 @@ done
 "$GLSLANG" -V --target-env vulkan1.0 -Os -DMAXQ=4 -DNV=4 -DKVF16 -o "$TMP/attention512_f16.spv" attention.comp > "$TMP/attention512_f16.log" || { cat "$TMP/attention512_f16.log"; exit 1; }
 ARGS+=("SPV_ATTENTION512=$TMP/attention512.spv" "SPV_ATTENTION512_F16=$TMP/attention512_f16.spv")
 # the row norms with work groups of 512 and 1024 (backlog B20), where the
-# device has them
-for n in addnorm rmsnorm; do
-  for g in 512 1024; do
-    "$GLSLANG" -V --target-env vulkan1.0 -Os -DLOCAL=$g -o "$TMP/${n}$g.spv" $n.comp > "$TMP/${n}$g.log" || { cat "$TMP/${n}$g.log"; exit 1; }
-    ARGS+=("SPV_$(echo "$n" | tr a-z A-Z)$g=$TMP/${n}$g.spv")
-  done
+# device has them - addnorm.comp of 256 and 512, two columns per invocation
+for g in 512 1024; do
+  "$GLSLANG" -V --target-env vulkan1.0 -Os -DLOCAL=$g -o "$TMP/rmsnorm$g.spv" rmsnorm.comp > "$TMP/rmsnorm$g.log" || { cat "$TMP/rmsnorm$g.log"; exit 1; }
+  ARGS+=("SPV_RMSNORM$g=$TMP/rmsnorm$g.spv")
+done
+for g in 256 512; do
+  "$GLSLANG" -V --target-env vulkan1.0 -Os -DLOCAL=$g -o "$TMP/addnorm$g.spv" addnorm.comp > "$TMP/addnorm$g.log" || { cat "$TMP/addnorm$g.log"; exit 1; }
+  ARGS+=("SPV_ADDNORM$g=$TMP/addnorm$g.spv")
 done
 # matvec8.comp once per weight type (2 Q8_0, 3 Q4_K, 4 Q6_K, 5 Q5_0, 7 Q4_0,
 # 8 Q5_1), with one or two features per 32 invocations (suffix _F2), with and
@@ -90,7 +92,7 @@ ARGS+=("SPV_GEMM8_CM=$TMP/gemm8_cm.spv")
 ARGS+=("SPV_GEMM8_CM_XH=$TMP/gemm8_cm_xh.spv" "SPV_TOHALF=$TMP/tohalf.spv")
 # the kernels that make the inputs of those products, writing them in half
 # floats too (B31 P2): float16_t, so SPIR-V 1.3 and shaderFloat16 as above
-for g in "" 512 1024; do
+for g in "" 256 512; do
   l=
   [ -n "$g" ] && l=-DLOCAL=$g
   "$GLSLANG" -V --target-env vulkan1.1 -Os -DXHALF $l -o "$TMP/addnorm${g}_xh.spv" addnorm.comp > "$TMP/addnorm${g}_xh.log" || { cat "$TMP/addnorm${g}_xh.log"; exit 1; }

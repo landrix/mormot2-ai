@@ -1,11 +1,16 @@
 // LandrixAI - the residual and the next RMSNorm in one dispatch (phase 4e of
 // docs/native-inference.md): x[r] += t[r], then y[r] = w * x[r] / rms(x[r]) -
 // add.comp followed by rmsnorm.comp, same arithmetic
-// - one work group of LOCAL per row: 128 (every device), or 512 or 1024
-//   where the device allows it (SPV_ADDNORM512 / 1024, backlog B20): a
-//   decode step has one row, so one work group reads it - each invocation
-//   waits out the latency of its loads, LOCAL decides how many it does one
-//   after the other
+// - one work group of LOCAL per row: 64 (every device), or 256 or 512
+//   where the device allows 512 or 1024 invocations (SPV_ADDNORM256 / 512,
+//   backlog B20): a decode step has one row, so one work group reads it -
+//   each invocation waits out the latency of its loads, LOCAL decides how
+//   many it does one after the other
+// - each invocation two neighbouring columns (backlog B31 P2): the -DXHALF
+//   build packs its own pair, with no barrier, and half as many invocations
+//   go through as many rounds of loads as twice as many with one column (two
+//   independent loads per round) - the work groups of a prefill (one per
+//   row) fit the GPU more at once; an odd last column alone
 // - the four buffers never overlap (restrict): loads may pass the stores
 // - splits (backlog B31 P2): t as the partial sums of a split product
 //   (TInferVulkanBackend.RecordLinearParts), splits blocks of rows * cols
@@ -21,7 +26,7 @@
 #endif
 
 #ifndef LOCAL
-#define LOCAL 128
+#define LOCAL 64
 #endif
 
 layout(local_size_x = LOCAL) in;
@@ -48,15 +53,52 @@ void main()
   uint base = gl_WorkGroupID.x * p.cols;
   uint n = p.rows * p.cols;
   float s = 0.0;
-  for (uint c = t; c < p.cols; c += uint(LOCAL))
-  {
-    float v = tt[base + c];
-    for (uint k = 1u; k < p.splits; k++)
-      v += tt[k * n + base + c];
-    float a = x[base + c] + v;
-    x[base + c] = a;
-    s += a * a;
-  }
+  // cols even (the same for the whole work group): every pair whole, no
+  // check in the loop - with one there, 0.44 instead of 0.34 ms in the 55
+  // dispatches of pp512 of Qwen3-0.6B on the RTX 5090 (likely the loads of
+  // the partial sums no longer issued together)
+  bool even = (p.cols & 1u) == 0u;
+  if (even)
+    for (uint c = 2u * t; c < p.cols; c += 2u * uint(LOCAL))
+    {
+      float v0 = tt[base + c];
+      float v1 = tt[base + c + 1u];
+      for (uint k = 1u; k < p.splits; k++)
+      {
+        v0 += tt[k * n + base + c];
+        v1 += tt[k * n + base + c + 1u];
+      }
+      float a0 = x[base + c] + v0;
+      float a1 = x[base + c + 1u] + v1;
+      x[base + c] = a0;
+      x[base + c + 1u] = a1;
+      s += a0 * a0;
+      s += a1 * a1;
+    }
+  else
+    for (uint c = 2u * t; c < p.cols; c += 2u * uint(LOCAL))
+    {
+      bool two = c + 1u < p.cols;
+      float v0 = tt[base + c];
+      float v1 = 0.0;
+      if (two)
+        v1 = tt[base + c + 1u];
+      for (uint k = 1u; k < p.splits; k++)
+      {
+        v0 += tt[k * n + base + c];
+        if (two)
+          v1 += tt[k * n + base + c + 1u];
+      }
+      float a0 = x[base + c] + v0;
+      x[base + c] = a0;
+      s += a0 * a0;
+      if (two)
+      {
+        float a1 = x[base + c + 1u] + v1;
+        x[base + c + 1u] = a1;
+        s += a1 * a1;
+      }
+    }
   partial[t] = s;
   barrier();
   for (uint h = uint(LOCAL) / 2u; h > 0u; h >>= 1)
@@ -66,27 +108,23 @@ void main()
     barrier();
   }
   float inv = inversesqrt(partial[0] / float(p.cols) + p.eps);
-#ifdef XHALF
-  // each invocation its values as above; the even ones pack them with their
-  // neighbour's, passed through partial (the whole work group loops alike)
-  barrier(); // partial[0] read by all before it is refilled
-  for (uint c0 = 0u; c0 < p.cols; c0 += uint(LOCAL))
-  {
-    uint c = c0 + t;
-    float a = 0.0;
-    if (c < p.cols)
+  if (even)
+    for (uint c = 2u * t; c < p.cols; c += 2u * uint(LOCAL))
     {
-      a = w[c] * (x[base + c] * inv);
-      y[base + c] = a;
-    }
-    partial[t] = a;
-    barrier();
-    if (((t & 1u) == 0u) && (c < p.cols))
-      yh[(base + c) >> 1] = packFloat2x16(f16vec2(a, partial[t + 1u]));
-    barrier();
-  }
-#else
-  for (uint c = t; c < p.cols; c += uint(LOCAL))
-    y[base + c] = w[c] * (x[base + c] * inv);
+      float a0 = w[c] * (x[base + c] * inv);
+      float a1 = w[c + 1u] * (x[base + c + 1u] * inv);
+      y[base + c] = a0;
+      y[base + c + 1u] = a1;
+#ifdef XHALF
+      // each pair as tohalf.comp packs it (XHALF needs cols even)
+      yh[(base + c) >> 1] = packFloat2x16(f16vec2(a0, a1));
 #endif
+    }
+  else
+    for (uint c = 2u * t; c < p.cols; c += 2u * uint(LOCAL))
+    {
+      y[base + c] = w[c] * (x[base + c] * inv);
+      if (c + 1u < p.cols)
+        y[base + c + 1u] = w[c + 1u] * (x[base + c + 1u] * inv);
+    }
 }

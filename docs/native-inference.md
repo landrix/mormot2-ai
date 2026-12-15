@@ -3251,7 +3251,8 @@ B19: Qwen3.8-27B decoded on both backends far below the bandwidth of the RTX 509
   - **Vulkan:** `LOCAL` as a define (default 128), builds with 512 and 1024
     (`SPV_ADDNORM512/1024`, `SPV_RMSNORM512/1024`); `TQwen3Vulkan` takes 1024, otherwise 512, otherwise
     128 according to `MaxInvocations` and `MaxGroupSizeX`. The buffers of `addnorm` are `restrict`
-    (they never overlap).
+    (they never overlap). (Since B31 P2, step 8, `addnorm.comp` runs half of that width on two
+    columns per invocation: `SPV_ADDNORM256/512`, default 64.)
   - **CUDA:** `blockSumN` for every block size made of multiples of 32 up to 1024 (with 128 the same
     sums as `blockSum`), `rmsnorm` and `addnorm` run with `NORM_BLOCK` = 1024 threads,
     `addnorm` with `__restrict__`.
@@ -5884,6 +5885,54 @@ split products at 512 rows, 3 checks of `Qwen3GgufMatchesCpu` failed; `addnorm.c
 `RowNormsMatchCpu` and 3 of `Qwen3GgufMatchesCpu` failed (the partial sums of that test had
 to fill their mantissas: `Fill` gives multiples of 2^-22, whose sums are exact in any
 order).
+
+**B31 P2, step 8: `addnorm.comp` on two columns per invocation (2026-12-15).** After step 7,
+`addnorm.comp` took 0.56 ms of the 7.60 ms of pp512 in 55 dispatches - about 10 us each, for
+some 15 MB (x read and written, four blocks of partial sums, y, its half floats), much of it
+in the L2 cache. On the RTX 5090 `TQwen3Vulkan` ran it in work groups of 1024 invocations,
+chosen for a decode step's one row (B20): in a prefill, one such work group per row fits a
+multiprocessor at a time, and most of it waits in the ten rounds of its reduction; the
+`-DXHALF` build added two barriers per pass to pack neighbouring values. Measured on pp512
+(GPU time of `addnorm.comp`, two runs each):
+
+| `addnorm.comp` | ms |
+|---|---|
+| 1024 invocations, one column each (step 7) | 0.563 |
+| 512 or 256, one column each | 0.45 |
+| 128, one column each | 0.56 |
+| 512 or 256, two columns each | 0.338 |
+| the same with `subgroupAdd` for the reduction | 0.337 |
+| 512, one column each, with `subgroupAdd` | 0.345 |
+| 1024, two columns each | 0.563 |
+
+The pairs bring it, without subgroup operations: each invocation adds, norms and writes two
+neighbouring columns, the `-DXHALF` build packs its own pair with no barrier. Half as many
+invocations then go through as many rounds of loads as twice as many with one column (two
+independent loads per round), so `TQwen3Vulkan`
+keeps its choice by device width and runs `addnorm.comp` with half of it: 512 where it had
+1024, 256 for 512, 64 for 128 (`SPV_ADDNORM512/256`, default 64) - for the prefill and the
+decode alike, which therefore norm in the same order. A check per pair (an odd last column)
+in the loop over the partial sums cost nearly half of the gain (0.44 ms; likely the loads
+no longer issued together); with an even column count, the same for the whole work group, the
+loops run without it (0.337 ms), an odd count takes the checked loops.
+
+RTX 5090, Qwen3-0.6B Q8_0 (tokens/s, two runs each, alternating with the build of step 7):
+
+| | pp512 | pp1024 | pp2048 | pp4096 |
+|---|---|---|---|---|
+| step 7 | 57,800 | 64,150 | 58,950 | 50,230 |
+| step 8 | 59,640 | 65,350 | 60,180 | 51,230 |
+| llama.cpp b12977 | 52,000 | 49,200 | 51,500 | 50,400 |
+
+GPU time of pp512 7.60 -> 7.38 ms. Decode unchanged: `addnorm.comp` 14.44 ms for 64 tokens
+both ways (one row per work group; pairs in 1024 invocations measured the same). The norm
+sums its squares in another order, so the logits change in their last bits.
+`RowNormsMatchCpu` and `HalfWritingKernelsMatchPlain` run every build against the CPU and
+the plain build (1 x 77 and 3 x 1025 for an odd count). Counterproofs: the second column of each pair
+without its partial sums - 27 checks failed; the pair check one column too far in the odd
+loop - the 3 checks of 77 columns; the half floats of a pair packed swapped - 122 checks
+(`HalfWritingKernelsMatchPlain` and the model tests); the odd loop storing the residual
+without its row offset - the 15 checks of 3 x 1025.
 
 **B31: subgroups of 32 required where the default width differs (PR #6 by flydev,
 2026-12-15).** The kernels on the matrix units are written for subgroups of 32. flydev's AMD RX

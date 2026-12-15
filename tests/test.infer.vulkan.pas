@@ -4729,9 +4729,13 @@ type
     Splits: cardinal;
   end;
 const
-  ROWS: array[0..2] of PtrInt = (1, 3, 1);
-  COLS: array[0..2] of PtrInt = (5120, 1000, 77);
+  // 3 x 1025: an odd count over several rows and passes of the loops
+  ROWS: array[0..3] of PtrInt = (1, 3, 1, 3);
+  COLS: array[0..3] of PtrInt = (5120, 1000, 77, 1025);
+  // the device widths TQwen3Vulkan chooses by; addnorm.comp runs half as
+  // many invocations there, each on two columns
   GROUP_SIZES: array[0..2] of PtrInt = (128, 512, 1024);
+  ADD_GROUPS: array[0..2] of PtrInt = (64, 256, 512);
 var
   ref: TInferCpuBackend;
   g, k, r, c, i, groups: PtrInt;
@@ -4774,15 +4778,15 @@ begin
             begin
               norm := TInferVkPipeline.Create(fVk, @SPV_RMSNORM512,
                 length(SPV_RMSNORM512), 3, SizeOf(TNormPush));
-              add := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512,
-                length(SPV_ADDNORM512), 4, SizeOf(TNormPush));
+              add := TInferVkPipeline.Create(fVk, @SPV_ADDNORM256,
+                length(SPV_ADDNORM256), 4, SizeOf(TNormPush));
             end;
         else
           begin
             norm := TInferVkPipeline.Create(fVk, @SPV_RMSNORM1024,
               length(SPV_RMSNORM1024), 3, SizeOf(TNormPush));
-            add := TInferVkPipeline.Create(fVk, @SPV_ADDNORM1024,
-              length(SPV_ADDNORM1024), 4, SizeOf(TNormPush));
+            add := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512,
+              length(SPV_ADDNORM512), 4, SizeOf(TNormPush));
           end;
         end;
         for k := 0 to high(ROWS) do
@@ -4820,10 +4824,10 @@ begin
               xs[i] := xs[i] + t[i];
             ref.RmsNorm(pointer(xs), r, c, pointer(w), push.Eps, pointer(y));
             CheckUtf8(CompareMem(pointer(xc), pointer(xs), r * c * 4),
-              'addnorm % x % in groups of %: the residual', [r, c, groups]);
+              'addnorm % x % in groups of %: the residual', [r, c, ADD_GROUPS[g]]);
             e := RelError(pointer(yc), pointer(y), r * c);
             CheckUtf8(e <= 1e-5, 'addnorm % x % in groups of %: relative error %',
-              [r, c, groups, e]);
+              [r, c, ADD_GROUPS[g], e]);
             // rmsnorm in place (y = x, as RecordNorm may run it)
             fVk.Run(norm, [bx, bw, bx], @push, r);
             fVk.Download(bx, 0, pointer(xc), r * c * 4);
@@ -4858,11 +4862,11 @@ begin
             fVk.Download(by, 0, pointer(yc), r * c * 4);
             CheckUtf8(CompareMem(pointer(xc), pointer(xs), r * c * 4),
               'addnorm % x % in groups of % over 3 partial sums: the residual',
-              [r, c, groups]);
+              [r, c, ADD_GROUPS[g]]);
             ref.RmsNorm(pointer(xs), r, c, pointer(w), push.Eps, pointer(y));
             e := RelError(pointer(yc), pointer(y), r * c);
             CheckUtf8(e <= 1e-5, 'addnorm % x % in groups of % over 3 partial ' +
-              'sums: relative error %', [r, c, groups, e]);
+              'sums: relative error %', [r, c, ADD_GROUPS[g], e]);
           finally
             by.Free;
             bw.Free;
@@ -4897,7 +4901,9 @@ type
 const
   NROWS: array[0..2] of PtrInt = (3, 1, 2);
   NCOLS: array[0..2] of PtrInt = (1000, 5120, 2048);
+  // the device widths, and those of addnorm.comp there (RowNormsMatchCpu)
   GROUP_SIZES: array[0..2] of PtrInt = (128, 512, 1024);
+  ADD_GROUPS: array[0..2] of PtrInt = (64, 256, 512);
   MERGE_DIMS: array[0..1] of PtrInt = (128, 512);
   MERGE_ROWS = 3;
   MERGE_HEADS = 4;
@@ -4992,17 +4998,17 @@ begin
             end;
           1:
             begin
-              plain := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512,
-                length(SPV_ADDNORM512), 4, SizeOf(TNormPush));
-              xh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512_XH,
-                length(SPV_ADDNORM512_XH), 5, SizeOf(TNormPush));
+              plain := TInferVkPipeline.Create(fVk, @SPV_ADDNORM256,
+                length(SPV_ADDNORM256), 4, SizeOf(TNormPush));
+              xh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM256_XH,
+                length(SPV_ADDNORM256_XH), 5, SizeOf(TNormPush));
             end;
         else
           begin
-            plain := TInferVkPipeline.Create(fVk, @SPV_ADDNORM1024,
-              length(SPV_ADDNORM1024), 4, SizeOf(TNormPush));
-            xh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM1024_XH,
-              length(SPV_ADDNORM1024_XH), 5, SizeOf(TNormPush));
+            plain := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512,
+              length(SPV_ADDNORM512), 4, SizeOf(TNormPush));
+            xh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512_XH,
+              length(SPV_ADDNORM512_XH), 5, SizeOf(TNormPush));
           end;
         end;
         for k := 0 to high(NROWS) do
@@ -5026,9 +5032,9 @@ begin
             fVk.Run(plain, [b[0], b[2], b[3], b[4]], @np, NROWS[k]);
             fVk.Run(xh, [b[1], b[2], b[3], b[5], b[6]], @np, NROWS[k]);
             Same(b[0], b[1], nil, n, FormatUtf8('addnorm % x % in groups of %: ' +
-              'the residual', [NROWS[k], NCOLS[k], GROUP_SIZES[g]]));
+              'the residual', [NROWS[k], NCOLS[k], ADD_GROUPS[g]]));
             Same(b[4], b[5], b[6], n, FormatUtf8('addnorm % x % in groups of %',
-              [NROWS[k], NCOLS[k], GROUP_SIZES[g]]));
+              [NROWS[k], NCOLS[k], ADD_GROUPS[g]]));
           finally
             FreeBuffers;
           end;

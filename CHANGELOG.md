@@ -98,6 +98,16 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **`addnorm.comp` on two columns per invocation** (backlog B31, slice P2): half as many
+  invocations per row (64, 256 or 512 instead of 128, 512 or 1024), each adding, norming and
+  writing two neighbouring columns - the `-DXHALF` build packs its own pair without barriers,
+  and the work groups of a prefill fit the GPU more at once; with an even column count (every
+  model) the loops run without a check per pair. RTX 5090, Qwen3-0.6B Q8_0: `addnorm.comp`
+  0.563 -> 0.337 ms in pp512, pp512 57,800 -> 59,640, pp1024 64,150 -> 65,350, pp2048
+  58,950 -> 60,180, pp4096 50,230 -> 51,230 tokens/s; decode unchanged. The norm sums its
+  squares in another order, so the logits change in their last bits. `SPV_ADDNORM512/1024`
+  are now `SPV_ADDNORM256/512` (their work-group sizes).
+
 - **Fewer split products on the matrix units, and the sums of the O and down projections
   folded into the norm after them** (backlog B31, slice P2): products recorded side by side
   (Q, K and V; gate and up) share the split-K budget
