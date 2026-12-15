@@ -58,7 +58,12 @@ type
     // never resized (a recorded batch may still point at it)
     fCmPart: TInferVkBuffer;
     fCmSplitGroups, fCmSplitMinK: integer;
-    fCmSplitLinears: Int64;
+    // CmSideGroups: the work groups of the products recorded side by side
+    fCmSideGroups: Int64;
+    fCmSplitLinears, fCmSplitFolds: Int64;
+    // RecordLinearParts: no splitsum.comp after a split product, its splits
+    fCmFold: boolean;
+    fCmFoldSplits: integer;
     // gemm8.comp -DCOOPMAT -DXHALF and tohalf.comp (backlog B31 P2): the
     // activations once in half floats into fCmHalf (GEMM_CM_HALF_BYTES, made
     // on first use and never resized), for every product on them while
@@ -104,6 +109,8 @@ type
     // allow it, else linear.comp - the subgroup builds when UseSubgroups
     function LinearShape(aType: TInferDType; aIn, aRows, aOut: PtrInt;
       out aX, aY: cardinal): TInferVkPipeline;
+    // the product goes to gemm8.comp -DCOOPMAT (LinearShape)
+    function CmProduct(aType: TInferDType; aIn, aRows, aOut: PtrInt): boolean;
     // fCmHalf for aBytes of an input in half floats, made on first use:
     // false where UseCmHalf is off or the input does not fit
     function CmHalfReady(aBytes: Int64): boolean;
@@ -165,6 +172,18 @@ type
       const w: TInferWeight; aOut: PtrInt; y: TInferVkBuffer;
       aBarrier: boolean = true; aTemp: TInferVkBuffer = nil;
       aBias: PSingleArray = nil);
+    /// record y = x * w^T as RecordLinear (no bias, no matrix in parts:
+    // nothing else to give), but a product split over its inputs (backlog B31
+    // P2) leaves its aSplits partial sums - aRows * aOut floats each, one after
+    // another - in the returned buffer instead of summing them into y: the next
+    // kernel reads value i as part[i] + part[n + i] + .. in this order (as
+    // splitsum.comp, so the result is the same bit for bit) - recorded before
+    // any other product, which may write that buffer; otherwise returns y
+    // with aSplits 1
+    // - a barrier follows the product, as with aBarrier of RecordLinear
+    function RecordLinearParts(x: TInferVkBuffer; aRows, aIn: PtrInt;
+      const w: TInferWeight; aOut: PtrInt; y: TInferVkBuffer;
+      out aSplits: integer): TInferVkBuffer;
     /// the buffer in which the kernel that makes aX - the input of the next
     // products of aRows x aIn on weights of aType - may write aX in half floats
     // too (UseCmHalf, backlog B31 P2): then those products read them and
@@ -219,6 +238,11 @@ type
     // or MaxLinearBytes), else as many as do - e.g. the 165 MB head of
     // Qwen3-0.6B Q8_0 on a GPU binding 128 MB (Adreno X1-85)
     function LinearPart(aType: TInferDType; aIn, aOut: PtrInt): PtrInt;
+    /// the work groups of a product of aRows x aIn inputs on aOut x aIn weights of
+    // aType on the matrix units (gemm8.comp -DCOOPMAT, before any split-K),
+    // 0 where it does not run there or is a matrix in parts - for
+    // CmSideGroups
+    function CmGroups(aType: TInferDType; aIn, aRows, aOut: PtrInt): Int64;
     /// upload the weights of an aOut x aIn matrix, in the parts of
     // LinearPart - GpuLock held, outside a batch
     procedure UploadLinear(const w: TInferWeight; aIn, aOut: PtrInt);
@@ -272,8 +296,21 @@ type
     /// the inputs of one such range at least (GEMM_CM_SPLIT_MIN_K) - but the
     // last range of a product, which may be shorter
     property CmSplitMinK: integer read fCmSplitMinK write fCmSplitMinK;
+    /// the work groups of the products recorded side by side with the next
+    // ones (no barrier between them, e.g. Q, K and V on the same input):
+    // where they reach CmSplitGroups together, none of them is split -
+    // products filling the GPU together need no input ranges, which bring
+    // two barriers each and splitsum.comp (backlog B31 P2: Q, K and V of 512
+    // rows of Qwen3-0.6B are 256 work groups together); below, each is split
+    // on its own work groups as before (split products run apart anyway,
+    // between their barriers); 0 by default, set by the caller around those
+    // products (CmGroups) and back to 0 after them, also on an exception
+    property CmSideGroups: Int64 read fCmSideGroups write fCmSideGroups;
     /// how many products ran in input ranges - for tests
     property CmSplitLinears: Int64 read fCmSplitLinears;
+    /// how many of those left their partial sums to the next kernel
+    // (RecordLinearParts) - for tests
+    property CmSplitFolds: Int64 read fCmSplitFolds;
     /// the products on the matrix units read their activations in half
     // floats, converted once per input (tohalf.comp, backlog B31 P2) - by
     // default where UseCoopMat is; the sums are the same (the same conversion
@@ -629,6 +666,27 @@ begin
   result := fLinear8Sg <> nil;
 end;
 
+function TInferVulkanBackend.CmProduct(aType: TInferDType; aIn, aRows,
+  aOut: PtrInt): boolean;
+begin
+  result := not fPlainLinear and fUseGemm and fUseCoopMat and (fGemmCm <> nil) and
+    (aType in COOPMAT_TYPES) and (aRows >= GEMM_ROWS) and
+    (aIn mod GEMM_CM_K = 0) and ((aOut + GEMM_CM_N - 1) div GEMM_CM_N <= 65535);
+end;
+
+function TInferVulkanBackend.CmGroups(aType: TInferDType; aIn, aRows,
+  aOut: PtrInt): Int64;
+begin
+  // as LinearShape; 0 for a matrix in parts, whose parts follow each other
+  result := 0;
+  if (aRows < 1) or (aIn < 1) or (aOut < 1) or not GpuLinear(aType, aIn) or
+     (LinearPart(aType, aIn, aOut) < aOut) or
+     not CmProduct(aType, aIn, aRows, aOut) then
+    exit;
+  result := Int64((aOut + GEMM_CM_N - 1) div GEMM_CM_N) *
+    ((aRows + GEMM_CM_ROWS - 1) div GEMM_CM_ROWS);
+end;
+
 function TInferVulkanBackend.LinearShape(aType: TInferDType; aIn, aRows,
   aOut: PtrInt; out aX, aY: cardinal): TInferVkPipeline;
 var
@@ -647,10 +705,7 @@ begin
     n := (aOut + 4 * f - 1) div (4 * f); // f features per 32 invocations
     aY := 1;
   end
-  else if not fPlainLinear and fUseGemm and fUseCoopMat and (fGemmCm <> nil) and
-          (aType in COOPMAT_TYPES) and (aRows >= GEMM_ROWS) and
-          (aIn mod GEMM_CM_K = 0) and
-          ((aOut + GEMM_CM_N - 1) div GEMM_CM_N <= 65535) then
+  else if CmProduct(aType, aIn, aRows, aOut) then
   begin
     // GEMM_CM_ROWS rows x GEMM_CM_N features on the matrix units
     inc(fCoopMatLinears);
@@ -803,8 +858,9 @@ var
 begin
   result := 1;
   aK := 0;
-  if (fCmSplitGroups <= 0) or (aGroups >= fCmSplitGroups) or (aGroups < 1) then
-    exit;
+  if (aGroups < 1) or (fCmSplitGroups <= 0) or (aGroups >= fCmSplitGroups) or
+     (fCmSideGroups >= fCmSplitGroups) then
+    exit; // products side by side may fill the GPU together
   // rounded down: a product near the budget gains less from two ranges than
   // their sum costs (3072 outputs of 512 rows, 192 groups, on an RTX 5090)
   s := fCmSplitGroups div aGroups;
@@ -1000,6 +1056,15 @@ begin
   gp.HasBias := 0; // the bias once, in splitsum.comp
   fVk.BatchDispatchAt(pipe, [b[0], b[1], fNoBias, fCmPart],
     [aOffset, 0, 0, 0], [aBytes, 0, 0, 0], @gp, gx, gy, s, true);
+  if fCmFold and (push.HasBias = 0) then
+  begin
+    // RecordLinearParts: the next kernel sums them
+    inc(fCmSplitFolds);
+    fCmFoldSplits := s;
+    if pipe = fGemmCmHalf then
+      fCmHalfOps := fVk.BatchOps; // the product writes fCmPart, not x
+    exit;
+  end;
   n := Int64(push.Rows) * push.OutCount;
   sp.N := cardinal(n);
   sp.NOut := push.OutCount;
@@ -1013,6 +1078,24 @@ begin
     1, 1, true);
   if pipe = fGemmCmHalf then
     fCmHalfOps := fVk.BatchOps; // splitsum.comp writes y, not x
+end;
+
+function TInferVulkanBackend.RecordLinearParts(x: TInferVkBuffer; aRows,
+  aIn: PtrInt; const w: TInferWeight; aOut: PtrInt; y: TInferVkBuffer;
+  out aSplits: integer): TInferVkBuffer;
+begin
+  fCmFold := true;
+  fCmFoldSplits := 1;
+  try
+    RecordLinear(x, aRows, aIn, w, aOut, y, true);
+  finally
+    fCmFold := false;
+  end;
+  aSplits := fCmFoldSplits;
+  if aSplits > 1 then
+    result := fCmPart
+  else
+    result := y;
 end;
 
 procedure TInferVulkanBackend.RecordLinearAt(x: TInferVkBuffer; aRows,

@@ -1082,13 +1082,14 @@ var
   vk: TInferVulkan;
   t, i, o, rows, nin, nout, part: PtrInt;
   kind: TInferDType;
-  x, bias, wd, y1, y2, y3: TSingleDynArray;
+  x, bias, wd, y1, y2, y3, y4, pp: TSingleDynArray;
   wq: RawByteString;
   b: PSingleArray;
-  xb, yb, tb: TInferVkBuffer;
-  splits, units, conv: Int64;
-  groups: integer;
+  xb, yb, tb, pb: TInferVkBuffer;
+  splits, units, conv, folds, own: Int64;
+  groups, ns, k: integer;
   e, e0: double;
+  sum: single;
 
   // RecordLinear in a batch of its own, its result into y (aTemp: the buffer
   // of the parts)
@@ -1179,6 +1180,66 @@ begin
           CheckUtf8((gpu.CmSplitLinears = splits + 1) and
             (gpu.CoopMatLinears = units + 2), '% % x % x % without split-K',
             [INFER_DTYPE_NAME[kind], rows, nin, nout]);
+          // side by side with products of the whole budget (CmSideGroups):
+          // no input ranges, the same as without split-K bit for bit
+          own := gpu.CmGroups(kind, nin, rows, nout);
+          CheckUtf8((own > 0) and (own < groups), '% % x % x %: % work groups',
+            [INFER_DTYPE_NAME[kind], rows, nin, nout, own]);
+          gpu.CmSideGroups := groups;
+          try
+            Run(y4, nil);
+          finally
+            gpu.CmSideGroups := 0;
+          end;
+          CheckUtf8((gpu.CmSplitLinears = splits + 1) and
+            CompareMem(pointer(y4), pointer(y3), rows * nout * 4),
+            '% % x % x % side by side: no input ranges',
+            [INFER_DTYPE_NAME[kind], rows, nin, nout]);
+          // side by side with fewer: split on its own work groups, as before
+          gpu.CmSideGroups := groups - 1;
+          try
+            Run(y4, nil);
+          finally
+            gpu.CmSideGroups := 0;
+          end;
+          CheckUtf8((gpu.CmSplitLinears = splits + 2) and
+            CompareMem(pointer(y4), pointer(y2), rows * nout * 4),
+            '% % x % x % side by side below the budget: split as alone',
+            [INFER_DTYPE_NAME[kind], rows, nin, nout]);
+          // RecordLinearParts (no bias): the partial sums left in the scratch,
+          // summed here in their order - y2 (splitsum.comp) bit for bit
+          if b = nil then
+          begin
+            folds := gpu.CmSplitFolds;
+            vk.BatchBegin;
+            try
+              pb := gpu.RecordLinearParts(xb, rows, nin,
+                InferWeight(pointer(wq), kind), nout, yb, ns);
+            except
+              vk.BatchAbort;
+              raise;
+            end;
+            vk.BatchSubmit;
+            CheckUtf8((ns > 1) and (pb <> yb) and (gpu.CmSplitFolds = folds + 1),
+              '% % x % x %: % partial sums left', [INFER_DTYPE_NAME[kind], rows,
+              nin, nout, ns]);
+            if ns > 1 then
+            begin
+              SetLength(pp, ns * rows * nout);
+              vk.Download(pb, 0, pointer(pp), ns * rows * nout * 4);
+              SetLength(y4, rows * nout);
+              for o := 0 to rows * nout - 1 do
+              begin
+                sum := pp[o];
+                for k := 1 to ns - 1 do
+                  sum := sum + pp[k * rows * nout + o];
+                y4[o] := sum;
+              end;
+              CheckUtf8(CompareMem(pointer(y4), pointer(y2), rows * nout * 4),
+                '% % x % x %: the partial sums summed as splitsum.comp',
+                [INFER_DTYPE_NAME[kind], rows, nin, nout]);
+            end;
+          end;
         finally
           yb.Free;
           xb.Free;
@@ -1939,11 +2000,14 @@ var
   id: integer;
   seq: TIntegerDynArray;
   units, cmRuns: Int64;
-  lf: array[0..2] of TSingleDynArray;
-  conv, fills, merged: array[0..2] of Int64;
+  lf: array[0..3] of TSingleDynArray;
+  conv, fills, merged, folds: array[0..3] of Int64;
   mode: integer;
   keys: integer;
-  fused: boolean;
+  fused, folded: boolean;
+  long: TIntegerDynArray;
+  chunk: PtrInt;
+  splits: Int64;
 
   procedure HalfScratchRefused(aGpu: TInferVulkanBackend; aModel: TQwen3Model);
   const
@@ -2126,15 +2190,19 @@ begin
         // same kernels, their half floats unused (UseHalfInputsWritten false):
         // the products convert the float output of those kernels, which must
         // be the same too; key ranges of 64 keys, so that attnmerge.comp makes
-        // the input of the O projection
+        // the input of the O projection; mode 3 as mode 1 with the partial
+        // sums of the O and down projections summed by splitsum.comp instead
+        // of addnorm.comp (FoldSplitSums false) - the same logits too
         keys := vk.FlashCmSplitKeys;
         fused := vk.FuseHalfInputs;
+        folded := vk.FoldSplitSums;
         vk.FlashCmSplitKeys := 64;
         try
-          for mode := 0 to 2 do
+          for mode := 0 to 3 do
           begin
             vk.FuseHalfInputs := mode > 0;
-            gpu.UseHalfInputsWritten := mode < 2;
+            gpu.UseHalfInputsWritten := mode <> 2;
+            vk.FoldSplitSums := mode <> 3;
             FreeAndNil(c2);
             c2 := vk.NewContext;
             SetLength(lf[mode], v);
@@ -2142,13 +2210,16 @@ begin
             conv[mode] := gpu.CmHalfConversions;
             fills[mode] := gpu.CmHalfFills;
             merged[mode] := vk.FlashCmSplitRuns;
+            folds[mode] := gpu.CmSplitFolds;
             vk.Forward(c2, pointer(seq), length(seq), pointer(lf[mode]));
             conv[mode] := gpu.CmHalfConversions - conv[mode];
             fills[mode] := gpu.CmHalfFills - fills[mode];
             merged[mode] := vk.FlashCmSplitRuns - merged[mode];
+            folds[mode] := gpu.CmSplitFolds - folds[mode];
           end;
         finally
           vk.FuseHalfInputs := fused;
+          vk.FoldSplitSums := folded;
           gpu.UseHalfInputsWritten := true;
           vk.FlashCmSplitKeys := keys;
         end;
@@ -2159,6 +2230,48 @@ begin
           '% the same logits with the inputs in half floats', [FILES[f]]);
         CheckUtf8(CompareMem(pointer(lf[0]), pointer(lf[2]), v * 4),
           '% the same logits from the float output of those kernels', [FILES[f]]);
+        // the O projection of each layer, the down projection of all but
+        // the last, where split over their inputs
+        AddConsole('% prompt of 160: % partial sums summed by addnorm.comp',
+          [FILES[f], folds[1]]);
+        CheckUtf8(CompareMem(pointer(lf[1]), pointer(lf[3]), v * 4),
+          '% the same logits with the partial sums summed by splitsum.comp',
+          [FILES[f]]);
+        // with split-K (none where its scratch could not be made): the O
+        // projections of all layers, the down projections of all but the
+        // last; FoldSplitSums and FuseHalfInputs are at their defaults here
+        if gpu.CmSplitGroups > 0 then
+          CheckUtf8(folds[1] = 2 * model.Config.Layers - 1, '% % partial sums ' +
+            'folded', [FILES[f], folds[1]]);
+        CheckUtf8(folds[3] = 0, '% % partial sums folded without FoldSplitSums',
+          [FILES[f], folds[3]]);
+        // one chunk of 512 rows (Qwen3-0.6B): Q, K and V (128 + 64 + 64 work
+        // groups) fill the split budget side by side (CmSideGroups), so only the O and
+        // down projections (64 each) run in input ranges, all but the last
+        // down folded - with the budget per product, Q, K and V would split
+        // too (5 per layer)
+        if gpu.CmSplitGroups > 0 then
+        begin
+          SetLength(long, 512);
+          for i := 0 to high(long) do
+            long[i] := seq[i mod length(seq)];
+          chunk := Qwen3VulkanChunkRows;
+          Qwen3VulkanChunkRows := 512;
+          try
+            FreeAndNil(c2);
+            c2 := vk.NewContext;
+            splits := gpu.CmSplitLinears;
+            folds[0] := gpu.CmSplitFolds;
+            vk.Forward(c2, pointer(long), length(long), pointer(lf[0]));
+            splits := gpu.CmSplitLinears - splits;
+            folds[0] := gpu.CmSplitFolds - folds[0];
+          finally
+            Qwen3VulkanChunkRows := chunk;
+          end;
+          CheckUtf8((splits = 2 * model.Config.Layers) and
+            (folds[0] = 2 * model.Config.Layers - 1), '% 512 rows: % products ' +
+            'in input ranges, % folded', [FILES[f], splits, folds[0]]);
+        end;
         if not gpu.UseCmHalf then
           // no device memory for the scratch: the products convert their
           // tiles, nothing to count
@@ -4609,9 +4722,11 @@ end;
 
 procedure TTestInferVulkan.RowNormsMatchCpu;
 type
+  // rmsnorm.comp reads the first three, addnorm.comp all four
   TNormPush = record
     Rows, Cols: cardinal;
     Eps: single;
+    Splits: cardinal;
   end;
 const
   ROWS: array[0..2] of PtrInt = (1, 3, 1);
@@ -4621,8 +4736,9 @@ var
   ref: TInferCpuBackend;
   g, k, r, c, i, groups: PtrInt;
   norm, add: TInferVkPipeline;
-  x, t, w, y, xc, yc, xs: TSingleDynArray;
-  bx, bt, bw, by: TInferVkBuffer;
+  x, t, w, y, xc, yc, xs, tp: TSingleDynArray;
+  bx, bt, bw, by, bp: TInferVkBuffer;
+  sum: single;
   push: TNormPush;
   e: double;
 
@@ -4679,6 +4795,7 @@ begin
           push.Rows := r;
           push.Cols := c;
           push.Eps := 1e-6;
+          push.Splits := 1;
           bx := Up(x);
           bt := Up(t);
           bw := Up(w);
@@ -4713,6 +4830,39 @@ begin
             e := RelError(pointer(xc), pointer(y), r * c);
             CheckUtf8(e <= 1e-5, 'rmsnorm % x % in place in groups of %: relative error %',
               [r, c, groups, e]);
+            // addnorm with t as 3 partial sums of a split product (backlog
+            // B31 P2): summed in their order as splitsum.comp, so the residual
+            // is that of x + ((p0 + p1) + p2) in floats, bit for bit - a scale
+            // of sqrt(3) so that the values fill their mantissas (Fill alone
+            // gives multiples of 2^-22, whose sums are exact in any order)
+            Fill(tp, 3 * r * c, 64 + k, 1.7320508);
+            SetLength(xs, r * c);
+            for i := 0 to r * c - 1 do
+            begin
+              sum := tp[i];
+              sum := sum + tp[r * c + i];
+              sum := sum + tp[2 * r * c + i];
+              xs[i] := x[i];
+              xs[i] := xs[i] + sum;
+            end;
+            fVk.Upload(bx, 0, pointer(x), r * c * 4);
+            bp := Up(tp);
+            try
+              push.Splits := 3;
+              fVk.Run(add, [bx, bp, bw, by], @push, r);
+              push.Splits := 1;
+            finally
+              bp.Free;
+            end;
+            fVk.Download(bx, 0, pointer(xc), r * c * 4);
+            fVk.Download(by, 0, pointer(yc), r * c * 4);
+            CheckUtf8(CompareMem(pointer(xc), pointer(xs), r * c * 4),
+              'addnorm % x % in groups of % over 3 partial sums: the residual',
+              [r, c, groups]);
+            ref.RmsNorm(pointer(xs), r, c, pointer(w), push.Eps, pointer(y));
+            e := RelError(pointer(yc), pointer(y), r * c);
+            CheckUtf8(e <= 1e-5, 'addnorm % x % in groups of % over 3 partial ' +
+              'sums: relative error %', [r, c, groups, e]);
           finally
             by.Free;
             bw.Free;
@@ -4735,6 +4885,7 @@ type
   TNormPush = record
     Rows, Cols: cardinal;
     Eps: single;
+    Splits: cardinal;
   end;
   TSwiGluPush = record
     N: cardinal;
@@ -4863,6 +5014,7 @@ begin
           np.Rows := NROWS[k];
           np.Cols := NCOLS[k];
           np.Eps := 1e-6;
+          np.Splits := 1;
           try
             b[0] := Up(x);
             b[1] := Up(x);

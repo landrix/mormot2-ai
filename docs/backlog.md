@@ -81,7 +81,7 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
 
 | Szenario | mormot2-ai | llama.cpp | Verhältnis |
 |---|---|---|---|
-| pp512 | 16.270 (23.700 nach B31 P1, 35.700 nach P2 Schritt 1, 41.100 nach Schritt 2, 50.200 nach Schritt 3, 51.600 nach Schritt 5, 53.800 nach Schritt 6) | 51.843 | 0,31 (0,46; 0,69; 0,79; 0,97; 1,00; 1,04) |
+| pp512 | 16.270 (23.700 nach B31 P1, 35.700 nach P2 Schritt 1, 41.100 nach Schritt 2, 50.200 nach Schritt 3, 51.600 nach Schritt 5, 53.800 nach Schritt 6, 58.000 nach Schritt 7) | 51.843 | 0,31 (0,46; 0,69; 0,79; 0,97; 1,00; 1,04; 1,12) |
 | tg128 @ d512 | 467 | 522 | 0,90 |
 | tg128 @ d0 | 461 (494 nach B32) | 563 | 0,82 (0,88) |
 
@@ -177,10 +177,17 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   - *Plan (offen; (1), (2) und (3) erledigt - Split-K, 32×32 je Subgruppe, Aktivierungen
     einmal je Eingabe in Halbfloats mit gepackten Stores, siehe `CHANGELOG.md` und
     `native-inference.md`, „B31 P2, step 4“ und „step 5“; aus (4) die Halbfloats aus den
-    erzeugenden Kerneln, „step 6“ (2026-12-15): RTX Vulkan pp512/1024/2048/4096 jetzt
-    53.800 / 62.900 / 57.900 / 49.500, GPU-Zeit pp512 8,30 ms):* (4) weitere Fusionen:
-    `splitsum.comp` (0,57 ms in 140 Dispatches bei pp512) in den nachfolgenden Kernel
-    falten (`addnorm`, `qkrope`, `swiglu` summieren die Teilsummen selbst); die erste
+    erzeugenden Kerneln, „step 6“ (2026-12-15); `splitsum.comp` gefaltet bzw. vermieden,
+    „step 7“ (2026-12-15): nebeneinander aufgezeichnete Produkte teilen das Split-Budget,
+    O und down überlassen ihre Teilsummen `addnorm.comp`; RTX Vulkan pp512/1024/2048/4096
+    jetzt 58.000 / 64.400 / 59.400 / 50.700, GPU-Zeit pp512 7,60 ms):* (4) weitere
+    Fusionen: `splitsum.comp` läuft nur noch für das down des letzten Layers (dort folgt
+    `add.comp` statt `addnorm.comp`); `addnorm.comp` liest die Teilsummen in einer Schleife je
+    Zeile (0,45 -> 0,56 ms) - breitere Arbeitsgruppen oder Vektor-Loads wären der nächste
+    Hebel; nebeneinander zählen nur Q/K/V und gate/up (DeltaNet-Projektionen und Experten
+    nicht); kein Test deckt gemischte Gewichtstypen in Q/K/V bzw. gate/up ab (`SideGroups`
+    liefert dort -1, kein gemeinsames Budget) - alle Fixtures sind einheitlich quantisiert,
+    eine Fixture mit z. B. F32-K neben Q8_0-Q/V würde es prüfen (Codex-Review 2026-12-15); die erste
     Norm vor Schicht 0 (`rmsnorm.comp`), GeGLU (Gemma), die Normen der übrigen Blöcke
     und ein Merge vor einem Ausgangs-Gate nutzen `tohalf.comp` weiter. Die Bitgleichheit
     der `-DXHALF`-Builds prüft `HalfWritingKernelsMatchPlain` auf jedem Gerät, auf dem die

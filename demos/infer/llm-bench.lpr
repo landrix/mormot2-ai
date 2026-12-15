@@ -47,6 +47,9 @@
 //   - LAI_FUSE_HALF=0 (vulkan): those half floats converted by tohalf.comp,
 //     not written by the kernels that make the activations
 //     (TQwen3Vulkan.FuseHalfInputs)
+//   - LAI_FOLD_SUMS=0 (vulkan): the partial sums of the split O and down
+//     projections summed by splitsum.comp, not by addnorm.comp
+//     (TQwen3Vulkan.FoldSplitSums)
 //   - LAI_TELEMETRY=1: CPU and board readings during the timed prefill and
 //     decode (mormot.ai.telemetry, every LAI_TELEMETRY_MS = 100 ms), with
 //     the tokens per joule of the board running the model (cuda, vulkan: the
@@ -578,6 +581,8 @@ begin
             TQwen3Vulkan(dev).UseFlashCm := false;
           if GetEnvironmentVariable('LAI_FUSE_HALF') = '0' then
             TQwen3Vulkan(dev).FuseHalfInputs := false;
+          if GetEnvironmentVariable('LAI_FOLD_SUMS') = '0' then
+            TQwen3Vulkan(dev).FoldSplitSums := false;
           TQwen3Vulkan(dev).FlashCmSplitKeys := EnvInt('LAI_FLASH_CM_SPLIT_KEYS', TQwen3Vulkan(dev).FlashCmSplitKeys);
           TQwen3Vulkan(dev).FlashCmSplitGroups := EnvInt('LAI_FLASH_CM_SPLIT_GROUPS', TQwen3Vulkan(dev).FlashCmSplitGroups);
           TQwen3Vulkan(dev).SplitKeys := EnvInt('LAI_SPLIT_KEYS', TQwen3Vulkan(dev).SplitKeys);

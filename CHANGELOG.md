@@ -98,6 +98,18 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **Fewer split products on the matrix units, and the sums of the O and down projections
+  folded into the norm after them** (backlog B31, slice P2): products recorded side by side
+  (Q, K and V; gate and up) share the split-K budget
+  (`TInferVulkanBackend.CmSideGroups`, `CmGroups`), so Q, K and V of 512 rows fill the GPU
+  together without input ranges; the O and down projections leave their partial sums to
+  `addnorm.comp`, which adds them in the order of `splitsum.comp`
+  (`TInferVulkanBackend.RecordLinearParts`, `TQwen3Vulkan.FoldSplitSums`,
+  `LAI_FOLD_SUMS=0` in `llm-bench`). `splitsum.comp` runs once instead of 140 times at
+  pp512. RTX 5090, Qwen3-0.6B Q8_0: pp512 53,800 -> 58,020, pp1024 62,880 -> 64,420,
+  pp2048 58,010 -> 59,440, pp4096 49,590 -> 50,680 tokens/s (llama.cpp b12977: 52,000 /
+  49,200 / 51,500 / 50,400). The logits change in their last bits (another order of the
+  sums).
 - **The kernels that make the inputs of the products on the matrix units write them in
   half floats too** (backlog B31, slice P2): `addnorm.comp` (the norms before the attention
   and the feed-forward block), `swiglu.comp` and `attnmerge.comp` (the merge of the key

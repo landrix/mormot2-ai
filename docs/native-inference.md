@@ -5834,6 +5834,57 @@ its half floats with those `tohalf.comp` makes of them - the same bit for bit. W
 `HalfInputWritten` after the norm, 56 conversions were left; with the two values of a pair
 swapped in `addnorm.comp`, the logits differed - both failed the test.
 
+**B31 P2, step 7: fewer split products and their sums folded (2026-12-15).** After step 6,
+`splitsum.comp` took 0.57 ms of the 8.33 ms of pp512 in 140 dispatches: the Q, K, V, O and
+down projections of every layer split over their inputs, each followed by two barriers and
+the sum. Two changes:
+
+- Products recorded side by side - Q, K and V on the same input, gate and up - share the
+  split budget. `TInferVulkanBackend.CmSideGroups` gives split-K the work groups of all of
+  them (`CmGroups` counts a product's); where they reach `CmSplitGroups` together, none of
+  them is split. Q, K and V of 512 rows of Qwen3-0.6B are 128 + 64 + 64 = 256 work groups:
+  they fill the GPU side by side, with no barrier between them and no sum. Below the budget
+  each product is split on its own work groups as before - a split product runs apart from
+  the others anyway, between its barriers; so too where one of the group does not run on
+  the matrix units (another weight type runs another kernel, possibly with a barrier between them).
+- The O and down projections leave their partial sums to the `addnorm.comp` after them
+  (`TInferVulkanBackend.RecordLinearParts`, `TQwen3Vulkan.FoldSplitSums`): a push constant
+  `splits` makes it read t as that many blocks and add them in the order of
+  `splitsum.comp`, so t is the same bit for bit. Only where nothing comes in between: no
+  output bias, no norm of the block output (Gemma); the down projection not in the last
+  layer (`add.comp` follows there) nor with a layer scalar or per-layer inputs (Gemma 4).
+
+RTX 5090, Qwen3-0.6B Q8_0 (tokens/s, two runs each, alternating with the build of step 6 -
+which measured a little differently here than in its own runs above):
+
+| | pp512 | pp1024 | pp2048 | pp4096 |
+|---|---|---|---|---|
+| step 6 | 53,800 | 62,880 | 58,010 | 49,590 |
+| step 7 | 58,020 | 64,420 | 59,440 | 50,680 |
+| llama.cpp b12977 | 52,000 | 49,200 | 51,500 | 50,400 |
+
+GPU time of pp512 8.33 -> 7.60 ms, `splitsum.comp` 140 -> 1 dispatch (the down projection of
+the last layer); the profile's entries for the products 169 -> 113 (it times what ends with
+a barrier: Q, K and V side by side are one entry now, as gate and up were). Of the two, the shared budget brings most;
+`LAI_FOLD_SUMS=0` (the sums by `splitsum.comp` again) measured 7.72 ms, and folding alone,
+before the shared budget, 8.33 -> 8.18 ms (`addnorm.comp` 0.45 -> 0.56 ms reading the
+partial sums, `splitsum.comp` 0.57 -> 0.35 ms).
+
+The order of the sums changes with the splits, so the logits are no longer those of step 6
+bit for bit (the tests compare them with the CPU as before). `LinearSplitK` checks that a
+product side by side with the whole budget is not split and equals one without split-K bit
+for bit, and that the partial sums `RecordLinearParts` leaves, added in their order, are
+those of `splitsum.comp`; `RowNormsMatchCpu` runs `addnorm.comp` over three partial sums
+against the CPU; `Qwen3GgufMatchesCpu` compares the logits with and without folding (the
+same bit for bit, all 55 sums folded: 28 O, 27 down), and in one chunk of 512 rows counts 56
+split products (O and down; Q, K and V side by side, none) and 55 folds. Counterproofs:
+`CmSideGroups` ignored - 10 checks of `LinearSplitK` failed; the side groups raising each
+product's own count instead (the first version) - 10 others; the model counting none - 140
+split products at 512 rows, 3 checks of `Qwen3GgufMatchesCpu` failed; `addnorm.comp` adding the first block last - 9 checks of
+`RowNormsMatchCpu` and 3 of `Qwen3GgufMatchesCpu` failed (the partial sums of that test had
+to fill their mantissas: `Fill` gives multiples of 2^-22, whose sums are exact in any
+order).
+
 **B31: subgroups of 32 required where the default width differs (PR #6 by flydev,
 2026-12-15).** The kernels on the matrix units are written for subgroups of 32. flydev's AMD RX
 9060 XT reports 64 by default, but 32 to 64 for a pipeline that requires its width

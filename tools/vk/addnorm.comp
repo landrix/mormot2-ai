@@ -7,6 +7,10 @@
 //   waits out the latency of its loads, LOCAL decides how many it does one
 //   after the other
 // - the four buffers never overlap (restrict): loads may pass the stores
+// - splits (backlog B31 P2): t as the partial sums of a split product
+//   (TInferVulkanBackend.RecordLinearParts), splits blocks of rows * cols
+//   values one after another, summed in their order as splitsum.comp does -
+//   the same t bit for bit, without that dispatch; 1 (or 0): t as it is
 // - XHALF (backlog B31 P2): y in half floats too, into yh (binding 4) as
 //   tohalf.comp writes them (packFloat2x16 of float16_t pairs) - the input of
 //   the next products on the matrix units, which then need no conversion; y
@@ -33,6 +37,7 @@ layout(std430, binding = 4) restrict writeonly buffer BufH { uint yh[]; };
 layout(push_constant) uniform Push {
   uint rows, cols;
   float eps;
+  uint splits;
 } p;
 
 shared float partial[LOCAL];
@@ -41,10 +46,14 @@ void main()
 {
   uint t = gl_LocalInvocationID.x;
   uint base = gl_WorkGroupID.x * p.cols;
+  uint n = p.rows * p.cols;
   float s = 0.0;
   for (uint c = t; c < p.cols; c += uint(LOCAL))
   {
-    float a = x[base + c] + tt[base + c];
+    float v = tt[base + c];
+    for (uint k = 1u; k < p.splits; k++)
+      v += tt[k * n + base + c];
+    float a = x[base + c] + v;
     x[base + c] = a;
     s += a * a;
   }

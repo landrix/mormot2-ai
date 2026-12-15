@@ -206,6 +206,11 @@ type
     // (TInferVulkanBackend.HalfInputOf) - with CoopMat only (shaderFloat16)
     fAddNormXh, fSwiGluXh, fMergeXh: TInferVkPipeline;
     fFuseHalf: boolean;
+    // the O and down projections leave their partial sums of split-K to
+    // addnorm.comp (B31 P2): no splitsum.comp for them; RecordDense's output
+    fFoldSums: boolean;
+    fDenseOut: TInferVkBuffer;
+    fDenseSplits: integer;
     fUseFlash, fKvF16, fUseDecode: boolean;
     fDecodeKeys: integer;
     fEpoch: integer; // the backend's WeightEpoch of the uploaded weights
@@ -227,18 +232,30 @@ type
       out aPlan: TVkAttentionPlan);
     /// SwiGLU or GeGLU (Config.Activation) of aCount values
     procedure RecordGlu(aGate, aUp: TInferVkBuffer; aCount: PtrInt);
-    /// the dense feed-forward block of layer aLayer: fDevH in, fDevTmp out
-    procedure RecordDense(aCtx: TQwen3VkContext; aLayer, aRows: PtrInt);
+    /// the dense feed-forward block of layer aLayer: fDevH in, fDevTmp out -
+    // with aFold, the down projection's partial sums may be left for the next
+    // kernel (TInferVulkanBackend.RecordLinearParts): its output then in
+    // fDenseOut as fDenseSplits blocks (else fDevTmp and 1)
+    procedure RecordDense(aCtx: TQwen3VkContext; aLayer, aRows: PtrInt;
+      aFold: boolean = false);
     // the buffer for the half floats of x, the input of products of aRows x
     // aIn on weights of aType, written by the kernel that makes x (nil: the
     // plain kernel)
     function HalfOut(aX: TInferVkBuffer; aRows, aIn: PtrInt;
       aType: TInferDType): TInferVkBuffer;
+    // aSide plus the work groups of one more product side by side on the
+    // matrix units (TInferVulkanBackend.CmSideGroups) - -1 once a product of
+    // the group runs elsewhere (another weight type): another kernel between
+    // them (and its barrier, a new conversion to half floats) - then none
+    // counts, each product splits on its own; -1 stays -1
+    function SideGroups(aType: TInferDType; aIn, aRows, aOut: PtrInt;
+      aSide: Int64): Int64;
     // the residual and the next norm (addnorm.comp): aX += aT, aY = norm(aX)
     // - aRows of aCols; in half floats too where aFuse and the products on
-    // aY, on weights of aNextType, take them
+    // aY, on weights of aNextType, take them; aT as aSplits partial sums
+    // (RecordLinearParts), or 1
     procedure RecordAddNorm(aX, aT, aWeight, aY: TInferVkBuffer; aRows, aCols: PtrInt;
-      aFuse: boolean; aNextType: TInferDType);
+      aFuse: boolean; aNextType: TInferDType; aSplits: integer);
     /// Gemma 4 E2B / E4B: the per-layer inputs of every layer from fDevX (the
     // scaled embeddings) and the table rows in fDevPle, into fDevPle
     procedure RecordPerLayerInputs(aCtx: TQwen3VkContext; aRows: PtrInt);
@@ -388,6 +405,15 @@ type
     // HalfInputOf); false: for comparisons
     property FuseHalfInputs: boolean
       read fFuseHalf write fFuseHalf;
+    /// the O and down projections split over their inputs (split-K on the
+    // matrix units, backlog B31 P2) leave their partial sums to the residual
+    // and norm after them (addnorm.comp sums them as splitsum.comp would:
+    // the same values, one dispatch less each) - where nothing else comes in
+    // between: no output bias, no norm of the block output; the down
+    // projection not in the last layer, nor with a layer scalar or per-layer
+    // inputs (Gemma 4); on by default; false: for comparisons
+    property FoldSplitSums: boolean
+      read fFoldSums write fFoldSums;
     /// the layers recorded through flashcm.comp so far (for the tests)
     property FlashCmRuns: Int64
       read fFlashCmRuns;
@@ -463,6 +489,14 @@ type
   TNormPush = record
     Rows, Cols: cardinal;
     Eps: single;
+  end;
+
+  /// addnorm.comp: t as Splits partial sums (TInferVulkanBackend.
+  // RecordLinearParts), 1: as it is
+  TAddNormPush = record
+    Rows, Cols: cardinal;
+    Eps: single;
+    Splits: cardinal;
   end;
 
   TAttentionPush = record
@@ -1014,14 +1048,15 @@ begin
   case wide of
     1024:
       fAddNorm := TInferVkPipeline.Create(fVk, @SPV_ADDNORM1024,
-        length(SPV_ADDNORM1024), 4, SizeOf(TNormPush));
+        length(SPV_ADDNORM1024), 4, SizeOf(TAddNormPush));
     512:
       fAddNorm := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512, length(SPV_ADDNORM512),
-        4, SizeOf(TNormPush));
+        4, SizeOf(TAddNormPush));
   else
     fAddNorm := TInferVkPipeline.Create(fVk, @SPV_ADDNORM, length(SPV_ADDNORM), 4,
-      SizeOf(TNormPush));
+      SizeOf(TAddNormPush));
   end;
+  fFoldSums := true;
   fQkRope.Name := 'qkrope';
   fQkRope16.Name := 'qkrope';
   fAddNorm.Name := 'addnorm';
@@ -1032,13 +1067,13 @@ begin
     case wide of
       1024:
         fAddNormXh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM1024_XH,
-          length(SPV_ADDNORM1024_XH), 5, SizeOf(TNormPush));
+          length(SPV_ADDNORM1024_XH), 5, SizeOf(TAddNormPush));
       512:
         fAddNormXh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM512_XH,
-          length(SPV_ADDNORM512_XH), 5, SizeOf(TNormPush));
+          length(SPV_ADDNORM512_XH), 5, SizeOf(TAddNormPush));
     else
       fAddNormXh := TInferVkPipeline.Create(fVk, @SPV_ADDNORM_XH,
-        length(SPV_ADDNORM_XH), 5, SizeOf(TNormPush));
+        length(SPV_ADDNORM_XH), 5, SizeOf(TAddNormPush));
     end;
     fAddNormXh.Name := 'addnorm';
     fSwiGluXh := TInferVkPipeline.Create(fVk, @SPV_SWIGLU_XH, length(SPV_SWIGLU_XH),
@@ -2178,20 +2213,31 @@ begin
     RecordSwiGlu(aGate, aUp, aCount);
 end;
 
-procedure TQwen3Vulkan.RecordDense(aCtx: TQwen3VkContext; aLayer, aRows: PtrInt);
+procedure TQwen3Vulkan.RecordDense(aCtx: TQwen3VkContext; aLayer, aRows: PtrInt;
+  aFold: boolean);
 var
   ly: ^TQwen3Layer;
   h, f: PtrInt;
   hx: TInferVkBuffer;
   push: TSwiGluPush;
+  side: Int64;
 begin
   ly := @fModel.Layers[aLayer];
   h := fModel.Config.Hidden;
   f := fModel.FfnWidth(aLayer); // Gemma 4 E2B: twice as wide in some layers
   // gate and up side by side (a product split over its inputs brings two
   // barriers), the activation, down
-  fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.Gate, f, aCtx.fDevGate, false);
-  fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.Up, f, aCtx.fDevUp);
+  side := SideGroups(ly^.Up.DType, h, aRows, f,
+    SideGroups(ly^.Gate.DType, h, aRows, f, 0)); // as Q, K and V
+  if side < 0 then
+    side := 0;
+  fBackend.CmSideGroups := side;
+  try
+    fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.Gate, f, aCtx.fDevGate, false);
+    fBackend.RecordLinear(aCtx.fDevH, aRows, h, ly^.Up, f, aCtx.fDevUp);
+  finally
+    fBackend.CmSideGroups := 0;
+  end;
   // SwiGLU in half floats too where down takes them (two values per
   // invocation)
   hx := nil;
@@ -2208,7 +2254,28 @@ begin
   end
   else
     RecordGlu(aCtx.fDevGate, aCtx.fDevUp, aRows * f);
-  fBackend.RecordLinear(aCtx.fDevGate, aRows, f, ly^.Down, h, aCtx.fDevTmp);
+  if aFold then
+    fDenseOut := fBackend.RecordLinearParts(aCtx.fDevGate, aRows, f, ly^.Down, h,
+      aCtx.fDevTmp, fDenseSplits)
+  else
+  begin
+    fBackend.RecordLinear(aCtx.fDevGate, aRows, f, ly^.Down, h, aCtx.fDevTmp);
+    fDenseOut := aCtx.fDevTmp;
+    fDenseSplits := 1;
+  end;
+end;
+
+function TQwen3Vulkan.SideGroups(aType: TInferDType; aIn, aRows, aOut: PtrInt;
+  aSide: Int64): Int64;
+var
+  g: Int64;
+begin
+  result := -1;
+  if aSide < 0 then
+    exit;
+  g := fBackend.CmGroups(aType, aIn, aRows, aOut);
+  if g > 0 then
+    result := aSide + g;
 end;
 
 function TQwen3Vulkan.HalfOut(aX: TInferVkBuffer; aRows, aIn: PtrInt;
@@ -2221,14 +2288,15 @@ begin
 end;
 
 procedure TQwen3Vulkan.RecordAddNorm(aX, aT, aWeight, aY: TInferVkBuffer;
-  aRows, aCols: PtrInt; aFuse: boolean; aNextType: TInferDType);
+  aRows, aCols: PtrInt; aFuse: boolean; aNextType: TInferDType; aSplits: integer);
 var
-  push: TNormPush;
+  push: TAddNormPush;
   hx: TInferVkBuffer;
 begin
   push.Rows := aRows;
   push.Cols := aCols;
   push.Eps := fModel.Config.RmsEps;
+  push.Splits := aSplits;
   hx := nil;
   if aFuse then
     hx := HalfOut(aY, aRows, aCols, aNextType);
@@ -2312,7 +2380,10 @@ var
   sc: TScalePush;
   sinks: TInferVkBuffer;
   part: TInferVkBuffer;
-  device, share, parts: boolean;
+  side: Int64; // the work groups of Q, K and V together (CmSideGroups)
+  device, share, parts, foldDown, nextNorm: boolean;
+  t: TInferVkBuffer; // the block output for addnorm.comp, as ts partial sums
+  ts: integer;
 begin
   c := fModel.Config;
   n := aCount;
@@ -2494,6 +2565,8 @@ begin
       if l >= fModel.SharedTail then
         aCtx.fTailRows := m;
       ly := @fModel.Layers[l];
+      t := aCtx.fDevTmp;
+      ts := 1;
       if c.Spec[l].Mixer = dmDeltaNet then
         RecordDeltaNet(aCtx, l, m)
       else
@@ -2518,29 +2591,45 @@ begin
         // inputs brings two), then per head the norms, rotary
         // positions and the store of k and v into the cache
         // (a shared layer: no K and V after it, the barrier comes with Q)
-        if c.Spec[l].OutputGate then
-          // per head the query, then its gate - apart after the projections
-          fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.Q, 2 * qw, aCtx.fDevQg, share)
-        else
-          fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.Q, qw, aCtx.fDevQ, share, nil,
-            ly^.QBias);
-        // K=V (Gemma 4): the raw keys are the values, read before qkrope.comp
-        // norms the keys (it only reads k); a shared layer: bound, not read
-        if share then
-          vb := aCtx.fDevV
-        else if c.Spec[l].KIsV then
+        // split-K counts their work groups together (CmSideGroups): filling
+        // the GPU side by side, they need no input ranges
+        side := SideGroups(ly^.Q.DType, h, m, qw * (1 + ord(c.Spec[l].OutputGate)), 0);
+        if not share then
         begin
-          fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.K, kvw, aCtx.fDevK, true, nil,
-            ly^.KBias);
-          vb := aCtx.fDevK;
-        end
-        else
-        begin
-          fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.K, kvw, aCtx.fDevK, false, nil,
-            ly^.KBias);
-          fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.V, kvw, aCtx.fDevV, true, nil,
-            ly^.VBias);
-          vb := aCtx.fDevV;
+          side := SideGroups(ly^.K.DType, h, m, kvw, side);
+          if not c.Spec[l].KIsV then
+            side := SideGroups(ly^.V.DType, h, m, kvw, side);
+        end;
+        if side < 0 then
+          side := 0; // a product of the group runs elsewhere: none counts
+        fBackend.CmSideGroups := side;
+        try
+          if c.Spec[l].OutputGate then
+            // per head the query, then its gate - apart after the projections
+            fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.Q, 2 * qw, aCtx.fDevQg, share)
+          else
+            fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.Q, qw, aCtx.fDevQ, share, nil,
+              ly^.QBias);
+          // K=V (Gemma 4): the raw keys are the values, read before qkrope.comp
+          // norms the keys (it only reads k); a shared layer: bound, not read
+          if share then
+            vb := aCtx.fDevV
+          else if c.Spec[l].KIsV then
+          begin
+            fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.K, kvw, aCtx.fDevK, true, nil,
+              ly^.KBias);
+            vb := aCtx.fDevK;
+          end
+          else
+          begin
+            fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.K, kvw, aCtx.fDevK, false, nil,
+              ly^.KBias);
+            fBackend.RecordLinear(aCtx.fDevH, m, h, ly^.V, kvw, aCtx.fDevV, true, nil,
+              ly^.VBias);
+            vb := aCtx.fDevV;
+          end;
+        finally
+          fBackend.CmSideGroups := 0;
         end;
         if c.Spec[l].OutputGate then
           fVk.BatchDispatch(fSplitGate, [aCtx.fDevQg, aCtx.fDevQ, aCtx.fDevGateQ], @split,
@@ -2636,15 +2725,29 @@ begin
         end;
         if c.Spec[l].OutputGate then
           RecordElementwise(fGateMul, [aCtx.fDevAttn, aCtx.fDevGateQ], m * qw);
-        fBackend.RecordLinear(aCtx.fDevAttn, m, qw, ly^.O, h, aCtx.fDevTmp, true, nil,
-          ly^.OBias);
+        // its partial sums summed by the addnorm.comp after it (no bias, no
+        // norm in between)
+        if fFoldSums and (ly^.OBias = nil) and not c.SandwichNorm then
+          t := fBackend.RecordLinearParts(aCtx.fDevAttn, m, qw, ly^.O, h,
+            aCtx.fDevTmp, ts)
+        else
+          fBackend.RecordLinear(aCtx.fDevAttn, m, qw, ly^.O, h, aCtx.fDevTmp, true,
+            nil, ly^.OBias);
         // Gemma: the attention output normed before the residual
         if c.SandwichNorm then
           RecordNorm(aCtx.fDevTmp, m, h, ly^.AttnNorm, aCtx.fDevTmp);
       end;
       // residual and the feed-forward pre-norm, then the block
-      RecordAddNorm(aCtx.fDevX, aCtx.fDevTmp, Vector(ly^.PostNorm, h), aCtx.fDevH,
-        m, h, c.Spec[l].Ffn = dfDense, ly^.Gate.DType);
+      RecordAddNorm(aCtx.fDevX, t, Vector(ly^.PostNorm, h), aCtx.fDevH,
+        m, h, c.Spec[l].Ffn = dfDense, ly^.Gate.DType, ts);
+      // the residual and the next layer's input norm in one addnorm.comp at
+      // the end of the layer (below) - then the down projection's partial
+      // sums summed by it where nothing comes in between
+      nextNorm := (l < c.Layers - 1) and (ly^.Scalar = nil) and (w = 0);
+      foldDown := fFoldSums and nextNorm and (c.Spec[l].Ffn = dfDense) and
+        not c.SandwichNorm;
+      t := aCtx.fDevTmp;
+      ts := 1;
       case c.Spec[l].Ffn of
         dfMoe:
           if device then
@@ -2672,7 +2775,11 @@ begin
             RecordElementwise(fAdd, [aCtx.fDevTmp, aCtx.fDevMoeOut, aCtx.fDevTmp], m * h);
           end;
       else
-        RecordDense(aCtx, l, m);
+        begin
+          RecordDense(aCtx, l, m, foldDown);
+          t := fDenseOut;
+          ts := fDenseSplits;
+        end;
       end;
       // the rest of the layer (the experts may have left a batch with 2 sets
       // to spare), with the per-layer input
@@ -2689,10 +2796,10 @@ begin
       // the residual, and the input norm of the next layer - Gemma 4 gates
       // the per-layer input in, then scales the whole state by the layer
       // scalar in between
-      if (l < c.Layers - 1) and (ly^.Scalar = nil) and (w = 0) then
-        RecordAddNorm(aCtx.fDevX, aCtx.fDevTmp,
+      if nextNorm then
+        RecordAddNorm(aCtx.fDevX, t,
           Vector(fModel.Layers[l + 1].InputNorm, h), aCtx.fDevH, m, h,
-          c.Spec[l + 1].Mixer = dmAttention, fModel.Layers[l + 1].Q.DType)
+          c.Spec[l + 1].Mixer = dmAttention, fModel.Layers[l + 1].Q.DType, ts)
       else
       begin
         RecordElementwise(fAdd, [aCtx.fDevX, aCtx.fDevTmp, aCtx.fDevX], m * h);
