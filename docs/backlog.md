@@ -100,13 +100,24 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   Split-K, RTX CUDA pp512/1024/2048/4096 23.980 / 26.480 / 21.200 / 15.350 -> 35.630 /
   35.940 / 27.370 / 18.400 (Vulkan 59.640 / 65.350 / 60.180 / 51.230).
   - *Offen nach P3 Schritt 1:* (a) Attention im CUDA-Prefill auf den Tensor-Kernen (das
-    Gegenstück zu `flashcm.comp`): bei pp2048 (zwei Stücke von 1024 Zeilen) sind die Produkte
-    nur noch etwa 28 von 74 ms (`linear-bench` mit `LAI_ROWS=1024`: 13,84 ms je Stück), der
-    Rest ist ohne CUDA-Profil nicht aufgeteilt - zuerst messen (Profil je Kernel, wie
-    `LAI_VULKAN_PROFILE`). (b) Die Produkte selbst: bei 512 Zeilen 8,1 ms gegen 5,3 ms auf
-    Vulkan (Schritt 3, mit 32x32 je Subgruppe und Halbfloats einmal je Eingabe seither
-    weniger); Kandidaten wie auf Vulkan: Aktivierungen einmal in Halbfloats statt je Block
-    umrechnen, `ldmatrix`, längere K-Schritte, `splitsum` in den folgenden Kernel falten.
+    Gegenstück zu `flashcm.comp`): Das CUDA-Profil (P3 Schritt 2, erledigt 2026-12-15 -
+    siehe `CHANGELOG.md` und `native-inference.md`, „B31 P3, step 2“; `LAI_CUDA_PROFILE=1`)
+    zeigt bei pp2048 `attention16` 36,3 von 70,3 ms GPU-Zeit, `gemmmma` 26,0, `splitsum`
+    3,9; bei pp512 `gemmmma` 7,8, `attention16` 2,8, `splitsum` 1,3 von 13,8 ms. Nächster
+    Schritt: die Prefill-Attention auf den Tensor-Kernen. (b) Die Produkte selbst: bei 512
+    Zeilen 8,1 ms gegen 5,3 ms auf Vulkan (Schritt 3, mit 32x32 je Subgruppe und
+    Halbfloats einmal je Eingabe seither weniger); Kandidaten wie auf Vulkan: Aktivierungen
+    einmal in Halbfloats statt je Block umrechnen, `ldmatrix`, längere K-Schritte, und
+    `splitsum` (bei pp512 ein Sechstel der Produkte) wie auf Vulkan (P2 Schritt 7) mit den
+    Teilsummen von O und down in `addnorm` falten. (g) Das CUDA-Profil bläht ohne Graphen
+    die kleinen Decode-Kernel auf (5,92 statt 3,04 ms je Token): Die GPU läuft zwischen den
+    zusätzlichen Event-Aufrufen leer, und der Launch durch den Host fällt dann zwischen die
+    beiden Events einer Operation. Für Anteile taugt es, für absolute Zeiten kleiner Kernel
+    ohne Graphen nicht. Kein Plan, solange niemand diese Zahlen braucht; sonst Events nur um
+    Gruppen von Operationen (Review 2026-12-15). (h) Ein eigener Kernel namens `copy`,
+    `upload`, `download`, `graph` oder `kernel` wird im CUDA-Profil mit diesen
+    Operationen zusammengezählt (dokumentiert, kein mitgelieferter Kernel heißt so; Codex-
+    Review 2026-12-15). Nächster Schritt nur bei Bedarf: Operationsart mit in den Schlüssel.
     (c) Das Split-Budget (1024 Blöcke) ist nur auf der RTX 5090 gemessen; auf kleineren
     NVIDIA-GPUs ggf. an der Zahl der Multiprozessoren ausrichten. (d) m16n8k16 (ab
     `compute_80`) bräuchte ein zweites PTX-Ziel. (e) Halbfloat-Bereich (Codex-Review

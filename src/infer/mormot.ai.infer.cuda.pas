@@ -129,6 +129,17 @@ type
       {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
     GraphExecDestroy: function(aExec: TCuHandle): TCuResult;
       {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
+    /// optional (nil when the driver lacks one): only for TInferCuda.Profile
+    EventCreate: function(out aEvent: TCuHandle; aFlags: cardinal): TCuResult;
+      {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
+    EventRecord: function(aEvent, aStream: TCuHandle): TCuResult;
+      {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
+    EventSynchronize: function(aEvent: TCuHandle): TCuResult;
+      {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
+    EventElapsedTime: function(out aMs: single; aStart, aEnd: TCuHandle): TCuResult;
+      {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
+    EventDestroy: function(aEvent: TCuHandle): TCuResult;
+      {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
     MemcpyDtoDAsync: function(aDst, aSrc: TCuDevicePtr; aBytes: PtrUInt;
       aStream: TCuHandle): TCuResult;
       {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
@@ -143,6 +154,20 @@ type
   end;
 
   TInferCuda = class;
+
+  /// TInferCuda.Profile: one timed operation - an event recorded on the
+  // stream right before it, one right after it
+  TInferCuProfileMark = record
+    Start, Stop: TCuHandle;
+    Tag: RawUtf8;
+  end;
+
+  /// TInferCuda.Profile: the name of a kernel of TInferCuModule.Kernel
+  TInferCuKernelName = record
+    Kernel: TCuHandle;
+    Module: TObject;
+    Name: RawUtf8;
+  end;
 
   /// a module loaded from PTX, with its kernels looked up by name
   TInferCuModule = class
@@ -203,7 +228,42 @@ type
     fTotalMemory: Int64;
     fStream: TCuHandle;
     fCapturing: boolean;
+    // Profile: the operations timed since the last wait (fMarkCount
+    // complete ones, fMarkPending: the start of one more recorded), the
+    // summed times per name
+    fProfile: boolean;
+    fMarkPending: boolean;
+    fMarks: array of TInferCuProfileMark;
+    fMarkCount: integer;
+    fProfName: TRawUtf8DynArray;
+    fProfNs, fProfCount: TInt64DynArray;
+    // the names of the kernels of TInferCuModule.Kernel, under fKernelLock:
+    // modules may be made on other threads than the one launching
+    fKernelLock: TLightLock;
+    fKernelNames: array of TInferCuKernelName;
+    fKernelCount: integer;
     procedure Load(var aProc; aName: PAnsiChar);
+    // Profile: true when operations are timed now (not during a capture)
+    function Profiling: boolean;
+    // Profile: the start event before an operation, the stop event named
+    // aTag after it (only when its start was recorded) - neither raises: a
+    // failing event call drops the operations not summed yet and turns
+    // Profile off
+    procedure ProfileBefore;
+    procedure ProfileAfter(const aTag: RawUtf8);
+    // ProfileAfter in two halves: the stop event first (false: none), then
+    // the name - so that looking up a kernel's name is not in its time
+    function ProfileStop: boolean;
+    procedure ProfileDone(const aTag: RawUtf8);
+    // Profile: the times of the operations timed so far into the sums, once
+    // the stream was waited for (aWait: wait for the last one first); never
+    // raises
+    procedure ProfileCollect(aWait: boolean);
+    procedure ProfileFail;
+    // the name of a kernel of TInferCuModule.Kernel, 'kernel' for another
+    function KernelName(aKernel: TCuHandle): RawUtf8;
+    procedure KernelAdd(aKernel: TCuHandle; aModule: TObject; const aName: RawUtf8);
+    procedure KernelRemove(aModule: TObject);
     /// raise EInferCuda with the driver's name of aResult when it is no success
     procedure Check(aResult: TCuResult; const aCall: RawUtf8);
     /// make the context current on this thread (every public method does)
@@ -250,6 +310,30 @@ type
     procedure CaptureAbort;
     /// release an executable graph of CaptureEnd and set aExec to nil
     procedure GraphFree(var aExec: TCuHandle);
+    /// true when the driver has the event functions Profile needs
+    function HasEvents: boolean;
+    /// true: every kernel, copy and graph launched outside a capture gets a
+    // CUDA event right before it and one right after it on the stream, and
+    // the time between the two is summed per kernel name ('copy', 'upload',
+    // 'download', 'graph' for the others, 'kernel' for a kernel not of
+    // TInferCuModule.Kernel: a kernel of one of these names is summed with
+    // them) whenever the host waits, or after 2048 operations
+    // - what lies between the stop event of one operation and the start
+    // event of the next is in neither; when the GPU ran out of work, what
+    // the host did between the two events of an operation (its launch) is
+    // in its time
+    // - no effect without HasEvents; a failing event call turns it off again
+    // instead of raising
+    property Profile: boolean read fProfile write fProfile;
+    /// the summed GPU time per name since ProfileReset, longest first
+    function ProfileText: RawUtf8;
+    /// the GPU time of every name together since ProfileReset, in nanoseconds
+    function ProfileNs: Int64;
+    /// forget the summed times
+    procedure ProfileReset;
+    /// the summed time and count of one name since ProfileReset - false
+    // (both 0) when it did not run
+    function ProfileOf(const aName: RawUtf8; out aNs, aCount: Int64): boolean;
     /// true between CaptureBegin and CaptureEnd / CaptureAbort
     property Capturing: boolean read fCapturing;
     property Api: TInferCuApi read fApi;
@@ -337,6 +421,8 @@ destructor TInferCuModule.Destroy;
 var
   fpu: TCudaFpu;
 begin
+  if fCuda <> nil then
+    fCuda.KernelRemove(self); // its handles die with the module
   if fModule <> nil then
   begin
     fpu := CudaFpuEnter;
@@ -367,6 +453,8 @@ begin
   finally
     CudaFpuLeave(fpu);
   end;
+  // the label of the kernel in TInferCuda.ProfileText
+  fCuda.KernelAdd(result, self, aName);
 end;
 
 
@@ -425,9 +513,12 @@ begin
   try
     fCuda.Use;
     // on the stream of the kernels, then waited for: in order with them
+    fCuda.ProfileBefore;
     fCuda.Check(fCuda.fApi.MemcpyHtoDAsync(fPtr + aOffset, aSource, aBytes,
       fCuda.fStream), 'cuMemcpyHtoDAsync');
+    fCuda.ProfileAfter('upload');
     fCuda.Check(fCuda.fApi.StreamSynchronize(fCuda.fStream), 'cuStreamSynchronize');
+    fCuda.ProfileCollect(false);
   finally
     CudaFpuLeave(fpu);
   end;
@@ -447,9 +538,12 @@ begin
   try
     fCuda.Use;
     // after every kernel enqueued before (the same stream)
+    fCuda.ProfileBefore;
     fCuda.Check(fCuda.fApi.MemcpyDtoHAsync(aDest, fPtr + aOffset, aBytes,
       fCuda.fStream), 'cuMemcpyDtoHAsync');
+    fCuda.ProfileAfter('download');
     fCuda.Check(fCuda.fApi.StreamSynchronize(fCuda.fStream), 'cuStreamSynchronize');
+    fCuda.ProfileCollect(false);
   finally
     CudaFpuLeave(fpu);
   end;
@@ -472,8 +566,10 @@ begin
   try
     fCuda.Use;
     // on the stream of the kernels: ordered with them, and capturable
+    fCuda.ProfileBefore;
     fCuda.Check(fCuda.fApi.MemcpyDtoDAsync(aDest.fPtr + aDestOffset,
       fPtr + aOffset, aBytes, fCuda.fStream), 'cuMemcpyDtoDAsync');
+    fCuda.ProfileAfter('copy');
   finally
     CudaFpuLeave(fpu);
   end;
@@ -558,6 +654,17 @@ begin
   Load(fApi.GetErrorName, 'cuGetErrorName');
   // optional: a driver without it only loses the PCI address
   PPointer(@@fApi.DeviceGetPCIBusId)^ := LibraryResolve(fLib, 'cuDeviceGetPCIBusId');
+  // optional: a driver without them only loses Profile
+  PPointer(@@fApi.EventCreate)^ := LibraryResolve(fLib, 'cuEventCreate');
+  PPointer(@@fApi.EventRecord)^ := LibraryResolve(fLib, 'cuEventRecord');
+  PPointer(@@fApi.EventSynchronize)^ := LibraryResolve(fLib, 'cuEventSynchronize');
+  // the name cuda.h maps cuEventElapsedTime to (seen in the header of CUDA
+  // 13.4), the plain one as the fallback (declared there with the same
+  // parameters)
+  PPointer(@@fApi.EventElapsedTime)^ := LibraryResolve(fLib, 'cuEventElapsedTime_v2');
+  if not Assigned(fApi.EventElapsedTime) then
+    PPointer(@@fApi.EventElapsedTime)^ := LibraryResolve(fLib, 'cuEventElapsedTime');
+  PPointer(@@fApi.EventDestroy)^ := LibraryResolve(fLib, 'cuEventDestroy_v2');
   fpu := CudaFpuEnter;
   try
     Check(fApi.Init(0), 'cuInit');
@@ -601,6 +708,7 @@ end;
 destructor TInferCuda.Destroy;
 var
   fpu: TCudaFpu;
+  i: PtrInt;
 begin
   if fDevice >= 0 then
   begin
@@ -610,6 +718,15 @@ begin
       begin
         CaptureAbort; // freed during a capture: end it first
         fApi.CtxSetCurrent(fContext);
+        if fMarks <> nil then
+          fApi.StreamSynchronize(fStream); // the events freed once complete
+        for i := 0 to high(fMarks) do
+        begin
+          if fMarks[i].Start <> nil then
+            fApi.EventDestroy(fMarks[i].Start);
+          if fMarks[i].Stop <> nil then
+            fApi.EventDestroy(fMarks[i].Stop);
+        end;
         fApi.StreamDestroy(fStream);
       end;
       fApi.DevicePrimaryCtxRelease(fDevice);
@@ -652,10 +769,14 @@ begin
   fpu := CudaFpuEnter;
   try
     Use;
+    ProfileBefore;
     Check(fApi.LaunchKernel(aKernel, aGridX, aGridY, aGridZ, aBlockX, aBlockY,
       aBlockZ, aSharedBytes, fStream, params, nil), 'cuLaunchKernel');
+    if ProfileStop then
+      ProfileDone(KernelName(aKernel));
     // the launch is asynchronous: its errors surface here
     Check(fApi.StreamSynchronize(fStream), 'cuStreamSynchronize');
+    ProfileCollect(false);
   finally
     CudaFpuLeave(fpu);
   end;
@@ -675,8 +796,11 @@ begin
   fpu := CudaFpuEnter;
   try
     Use;
+    ProfileBefore;
     Check(fApi.LaunchKernel(aKernel, aGridX, aGridY, aGridZ, aBlockX, aBlockY,
       aBlockZ, aSharedBytes, fStream, params, nil), 'cuLaunchKernel');
+    if ProfileStop then
+      ProfileDone(KernelName(aKernel));
   finally
     CudaFpuLeave(fpu);
   end;
@@ -693,6 +817,7 @@ begin
     Use;
     // this instance's stream only: another one may be capturing meanwhile
     Check(fApi.StreamSynchronize(fStream), 'cuStreamSynchronize');
+    ProfileCollect(false);
   finally
     CudaFpuLeave(fpu);
   end;
@@ -739,7 +864,9 @@ begin
     finally
       fApi.GraphDestroy(graph); // aExec is independent of it
     end;
+    ProfileBefore;
     Check(fApi.GraphLaunch(aExec, fStream), 'cuGraphLaunch');
+    ProfileAfter('graph');
   finally
     CudaFpuLeave(fpu);
   end;
@@ -774,10 +901,260 @@ begin
   fpu := CudaFpuEnter;
   try
     Use;
+    ProfileBefore;
     Check(fApi.GraphLaunch(aExec, fStream), 'cuGraphLaunch');
+    ProfileAfter('graph');
   finally
     CudaFpuLeave(fpu);
   end;
+end;
+
+const
+  /// Profile: operations timed at most before the host waits for the last
+  // one and sums their times
+  CU_PROFILE_MARKS = 2048;
+
+function TInferCuda.HasEvents: boolean;
+begin
+  result := Assigned(fApi.EventCreate) and Assigned(fApi.EventRecord) and
+    Assigned(fApi.EventSynchronize) and Assigned(fApi.EventElapsedTime) and
+    Assigned(fApi.EventDestroy);
+end;
+
+function TInferCuda.Profiling: boolean;
+begin
+  result := fProfile and not fCapturing and HasEvents;
+end;
+
+function TInferCuda.KernelName(aKernel: TCuHandle): RawUtf8;
+var
+  i: PtrInt;
+begin
+  result := 'kernel';
+  fKernelLock.Lock;
+  try
+    for i := fKernelCount - 1 downto 0 do // the latest registration first
+      if fKernelNames[i].Kernel = aKernel then
+      begin
+        result := fKernelNames[i].Name;
+        break;
+      end;
+  finally
+    fKernelLock.UnLock;
+  end;
+end;
+
+procedure TInferCuda.KernelAdd(aKernel: TCuHandle; aModule: TObject;
+  const aName: RawUtf8);
+var
+  i: PtrInt;
+begin
+  fKernelLock.Lock;
+  try
+    try
+      for i := 0 to fKernelCount - 1 do
+        if (fKernelNames[i].Kernel = aKernel) and
+           (fKernelNames[i].Module = aModule) then
+          exit; // looked up again
+      if fKernelCount = length(fKernelNames) then
+        SetLength(fKernelNames, NextGrow(fKernelCount));
+      fKernelNames[fKernelCount].Kernel := aKernel;
+      fKernelNames[fKernelCount].Module := aModule;
+      fKernelNames[fKernelCount].Name := aName;
+      inc(fKernelCount);
+    except
+      // no memory for the name: the kernel is profiled as 'kernel' - its
+      // module, also made with Profile off, is not lost for it
+    end;
+  finally
+    fKernelLock.UnLock;
+  end;
+end;
+
+procedure TInferCuda.KernelRemove(aModule: TObject);
+var
+  i, n: PtrInt;
+begin
+  fKernelLock.Lock;
+  try
+    n := 0;
+    for i := 0 to fKernelCount - 1 do
+      if fKernelNames[i].Module <> aModule then
+      begin
+        if n <> i then
+          fKernelNames[n] := fKernelNames[i];
+        inc(n);
+      end;
+    for i := n to fKernelCount - 1 do
+      fKernelNames[i].Name := ''; // no string kept past the count
+    fKernelCount := n;
+  finally
+    fKernelLock.UnLock;
+  end;
+end;
+
+procedure TInferCuda.ProfileFail;
+begin
+  // the operation itself went on: only its time is lost, and the times of
+  // the ones not summed yet
+  fMarkCount := 0;
+  fMarkPending := false;
+  fProfile := false;
+end;
+
+procedure TInferCuda.ProfileBefore;
+begin
+  fMarkPending := false;
+  if not Profiling then
+    exit;
+  try
+    if fMarkCount = length(fMarks) then
+      SetLength(fMarks, fMarkCount + 64);
+    // an event of a failed operation before is recorded again: allowed
+    if ((fMarks[fMarkCount].Start = nil) and
+        (fApi.EventCreate(fMarks[fMarkCount].Start, 0) <> CUDA_SUCCESS)) or
+       ((fMarks[fMarkCount].Stop = nil) and
+        (fApi.EventCreate(fMarks[fMarkCount].Stop, 0) <> CUDA_SUCCESS)) or
+       (fApi.EventRecord(fMarks[fMarkCount].Start, fStream) <> CUDA_SUCCESS) then
+      ProfileFail
+    else
+      fMarkPending := true;
+  except
+    ProfileFail; // no memory for the marks
+  end;
+end;
+
+function TInferCuda.ProfileStop: boolean;
+begin
+  result := false;
+  if not fMarkPending then
+    exit; // not timed: no start recorded
+  fMarkPending := false;
+  if fApi.EventRecord(fMarks[fMarkCount].Stop, fStream) = CUDA_SUCCESS then
+    result := true
+  else
+    ProfileFail;
+end;
+
+procedure TInferCuda.ProfileDone(const aTag: RawUtf8);
+begin
+  fMarks[fMarkCount].Tag := aTag;
+  inc(fMarkCount);
+  if fMarkCount >= CU_PROFILE_MARKS then
+    ProfileCollect(true); // the host waits for the last one, then goes on
+end;
+
+procedure TInferCuda.ProfileAfter(const aTag: RawUtf8);
+begin
+  if ProfileStop then
+    ProfileDone(aTag);
+end;
+
+procedure TInferCuda.ProfileCollect(aWait: boolean);
+var
+  i, j: PtrInt;
+  ms: single;
+begin
+  fMarkPending := false;
+  if fMarkCount = 0 then
+    exit;
+  try
+    if aWait and
+       (fApi.EventSynchronize(fMarks[fMarkCount - 1].Stop) <> CUDA_SUCCESS) then
+    begin
+      ProfileFail;
+      exit;
+    end;
+    for i := 0 to fMarkCount - 1 do
+    begin
+      if fApi.EventElapsedTime(ms, fMarks[i].Start, fMarks[i].Stop) <>
+           CUDA_SUCCESS then
+      begin
+        ProfileFail;
+        exit;
+      end;
+      j := 0;
+      while (j < length(fProfName)) and (fProfName[j] <> fMarks[i].Tag) do
+        inc(j);
+      if j = length(fProfName) then
+      begin
+        SetLength(fProfNs, j + 1);
+        SetLength(fProfCount, j + 1);
+        SetLength(fProfName, j + 1); // the last: the length the loop checks
+        fProfName[j] := fMarks[i].Tag;
+      end;
+      inc(fProfNs[j], Round(ms * 1000000));
+      inc(fProfCount[j]);
+    end;
+    fMarkCount := 0;
+  except
+    ProfileFail; // no memory for the sums
+  end;
+end;
+
+procedure TInferCuda.ProfileReset;
+begin
+  fMarkCount := 0;
+  fMarkPending := false;
+  fProfName := nil;
+  fProfNs := nil;
+  fProfCount := nil;
+end;
+
+function TInferCuda.ProfileOf(const aName: RawUtf8; out aNs, aCount: Int64): boolean;
+var
+  i: PtrInt;
+begin
+  aNs := 0;
+  aCount := 0;
+  result := false;
+  for i := 0 to high(fProfName) do
+    if fProfName[i] = aName then
+    begin
+      aNs := fProfNs[i];
+      aCount := fProfCount[i];
+      result := true;
+      exit;
+    end;
+end;
+
+function TInferCuda.ProfileNs: Int64;
+var
+  i: PtrInt;
+begin
+  result := 0;
+  for i := 0 to high(fProfNs) do
+    inc(result, fProfNs[i]);
+end;
+
+function TInferCuda.ProfileText: RawUtf8;
+var
+  i, j, best: PtrInt;
+  total: Int64;
+  done: array of boolean;
+  list: RawUtf8;
+begin
+  result := '';
+  list := '';
+  total := ProfileNs;
+  if total = 0 then
+    exit;
+  // fProfName counts: ProfileCollect grows it after fProfNs and fProfCount
+  SetLength(done, length(fProfName));
+  for i := 0 to high(fProfName) do
+  begin
+    best := -1;
+    for j := 0 to high(fProfName) do
+      if not done[j] and ((best < 0) or (fProfNs[j] > fProfNs[best])) then
+        best := j;
+    done[best] := true;
+    if list <> '' then
+      list := list + ', ';
+    list := list + FormatUtf8('% % ms (% pct, % x)', [fProfName[best],
+      fProfNs[best] div 1000 / 1000, fProfNs[best] * 100 div total,
+      fProfCount[best]]);
+  end;
+  result := FormatUtf8('GPU % ms: %', [total div 1000 / 1000, list]);
 end;
 
 procedure TInferCuda.GraphFree(var aExec: TCuHandle);

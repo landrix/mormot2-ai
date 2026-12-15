@@ -12,6 +12,16 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **A GPU profile per kernel on CUDA** (backlog B31, slice P3 step 2):
+  `TInferCuda.Profile` records a CUDA event right before and one right after every kernel,
+  copy and graph launched outside a capture and sums the time between the two per kernel
+  name whenever the host waits (`ProfileText`, `ProfileOf`, `ProfileNs`, `ProfileReset`;
+  `HasEvents`: the event functions are optional; a failing event call turns the profile
+  off instead of raising). `llm-bench` prints it with `LAI_CUDA_PROFILE=1`;
+  `LAI_CUDA_GRAPHS=0` decodes without graphs. RTX 5090, Qwen3-0.6B Q8_0, pp2048: the
+  prefill attention 36.3 of 70.3 ms of GPU time, the products 26.0, their partial sums 3.9.
+  Without graphs the GPU runs out of work between the extra event records, and the time of
+  each small decode kernel then includes its launch by the host.
 - **The CUDA prefill products on the tensor cores** (backlog B31, slice P3 step 1): the new
   kernel `gemmmma` in `tools/cuda/linear.cu` computes products of 16 rows or more of Q8_0,
   Q4_0, Q5_0, Q5_1, Q4_K and Q6_K weights with `mma.sync` (half-float inputs, sums in

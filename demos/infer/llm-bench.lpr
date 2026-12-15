@@ -54,6 +54,11 @@
 //     (gemm8 instead of gemmmma, TInferCudaBackend.UseMma);
 //     LAI_MMA_SPLIT_BLOCKS, LAI_MMA_SPLIT_MIN_K: their split-K
 //     (TInferCudaBackend.MmaSplitBlocks, MmaSplitMinK; blocks 0: no split)
+//   - LAI_VULKAN_PROFILE=1 (vulkan), LAI_CUDA_PROFILE=1 (cuda): the GPU time
+//     per kernel of the timed prefill and decode (TInferVulkan.Profile,
+//     TInferCuda.Profile); LAI_CUDA_GRAPHS=0 (cuda): the decode steps
+//     without graphs (TQwen3Cuda.UseGraphs), so that their kernels show
+//     one by one instead of as 'graph'
 //   - LAI_TELEMETRY=1: CPU and board readings during the timed prefill and
 //     decode (mormot.ai.telemetry, every LAI_TELEMETRY_MS = 100 ms), with
 //     the tokens per joule of the board running the model (cuda, vulkan: the
@@ -618,6 +623,7 @@ begin
           TQwen3Cuda(dev).KvF16 := GetEnvironmentVariable('LAI_KV_F32') <> '1';
           TQwen3Cuda(dev).RouteOnDevice := GetEnvironmentVariable('LAI_ROUTE_HOST') <> '1';
           TQwen3Cuda(dev).SplitKeys := EnvInt('LAI_SPLIT_KEYS', TQwen3Cuda(dev).SplitKeys);
+          TQwen3Cuda(dev).UseGraphs := GetEnvironmentVariable('LAI_CUDA_GRAPHS') <> '0';
           TQwen3Cuda(dev).SplitGroups := EnvInt('LAI_SPLIT_GROUPS', TQwen3Cuda(dev).SplitGroups);
           if GetEnvironmentVariable('LAI_DECODE_ATTN') <> '' then
             TQwen3Cuda(dev).UseDecodeAttention := GetEnvironmentVariable('LAI_DECODE_ATTN') = '1';
@@ -651,12 +657,16 @@ begin
         // the cache laid out for the whole run: decoding never grows it
         dctx.Reserve := promptLen + newTokens;
         if gpu <> nil then
-          gpu.Vulkan.Profile := GetEnvironmentVariable('LAI_VULKAN_PROFILE') = '1';
+          gpu.Vulkan.Profile := GetEnvironmentVariable('LAI_VULKAN_PROFILE') = '1'
+        else if cu <> nil then
+          cu.Cuda.Profile := GetEnvironmentVariable('LAI_CUDA_PROFILE') = '1';
         // warm-up: pipelines, buffers sized for the prompt
         dev.Forward(dctx, pointer(ids), length(ids), pointer(logits));
         dctx.Reset;
         if gpu <> nil then
-          gpu.Vulkan.ProfileReset;
+          gpu.Vulkan.ProfileReset
+        else if cu <> nil then
+          cu.Cuda.ProfileReset;
         if rec <> nil then
           rec.BeginPhase;
         QueryPerformanceMicroSeconds(t0);
@@ -671,6 +681,11 @@ begin
         begin
           ConsoleWrite('  %', [gpu.Vulkan.ProfileText]);
           gpu.Vulkan.ProfileReset;
+        end
+        else if (cu <> nil) and cu.Cuda.Profile then
+        begin
+          ConsoleWrite('  %', [cu.Cuda.ProfileText]);
+          cu.Cuda.ProfileReset;
         end;
         n := 0;
         hashAll := 0;
@@ -696,7 +711,9 @@ begin
         ConsoleWrite('decode: % tokens in % ms = % tokens/s (% ms/token)',
           [n, decodeUs div 1000, n * 1000000 / decodeUs, decodeUs / 1000 / n]);
         if (gpu <> nil) and gpu.Vulkan.Profile then
-          ConsoleWrite('  %', [gpu.Vulkan.ProfileText]);
+          ConsoleWrite('  %', [gpu.Vulkan.ProfileText])
+        else if (cu <> nil) and cu.Cuda.Profile then
+          ConsoleWrite('  %', [cu.Cuda.ProfileText]);
         ConsoleWrite('context: % tokens, peak % MB, tokens hash % / %',
           [dctx.Length, PeakRssMB, hash16, hashAll]);
         if rec <> nil then

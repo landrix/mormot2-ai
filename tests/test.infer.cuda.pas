@@ -67,6 +67,15 @@ type
     // capture, an aborted capture leaves the stream usable; another instance
     // on another thread copies and waits meanwhile
     procedure GraphRunsCapture;
+    /// backlog B31: TInferCuda.Profile counts every kernel by its name, the
+    // copies and graphs by theirs, nothing while off (also off between two
+    // operations), during a capture or before ProfileReset (also when not
+    // waited for yet) - and loses no operation when more are enqueued than
+    // it times between two waits (2048, nor keeps more); a launch the driver
+    // refuses is not counted and leaves the profile on; a failing event call
+    // turns it off and raises nothing (the product runs); a module's kernels
+    // leave the names when it is freed; skipped when the driver has no events
+    procedure ProfileCountsOperations;
     /// slice C2: TInferCudaBackend.Linear for F32, Q8_0, Q4_K and Q6_K weights
     // against the reference's F32 product of the dequantized weights (a
     // tolerance: another summation order), with and without bias, more than
@@ -213,6 +222,24 @@ type
   TQwen3CuContextAccess = class(TQwen3CuContext);
   /// access to the protected strides of the experts
   TQwen3CudaAccess = class(TQwen3Cuda);
+  /// access to the kernel names and the driver functions of the profile
+  TInferCudaAccess = class(TInferCuda);
+
+/// an event call that fails, for TTestInferCuda.ProfileCountsOperations
+function FailingEventRecord(aEvent, aStream: TCuHandle): TCuResult;
+  {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
+begin
+  result := 1; // CUDA_ERROR_INVALID_VALUE
+end;
+
+function FailingEventElapsedTime(out aMs: single; aStart, aEnd: TCuHandle): TCuResult;
+  {$ifdef OSWINDOWS} stdcall; {$else} cdecl; {$endif}
+begin
+  aMs := 0;
+  result := 1;
+end;
+
+type
   /// access to the split-K choice of gemmmma
   TInferCudaBackendAccess = class(TInferCudaBackend);
 
@@ -541,6 +568,218 @@ begin
     y.Free;
     a.Free;
     module.Free;
+  end;
+end;
+
+procedure TTestInferCuda.ProfileCountsOperations;
+const
+  NIN = 256;
+  NOUT = 64;
+  // more enqueued products than timed between two waits (2048)
+  MANY = 5000;
+var
+  gpu: TInferCudaBackend;
+  cu: TInferCuda;
+  x, y: TSingleDynArray;
+  wq: RawByteString;
+  w: TInferWeight;
+  xb, yb: TInferCuBuffer;
+  exec: TCuHandle;
+  ns, n: Int64;
+  i, names: PtrInt;
+  module: TInferCuModule;
+  kernel: TCuHandle;
+  pa: TCuDevicePtr;
+  cnt: cardinal;
+  raised: boolean;
+  api: TInferCuApi;
+  y2: TSingleDynArray;
+  zb: TInferCuBuffer;
+begin
+  if not HasDevice then
+    exit;
+  gpu := TInferCudaBackend.Create;
+  try
+    cu := gpu.Cuda;
+    if not cu.HasEvents then
+      exit; // an old driver: no profile, nothing to test
+    Fill(x, NIN, 5, 1);
+    SetLength(y, NOUT);
+    wq := RandomQ8(NOUT, NIN, 7);
+    w := InferWeight(pointer(wq), idtQ8_0);
+    // the weights into the cache
+    gpu.Linear(pointer(x), 1, NIN, w, NOUT, nil, pointer(y));
+    // one row of Q8_0: matvec8q8 launched, x uploaded, y downloaded - the
+    // call while off between two is not counted
+    cu.Profile := true;
+    gpu.Linear(pointer(x), 1, NIN, w, NOUT, nil, pointer(y));
+    cu.Profile := false;
+    gpu.Linear(pointer(x), 1, NIN, w, NOUT, nil, pointer(y));
+    cu.Profile := true;
+    gpu.Linear(pointer(x), 1, NIN, w, NOUT, nil, pointer(y));
+    CheckUtf8(cu.ProfileOf('matvec8q8', ns, n) and (n = 2) and (ns > 0),
+      'matvec8q8: % x in % ns - %', [n, ns, cu.ProfileText]);
+    CheckUtf8(cu.ProfileOf('upload', ns, n) and (n = 2), 'upload: % x', [n]);
+    CheckUtf8(cu.ProfileOf('download', ns, n) and (n = 2), 'download: % x', [n]);
+    Check(not cu.ProfileOf('graph', ns, n) and (ns = 0) and (n = 0), 'no graph');
+    Check(cu.ProfileNs > 0, 'ProfileNs');
+    cu.ProfileReset;
+    Check((cu.ProfileNs = 0) and (cu.ProfileText = ''), 'ProfileReset');
+    xb := nil;
+    yb := nil;
+    exec := nil;
+    gpu.GpuLock;
+    try
+      xb := TInferCuBuffer.Create(cu, NIN * 4);
+      yb := TInferCuBuffer.Create(cu, NOUT * 4);
+      xb.Upload(0, pointer(x), NIN * 4);
+      cu.ProfileReset;
+      // enqueued: the host waits twice in between (MANY > 2 * 2048)
+      for i := 1 to MANY do
+        gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+      cu.Synchronize;
+      CheckUtf8(cu.ProfileOf('matvec8q8', ns, n) and (n = MANY),
+        'matvec8q8 enqueued: % x of %', [n, MANY]);
+      CheckUtf8(length(TInferCudaAccess(cu).fMarks) <= 2048,
+        'at most 2048 timed between two waits: %',
+        [length(TInferCudaAccess(cu).fMarks)]);
+      // off between enqueued ones, a device copy
+      cu.ProfileReset;
+      gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+      cu.Profile := false;
+      for i := 1 to 3 do
+        gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+      cu.Profile := true;
+      gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+      xb.CopyTo(0, yb, 0, NOUT * 4);
+      cu.Synchronize;
+      CheckUtf8(cu.ProfileOf('matvec8q8', ns, n) and (n = 2),
+        'matvec8q8 on, off, on: % x', [n]);
+      CheckUtf8(cu.ProfileOf('copy', ns, n) and (n = 1), 'copy: % x', [n]);
+      // ProfileReset before the wait: the ones enqueued before it are gone
+      for i := 1 to 3 do
+        gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+      cu.ProfileReset;
+      gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+      cu.Synchronize;
+      CheckUtf8(cu.ProfileOf('matvec8q8', ns, n) and (n = 1),
+        'matvec8q8 after ProfileReset: % x', [n]);
+      // the names of a module: once per kernel, gone with the module
+      names := TInferCudaAccess(cu).fKernelCount;
+      module := TInferCuModule.Create(cu, @PTX_BASIC);
+      try
+        kernel := module.Kernel('add');
+        module.Kernel('add');
+        CheckUtf8(TInferCudaAccess(cu).fKernelCount = names + 1,
+          'one name per kernel: % of %', [TInferCudaAccess(cu).fKernelCount, names]);
+        // a launch the driver refuses (4096 threads in a block): not counted,
+        // the next operation is, the profile stays on
+        cu.ProfileReset;
+        pa := xb.Ptr;
+        cnt := 1;
+        raised := false;
+        try
+          cu.Enqueue(kernel, [@pa, @pa, @pa, @cnt], 1, 4096);
+        except
+          on EInferCuda do
+            raised := true;
+        end;
+        Check(raised, 'a block of 4096 threads refused');
+        gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+        cu.Synchronize;
+        CheckUtf8(cu.Profile and cu.ProfileOf('matvec8q8', ns, n) and (n = 1) and
+          not cu.ProfileOf('add', ns, n), 'after a refused launch: %',
+          [cu.ProfileText]);
+      finally
+        module.Free;
+      end;
+      CheckUtf8(TInferCudaAccess(cu).fKernelCount = names,
+        'the names gone with the module: % of %',
+        [TInferCudaAccess(cu).fKernelCount, names]);
+      // an event call that fails turns the profile off, drops what is not
+      // summed yet and raises nothing: the product it fails for still runs
+      // (yb zeroed before it by an asynchronous copy, which keeps the timed
+      // operations pending)
+      SetLength(y2, NOUT);
+      zb := TInferCuBuffer.Create(cu, NOUT * 4);
+      api := TInferCudaAccess(cu).fApi;
+      try
+        FillCharFast(pointer(y2)^, NOUT * 4, 0);
+        zb.Upload(0, pointer(y2), NOUT * 4);
+        cu.ProfileReset;
+        gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb); // timed, not summed yet
+        zb.CopyTo(0, yb, 0, NOUT * 4);
+        CheckUtf8(cu.Profile and (TInferCudaAccess(cu).fMarkCount = 2),
+          'two pending before the failing cuEventRecord: %',
+          [TInferCudaAccess(cu).fMarkCount]);
+        TInferCudaAccess(cu).fApi.EventRecord := @FailingEventRecord;
+        try
+          gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+        finally
+          TInferCudaAccess(cu).fApi := api;
+        end;
+        CheckUtf8(not cu.Profile and (TInferCudaAccess(cu).fMarkCount = 0),
+          'a failing cuEventRecord: profile %, % pending',
+          [ord(cu.Profile), TInferCudaAccess(cu).fMarkCount]);
+        cu.Synchronize;
+        yb.Download(0, pointer(y2), NOUT * 4);
+        CheckUtf8(cu.ProfileNs = 0, 'a failing cuEventRecord: % ns', [cu.ProfileNs]);
+        Check(CompareMem(pointer(y), pointer(y2), NOUT * 4),
+          'a failing cuEventRecord: the product');
+        // the same for the time of the product, when the host waits
+        zb.CopyTo(0, yb, 0, NOUT * 4);
+        cu.Profile := true;
+        gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+        CheckUtf8(TInferCudaAccess(cu).fMarkCount = 1,
+          'the product pending before the failing cuEventElapsedTime: %',
+          [TInferCudaAccess(cu).fMarkCount]);
+        TInferCudaAccess(cu).fApi.EventElapsedTime := @FailingEventElapsedTime;
+        try
+          cu.Synchronize;
+        finally
+          TInferCudaAccess(cu).fApi := api;
+        end;
+        CheckUtf8(not cu.Profile and (TInferCudaAccess(cu).fMarkCount = 0) and
+          (cu.ProfileNs = 0), 'a failing cuEventElapsedTime: profile %, % pending',
+          [ord(cu.Profile), TInferCudaAccess(cu).fMarkCount]);
+        FillCharFast(pointer(y2)^, NOUT * 4, 0);
+        yb.Download(0, pointer(y2), NOUT * 4);
+        Check(CompareMem(pointer(y), pointer(y2), NOUT * 4),
+          'a failing cuEventElapsedTime: the product');
+      finally
+        TInferCudaAccess(cu).fApi := api;
+        zb.Free;
+      end;
+      cu.Profile := true;
+      // captured: the kernel not counted, its graph once per launch
+      cu.ProfileReset;
+      cu.CaptureBegin;
+      try
+        gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+        cu.CaptureEnd(exec); // and launches it
+      except
+        cu.CaptureAbort;
+        raise;
+      end;
+      cu.GraphLaunch(exec);
+      cu.Synchronize;
+      CheckUtf8(cu.ProfileOf('graph', ns, n) and (n = 2), 'graph: % x', [n]);
+      CheckUtf8(not cu.ProfileOf('matvec8q8', ns, n),
+        'no kernel counted inside a graph: % x', [n]);
+      // off again: nothing more
+      cu.Profile := false;
+      cu.ProfileReset;
+      gpu.EnqueueLinear(xb, 1, NIN, w, NOUT, yb);
+      cu.Synchronize;
+      Check(cu.ProfileNs = 0, 'off again');
+    finally
+      cu.GraphFree(exec);
+      yb.Free;
+      xb.Free;
+      gpu.GpuUnLock;
+    end;
+  finally
+    gpu.Free;
   end;
 end;
 

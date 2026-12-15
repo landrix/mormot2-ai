@@ -6073,6 +6073,72 @@ CUDA class on the RTX: 0 of 4,069 failed. Counterproofs:
 - Each range started at the 256-value block before it: 14 checks, `MmaSplitEnqueued` for
   all three types and 20 x 896 in `LinearMatchesReference`.
 
+**B31 P3, step 2: a CUDA profile per kernel (2026-12-15).** The share of the products in
+the prefill of step 1 was estimated from `linear-bench`; CUDA had nothing like
+`TInferVulkan.Profile`. `TInferCuda.Profile` now records a CUDA event (`cuEventRecord`)
+right before and one right after every kernel, copy and graph launched outside a capture,
+and whenever the host waits (`Synchronize`, `Launch`, `Upload`, `Download`) sums the time
+between the two (`cuEventElapsedTime`) per name: the kernel's name from
+`TInferCuModule.Kernel`, `copy`, `upload`, `download` or `graph` for the others (`kernel`
+for a kernel of no module; a kernel named like one of these is summed with it). Only a
+complete pair counts, so what lies between the stop event of one operation and the start
+event of the next is in neither, and an operation enqueued while the profile is off, or
+whose launch failed, leaves nothing behind. When the GPU has run out of work, though, what
+the host does between the two events of an operation (its launch) counts as its time; the
+kernel's name is looked up only after the second event. After 2048 operations without a wait the host waits for the
+last one and sums them. `ProfileText` lists the names longest first as on Vulkan,
+`ProfileOf` gives one, `ProfileNs` all, `ProfileReset` forgets them (also the operations
+not summed yet). The event functions are loaded optionally: a driver without them only
+loses the profile (`HasEvents`); an event call that fails turns the profile off and never
+raises - the operation itself goes on. The kernel names are kept under a lock (modules may
+be made on another thread) and leave with their module; without memory for a name the
+kernel counts as `kernel`. `llm-bench` prints the profile with
+`LAI_CUDA_PROFILE=1` for the timed prefill and decode; `LAI_CUDA_GRAPHS=0` runs the decode
+without graphs, so that its kernels show one by one instead of as `graph`.
+
+RTX 5090, Qwen3-0.6B Q8_0 (the build of step 1; pp2048 74 ms without the profile, 76 ms
+with it; pp512 14 and 15 ms):
+
+| GPU time, ms | pp512 | pp2048 |
+|---|---|---|
+| `attention16` (prefill attention) | 2.81 | 36.31 |
+| `gemmmma` | 7.79 | 25.97 |
+| `splitsum` | 1.33 | 3.94 |
+| `addnorm`, `qkrope16`, `swiglu`, `attnmerge` (the last only in pp512: one chunk) | 1.43 | 3.25 |
+| the rest (norms, uploads, the head on `matvec8q8f2`) | 0.38 | 0.84 |
+| all | 13.76 | 70.31 |
+
+At pp2048 the attention is half of the GPU time (the prompt in two chunks of 1024 rows: the
+second attends to 2048 keys); at pp512 the products are, and `splitsum` costs a sixth of
+them - on Vulkan its sums went into `addnorm.comp` (step 7). A decode step on its graph
+takes 1.52 ms of GPU time plus 0.1 ms for the download of the logits (1.92 ms per token
+without the profile). Without graphs the profile costs: 5.92 ms per token with it, 3.04
+without - two more event records for each of the 371 operations of a token. The GPU then
+runs out of work between them, so each operation's time includes the launch of its kernel
+by the host: the GPU times add up to 4.91 ms per token, more than the whole step takes
+without the profile. Looking the names up after the second event changed nothing (6.01 ms
+per token, 4.96 ms of GPU time, within the noise). The shares still point the way
+(`matvec8q8` 49 %, `addnorm` 16 %, `attndec16` 11 %); the absolute times of small kernels
+without graphs do not.
+
+Tests: `ProfileCountsOperations` (skipped when the driver has no events) - with it on, two
+products of one row count `matvec8q8`, `upload` and `download` twice each, a third one
+while off between them not at all; 5000 enqueued products (the host waits twice in between)
+count 5000 times; off between enqueued products, those are not counted; a device copy counts
+as `copy`; `ProfileReset` before the wait drops the products enqueued before it; no more
+than 2048 operations are kept between two waits; a captured product counts as `graph` once
+per launch (`CaptureEnd` and `GraphLaunch`) and not as its kernel; a kernel looked up twice
+is named once, and its name leaves with the module; a launch the driver refuses (4096
+threads in a block) is not counted, the next product is, and the profile stays on; a
+failing `cuEventRecord` or `cuEventElapsedTime` (the test swaps in a stub) turns the profile
+off and drops the operations not summed yet, while the products still run and give the
+same values.
+Counterproofs, four builds: `ProfileReset` keeping the operations not summed and a kernel
+named again on each lookup (2 checks); the names kept after the module, the profile timing
+while off and a copy named `kernel` (7 checks); no wait after 2048 operations and the stop
+event recorded before the launch's result is checked (2 checks); `ProfileFail` leaving the
+profile on and the operations not summed in place (4 checks).
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further
