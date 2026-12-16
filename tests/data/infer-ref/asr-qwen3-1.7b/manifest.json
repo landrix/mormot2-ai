@@ -1,0 +1,452 @@
+{
+ "dataset": "asr-qwen3-1.7b",
+ "environment": {
+  "created_utc": "2026-12-16T11:16:28Z",
+  "platform": "Darwin arm64",
+  "python": "3.12.16",
+  "torch": "2.14.1",
+  "transformers": "5.19.0",
+  "tokenizers": "0.23.3",
+  "safetensors": "0.8.0",
+  "sentencepiece": "0.2.2",
+  "numpy": "2.5.4",
+  "device": "cpu",
+  "dtype": "float32",
+  "threads": 1,
+  "deterministic_algorithms": true,
+  "attn_implementation": "eager",
+  "mode": "eval (dropout off)",
+  "generator": "tools/infer-ref/make_reference_asr.py"
+ },
+ "model": {
+  "id": "Qwen/Qwen3-ASR-1.7B-hf",
+  "revision": "bcd2b5b7f32b480ab5790554cfa8347f246a14f3",
+  "files": {
+   "config.json": "117ac8e63e2af7cae3665e5a632d6eb03f5f384915519ceb6403c15ec6533f63",
+   "generation_config.json": "9939fc9388b79bd70757f938b87381e817173d6a6158f5af6506c0b73e775c3c",
+   "model.safetensors": "2db53c7d81bd9b8cbc6a074e89be2c968a0d373fb4ee68bb1b1e14f7042dfee1",
+   "processor_config.json": "bc0b230081b44e629dd5b9045b78495615c1831b4b9f4cffe97bd37e82a6156a",
+   "tokenizer.json": "fe1fad59be22a41ee293363fcf95fdedbc7c93f3b49270b1d2e18bd1399a7a05",
+   "tokenizer_config.json": "945e980986de2ca7768f3326bfdbb4fbea3406f972b8ae0be233089f2b253c11",
+   "chat_template.jinja": "f50e6b694fbf4a683206e37869990d68333fe95d285730f084c838a34b0d98c2"
+  }
+ },
+ "clips": {
+  "de_short.wav": "dbf6e4a61ce5e3f1e2056193b386c5ce59364ab86fb31df5d2b2916e2a300e0a",
+  "de_long.wav": "9ce08dc3535b705a7b157f357e86defe229440b235c52bc46c0e28aece8359d0"
+ },
+ "special_ids": {
+  "<|im_start|>": 151644,
+  "<|im_end|>": 151645,
+  "<|endoftext|>": 151643,
+  "<|audio_start|>": 151669,
+  "<|audio_pad|>": 151676,
+  "<|audio_end|>": 151670,
+  "<asr_text>": 151704
+ },
+ "config": {
+  "encoder": {
+   "hidden": 1024,
+   "layers": 24,
+   "heads": 16,
+   "output_dim": 2048
+  },
+  "decoder": {
+   "hidden": 2048,
+   "layers": 28,
+   "vocab": 151936
+  }
+ },
+ "dump_layers": [
+  0,
+  11,
+  23
+ ],
+ "edges": [
+  {
+   "frames": 799,
+   "samples": 127840,
+   "padded_frames": 800,
+   "audio_tokens": 104
+  },
+  {
+   "frames": 800,
+   "samples": 128000,
+   "padded_frames": 800,
+   "audio_tokens": 104
+  },
+  {
+   "frames": 801,
+   "samples": 128160,
+   "padded_frames": 900,
+   "audio_tokens": 105
+  }
+ ],
+ "max_new_tokens": 200,
+ "cases": [
+  {
+   "name": "de_short/de",
+   "clip": "de_short.wav",
+   "samples": 79189,
+   "language": "German",
+   "prompt_tokens": 82,
+   "audio_tokens": 64,
+   "valid_frames": 494,
+   "frames": 500,
+   "first_argmax": 1427,
+   "greedy_tokens": 17,
+   "stopped": true,
+   "decoded": "Im Badezimmer muss ein neues Waschbecken montiert werden.<|im_end|>",
+   "parsed": {
+    "language": null,
+    "transcription": "Im Badezimmer muss ein neues Waschbecken montiert werden."
+   },
+   "spoken": "Im Badezimmer muss ein neues Waschbecken montiert werden."
+  },
+  {
+   "name": "de_short/auto",
+   "clip": "de_short.wav",
+   "samples": 79189,
+   "language": null,
+   "prompt_tokens": 79,
+   "audio_tokens": 64,
+   "valid_frames": 494,
+   "frames": 500,
+   "first_argmax": 11528,
+   "greedy_tokens": 20,
+   "stopped": true,
+   "decoded": "language German<asr_text>Im Badezimmer muss ein neues Waschbecken montiert werden.<|im_end|>",
+   "parsed": {
+    "language": "German",
+    "transcription": "Im Badezimmer muss ein neues Waschbecken montiert werden."
+   },
+   "spoken": "Im Badezimmer muss ein neues Waschbecken montiert werden."
+  },
+  {
+   "name": "de_long/de",
+   "clip": "de_long.wav",
+   "samples": 283989,
+   "language": "German",
+   "prompt_tokens": 249,
+   "audio_tokens": 231,
+   "valid_frames": 1774,
+   "frames": 1800,
+   "first_argmax": 1427,
+   "greedy_tokens": 76,
+   "stopped": true,
+   "decoded": "Im Erdgeschoss m\u00fcssen zw\u00f6lf Meter Kupferrohr mit einem Durchmesser von 15 Millimetern in der Wand verlegt werden. Zus\u00e4tzlich ben\u00f6tigen wir drei Absperventile, sechs Pressfittings und zwei neue Eckventile. Die Arbeiten sollen am Donnerstag ab 7:30 Uhr durchgef\u00fchrt werden.<|im_end|>",
+   "parsed": {
+    "language": null,
+    "transcription": "Im Erdgeschoss m\u00fcssen zw\u00f6lf Meter Kupferrohr mit einem Durchmesser von 15 Millimetern in der Wand verlegt werden. Zus\u00e4tzlich ben\u00f6tigen wir drei Absperventile, sechs Pressfittings und zwei neue Eckventile. Die Arbeiten sollen am Donnerstag ab 7:30 Uhr durchgef\u00fchrt werden."
+   },
+   "spoken": "Im Erdgeschoss m\u00fcssen zw\u00f6lf Meter Kupferrohr mit einem Durchmesser von f\u00fcnfzehn Millimetern in der Wand verlegt werden. Zus\u00e4tzlich ben\u00f6tigen wir drei Absperrventile, sechs Pressfittings und zwei neue Eckventile. Die Arbeiten sollen am Donnerstag ab sieben Uhr drei\u00dfig durchgef\u00fchrt werden."
+  },
+  {
+   "name": "de_long/auto",
+   "clip": "de_long.wav",
+   "samples": 283989,
+   "language": null,
+   "prompt_tokens": 246,
+   "audio_tokens": 231,
+   "valid_frames": 1774,
+   "frames": 1800,
+   "first_argmax": 11528,
+   "greedy_tokens": 79,
+   "stopped": true,
+   "decoded": "language German<asr_text>Im Erdgeschoss m\u00fcssen zw\u00f6lf Meter Kupferrohr mit einem Durchmesser von 15 Millimetern in der Wand verlegt werden. Zus\u00e4tzlich ben\u00f6tigen wir drei Absperventile, sechs Pressfittings und zwei neue Eckventile. Die Arbeiten sollen am Donnerstag ab 7:30 Uhr durchgef\u00fchrt werden.<|im_end|>",
+   "parsed": {
+    "language": "German",
+    "transcription": "Im Erdgeschoss m\u00fcssen zw\u00f6lf Meter Kupferrohr mit einem Durchmesser von 15 Millimetern in der Wand verlegt werden. Zus\u00e4tzlich ben\u00f6tigen wir drei Absperventile, sechs Pressfittings und zwei neue Eckventile. Die Arbeiten sollen am Donnerstag ab 7:30 Uhr durchgef\u00fchrt werden."
+   },
+   "spoken": "Im Erdgeschoss m\u00fcssen zw\u00f6lf Meter Kupferrohr mit einem Durchmesser von f\u00fcnfzehn Millimetern in der Wand verlegt werden. Zus\u00e4tzlich ben\u00f6tigen wir drei Absperrventile, sechs Pressfittings und zwei neue Eckventile. Die Arbeiten sollen am Donnerstag ab sieben Uhr drei\u00dfig durchgef\u00fchrt werden."
+  }
+ ],
+ "format": 1,
+ "blob": {
+  "file": "tensors.bin",
+  "bytes": 10580288,
+  "sha256": "d72915e398056ba19ae76d85c289890012a0bd42e7656625b169b139ed85d110",
+  "byte_order": "little",
+  "layout": "row-major (C order)"
+ },
+ "tensors": [
+  {
+   "name": "de_short/de/prompt_ids",
+   "dtype": "i32",
+   "shape": [
+    82
+   ],
+   "offset": 0,
+   "bytes": 328,
+   "sha256": "32810b3dffd8eb0901a77dd78e092fc7b7541580d8644a72495faf6c4aab00b5",
+   "note": "the processor's input_ids: chat template, <|audio_pad|> per audio row"
+  },
+  {
+   "name": "de_short/features",
+   "dtype": "f32",
+   "shape": [
+    128,
+    500
+   ],
+   "offset": 328,
+   "bytes": 256000,
+   "sha256": "691ae872373be20149ff21c476cacd66e5962d96b476d43177a225e53975b080",
+   "note": "[128, T padded to a multiple of 100]: the processor's features"
+  },
+  {
+   "name": "de_short/encoder/embed",
+   "dtype": "f32",
+   "shape": [
+    64,
+    1024
+   ],
+   "offset": 256328,
+   "bytes": 262144,
+   "sha256": "4e0f1d29ca35890e8ce8ca790d76c33a53432e2b2ffec99d42864d3c0d0c905b",
+   "note": "[N, 1024]: the rows entering encoder layer 0"
+  },
+  {
+   "name": "de_short/encoder/layer00",
+   "dtype": "f32",
+   "shape": [
+    64,
+    1024
+   ],
+   "offset": 518472,
+   "bytes": 262144,
+   "sha256": "0d93bccb09a4cb93e58651118796b495c4303fe7a8fed8e06d2e28d1d0a89180",
+   "note": "[N, 1024]: the output of encoder layer 0"
+  },
+  {
+   "name": "de_short/encoder/layer11",
+   "dtype": "f32",
+   "shape": [
+    64,
+    1024
+   ],
+   "offset": 780616,
+   "bytes": 262144,
+   "sha256": "f3f5c5679772f610ea02035e76ddbb9f7c617c7123894fcef0d37bd0830e2526",
+   "note": "[N, 1024]: the output of encoder layer 11"
+  },
+  {
+   "name": "de_short/encoder/layer23",
+   "dtype": "f32",
+   "shape": [
+    64,
+    1024
+   ],
+   "offset": 1042760,
+   "bytes": 262144,
+   "sha256": "760ae7e4f2a626cb6495b2ec150ea1a6c74de3bc21f50df27eee8bb4f9e141a0",
+   "note": "[N, 1024]: the output of encoder layer 23"
+  },
+  {
+   "name": "de_short/encoder/ln_post",
+   "dtype": "f32",
+   "shape": [
+    64,
+    1024
+   ],
+   "offset": 1304904,
+   "bytes": 262144,
+   "sha256": "ecc8ab09eece3908353f4bb52c419821e6d6cc6e00569d08435a89a51a15d034",
+   "note": "[N, 1024]: after ln_post"
+  },
+  {
+   "name": "de_short/projector",
+   "dtype": "f32",
+   "shape": [
+    64,
+    2048
+   ],
+   "offset": 1567048,
+   "bytes": 524288,
+   "sha256": "e5ff3346915f92d8ed5ded8ccb23bd284bb97c90cd5dba933ebf4c8a2315f6f4",
+   "note": "[N, 2048]: the projector rows that replace the <|audio_pad|> ids"
+  },
+  {
+   "name": "de_short/de/logits_first",
+   "dtype": "f32",
+   "shape": [
+    151936
+   ],
+   "offset": 2091336,
+   "bytes": 607744,
+   "sha256": "c75f683470aa09b5412594ed55113555844ce65aeba29d29bce194b7a2119e3f",
+   "note": "[vocab]: the logits after the last prompt token"
+  },
+  {
+   "name": "de_short/de/greedy",
+   "dtype": "i32",
+   "shape": [
+    17
+   ],
+   "offset": 2699080,
+   "bytes": 68,
+   "sha256": "d64e7456e9981975ce5f80609b2345a5e2977871e44daf98b33baff0a8757bab",
+   "note": "the greedy tokens up to and including the stop token"
+  },
+  {
+   "name": "de_short/auto/prompt_ids",
+   "dtype": "i32",
+   "shape": [
+    79
+   ],
+   "offset": 2699148,
+   "bytes": 316,
+   "sha256": "30301dec449749aa2065e781376470a18b6905db5769260a68e7da11a1a0ca68",
+   "note": "the processor's input_ids: chat template, <|audio_pad|> per audio row"
+  },
+  {
+   "name": "de_short/auto/logits_first",
+   "dtype": "f32",
+   "shape": [
+    151936
+   ],
+   "offset": 2699464,
+   "bytes": 607744,
+   "sha256": "d21f23196997b0d7cab9fa0130cbdb768d5985fdb82b63aa6274eff7f4dcc1f0",
+   "note": "[vocab]: the logits after the last prompt token"
+  },
+  {
+   "name": "de_short/auto/greedy",
+   "dtype": "i32",
+   "shape": [
+    20
+   ],
+   "offset": 3307208,
+   "bytes": 80,
+   "sha256": "17f76592b3a3fd958a62c935841410b4c0bdd86af3b70c181b24fa2f4f4046b1",
+   "note": "the greedy tokens up to and including the stop token"
+  },
+  {
+   "name": "de_long/de/prompt_ids",
+   "dtype": "i32",
+   "shape": [
+    249
+   ],
+   "offset": 3307288,
+   "bytes": 996,
+   "sha256": "e97af6fa0c4f13390ca1704b771f695c73570f4a03c00399beb7757676e8c38f",
+   "note": "the processor's input_ids: chat template, <|audio_pad|> per audio row"
+  },
+  {
+   "name": "de_long/features",
+   "dtype": "f32",
+   "shape": [
+    128,
+    1800
+   ],
+   "offset": 3308284,
+   "bytes": 921600,
+   "sha256": "ee2158526d849d28aeaf067eeb31278d1afa229b18c2693ea6fa155e3298997b",
+   "note": "[128, T padded to a multiple of 100]: the processor's features"
+  },
+  {
+   "name": "de_long/encoder/embed",
+   "dtype": "f32",
+   "shape": [
+    231,
+    1024
+   ],
+   "offset": 4229884,
+   "bytes": 946176,
+   "sha256": "4d22a77ef2eb92266fcf9eebf271957377df4eaa0d101f07b7993a7798558832",
+   "note": "[N, 1024]: the rows entering encoder layer 0"
+  },
+  {
+   "name": "de_long/encoder/ln_post",
+   "dtype": "f32",
+   "shape": [
+    231,
+    1024
+   ],
+   "offset": 5176060,
+   "bytes": 946176,
+   "sha256": "3ea8cae97e34450b782f6b04453f0e6acb8aadcd2e136591a21db145f9089960",
+   "note": "[N, 1024]: after ln_post"
+  },
+  {
+   "name": "de_long/projector",
+   "dtype": "f32",
+   "shape": [
+    231,
+    2048
+   ],
+   "offset": 6122236,
+   "bytes": 1892352,
+   "sha256": "e1c61b81aa6fd818f017ca26b5844d51af8a74bbf7ca20391b7630b63f80d0c6",
+   "note": "[N, 2048]: the projector rows that replace the <|audio_pad|> ids"
+  },
+  {
+   "name": "de_long/de/greedy",
+   "dtype": "i32",
+   "shape": [
+    76
+   ],
+   "offset": 8014588,
+   "bytes": 304,
+   "sha256": "ee0e16e778a62dee62e7a967898805c564f6dcbed6371fbc6f735cb7df03c508",
+   "note": "the greedy tokens up to and including the stop token"
+  },
+  {
+   "name": "de_long/auto/prompt_ids",
+   "dtype": "i32",
+   "shape": [
+    246
+   ],
+   "offset": 8014892,
+   "bytes": 984,
+   "sha256": "9068e25f6a455e9d4c97d37f20866c93bf95afcb72ed1692b472ad0789662bed",
+   "note": "the processor's input_ids: chat template, <|audio_pad|> per audio row"
+  },
+  {
+   "name": "de_long/auto/greedy",
+   "dtype": "i32",
+   "shape": [
+    79
+   ],
+   "offset": 8015876,
+   "bytes": 316,
+   "sha256": "4df43e552fc67c5b17596d0979cfd9c3870fec75f1b78bfd3cd66f66cbeb355b",
+   "note": "the greedy tokens up to and including the stop token"
+  },
+  {
+   "name": "edge/799/projector",
+   "dtype": "f32",
+   "shape": [
+    104,
+    2048
+   ],
+   "offset": 8016192,
+   "bytes": 851968,
+   "sha256": "2da8eeece544ddae03762a69f1e29b503b9f7f6a037e375e41fe8d1348b849c0",
+   "note": "[N, 2048]: de_long cut to 799 * hop samples"
+  },
+  {
+   "name": "edge/800/projector",
+   "dtype": "f32",
+   "shape": [
+    104,
+    2048
+   ],
+   "offset": 8868160,
+   "bytes": 851968,
+   "sha256": "6f9a3d0a0a4fac3374614b794c46aa46b3d54dbfec1187e2579cfb4985ac521f",
+   "note": "[N, 2048]: de_long cut to 800 * hop samples"
+  },
+  {
+   "name": "edge/801/projector",
+   "dtype": "f32",
+   "shape": [
+    105,
+    2048
+   ],
+   "offset": 9720128,
+   "bytes": 860160,
+   "sha256": "43507ec1897bc14159db6664db8c7c3414ae62b4fc014b7606a336dd43a1aec6",
+   "note": "[N, 2048]: de_long cut to 801 * hop samples"
+  }
+ ]
+}

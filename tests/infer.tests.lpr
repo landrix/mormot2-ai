@@ -62,6 +62,7 @@ begin
     TTestInferCuda,
     TTestInferAudio,
     TTestInferAsr,
+    TTestInferAsr17,
     TTestInferAsrText,
     TTestAsrApi
   ]);

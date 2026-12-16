@@ -12,8 +12,10 @@ against `asr-qwen3-text`, `TranscribeWav` gives the processor's parsed text on a
 cases, long audio is cut at quiet moments by our rule, the input gain is bit for bit that
 of the `qwen-asr` package (`asr-qwen-asr`). A5 step 1 done (2026-12-16, branch
 `feat/asr-a5`): the decoder runs on Vulkan or CUDA (`TNativeAsrQwen3.Device`) with the
-same texts as on the CPU, and in Q8_0 on the CPU; the encoder stays on the CPU. Next: A6
-(1.7B); a GPU encoder only if measurements ask for it (see A5).
+same texts as on the CPU, and in Q8_0 on the CPU; the encoder stays on the CPU. A6 done
+(2026-12-16, branch `feat/asr-a6`): Qwen3-ASR-1.7B runs with the same code and passes
+every check of the 0.6B model against its own reference (`asr-qwen3-1.7b`). Next: phase B
+(Parakeet); a GPU encoder only if measurements ask for it (see A5).
 The speech clips of A0 are the author's own recordings under CC0 1.0 (NOTICE).
 
 ## Goal
@@ -315,8 +317,33 @@ this file, backlog, UPSTREAM_BASE/NOTICE with pinned revisions) before the commi
   time. On the M5 Pro the CPU in Q8_0 is as fast as Vulkan.
   Still open (step 2, only if needed): the encoder on Vulkan and CUDA via the XLM-R
   kernels + conv.
-- **A6 1.7B**: same code, oracle on RTX/Mac (not the laptop WSL), Q8_0/Q4 weights, speed
-  measurement. Optional: GGUF (`ggml-org/Qwen3-ASR-*-GGUF` with `mmproj`).
+- **A6 1.7B** — done (2026-12-16). The engine needed no change: every size comes from
+  `config.json` (encoder 1024 wide, 24 layers, 16 heads; decoder 2048 wide, 28 layers;
+  embedding and head tied as in 0.6B). The generator takes the model as a parameter and
+  writes `asr-qwen3-1.7b` (layers 0, 11 and 23 of the encoder; deterministic, made on
+  the Mac); both manifests now keep the model configuration, which the tests compare the
+  engine with instead of fixed 0.6B sizes. `TTestInferAsr17` inherits every test of
+  `TTestInferAsr`: front end, encoder stages, first logits, greedy tokens, WAV to text,
+  the transcriber on the CPU, Vulkan and CUDA, Q8_0. The one model-specific rule is the
+  word the context corrects (`ContextFix`: 0.6B "Kupferrohre" -> "Kupferrohr", 1.7B
+  "Absperventile" -> "Absperrventile"). Encoder stages within 1.3e-4, first logits
+  within 1.4e-4, greedy tokens and texts as the reference on all four cases.
+
+  The 1.7B model writes numbers as digits in one piece ("15", "7:30"), in words in
+  pieces of 8 s; against the spoken text: 4 word errors in one piece, 1 in pieces
+  (0.6B: 2 and 1). Decode time of `de_long` (17.75 s, 75 tokens, forced German, with
+  the prefill of the prompt):
+
+  | Machine, compiler | CPU F32 | CPU Q8_0 | Vulkan | CUDA | encoder (CPU) |
+  |---|---|---|---|---|---|
+  | i9-14900K + RTX 5090, Delphi 13 | 21.2 s | 9.54 s | 0.61 s | 0.51 s | 1.75 s |
+  | same machine, FPC 3.2.2 Win64 | 18.1 s | 8.60 s | 0.52 s | 0.52 s | 1.29 s |
+  | M5 Pro, FPC 3.2.4 | 4.56 s | 1.65 s | 2.20 s (MoltenVK) | — | 0.90 s |
+
+  On the RTX machine the GPU is the way to run 1.7B (the CPU in F32 is slower than real
+  time); on the M5 Pro the CPU in Q8_0 is the fastest path, faster than Vulkan.
+  Not done: Q4 weights and GGUF (`ggml-org/Qwen3-ASR-*-GGUF` with `mmproj`) - optional,
+  only if memory asks for it.
 
 ### Phase B — Parakeet TDT v3 / Ultra
 
