@@ -12,6 +12,15 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Speech recognition with the decoder on the GPU** (backlog B30, slice A5 step 1):
+  `TNativeAsrQwen3.Device` takes a `TQwen3Vulkan` or `TQwen3Cuda` of its decoder (owned,
+  swapped under the transcription lock, a device of another model refused); front end
+  and encoder stay on the CPU. A new constructor argument loads the decoder weights in
+  Q8_0. The demo `transcribe` takes `--vulkan`, `--cuda` and `--q8`. On Vulkan, CUDA and
+  the CPU every test case gives the reference's text and token count; Q8_0 gave no word
+  error. Decoding `de_long` (17.75 s of audio, 77 tokens): RTX 5090 CUDA 0.33 s, Vulkan
+  0.48 s, i9-14900K CPU F32 5.94 s, Q8_0 3.18 s (Delphi 13); M5 Pro CPU F32 1.69 s,
+  Q8_0 0.82 s, Vulkan 0.89 s. Details: [docs/native-asr.md](docs/native-asr.md), A5.
 - **CUDA products on one input side by side** (backlog B31, slice P3 step 5): the new
   `TInferCudaBackend.EnqueueLinears` takes products on the same input. Where there are two
   or three, they all run on the tensor cores on x in half floats (`UseMmaHalf`, within the

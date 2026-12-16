@@ -12,7 +12,9 @@
 //   transformers 5.19.0 (tests/test.infer.asr.pas)
 // - before that, our input rules: the channels averaged, resampled to 16 kHz,
 //   the peak limited to 1 (InferAudioLimitPeak), long audio cut by AsrSplit
-// - computes on TInferCpuFastBackend in floats (the weights widened from BF16)
+// - computes on TInferCpuFastBackend in floats (the weights widened from BF16);
+//   the decoder can run on a GPU instead (Device: TQwen3Vulkan or TQwen3Cuda),
+//   the front end and the encoder stay on the CPU
 // - one transcription at a time per instance (a lock): the model is shared,
 //   the buffers of a call are its own
 unit mormot.ai.asr.native;
@@ -56,6 +58,7 @@ type
     fBackend: TInferCpuFastBackend;
     fEncoder: TQwen3AsrEncoder;
     fDecoder: TQwen3Model;
+    fDevice: TDecoderDevice;
     fTokenizer: TBpeTokenizer;
     fText: TQwen3AsrText;
     fFrontEnd: TInferMelFrontEnd;
@@ -65,12 +68,17 @@ type
     procedure Piece(aSamples: PSingleArray; aCount: PtrInt;
       const aOptions: TAsrOptions; var aPiece: TAsrPiece;
       var aEncode, aDecode: double);
+    procedure SetDevice(aDevice: TDecoderDevice);
   public
     /// load the checkpoint in aFolder under the name aModelName ('' = the name
     // of the folder); aThreads as TInferCpuFastBackend.Create (0 = default)
+    // - aDecoderWeights: the type the decoder's matrices are held in - idtF32
+    // (the default: the reference's tokens) or idtQ8_0 (a quarter of the
+    // memory, faster where memory bandwidth bounds the decoding; the tokens
+    // may differ from the reference's); the encoder stays in floats
     // - raises EInferError on another layout
     constructor Create(const aFolder: TFileName; const aModelName: RawUtf8 = '';
-      aThreads: integer = 0); reintroduce;
+      aThreads: integer = 0; aDecoderWeights: TInferDType = idtF32); reintroduce;
     destructor Destroy; override;
     procedure Transcribe(aSamples: PSingleArray; aCount: PtrInt;
       aSampleRate: integer; const aOptions: TAsrOptions; out aResult: TAsrResult);
@@ -84,6 +92,18 @@ type
       read fDecoder;
     property Text: TQwen3AsrText
       read fText;
+    /// where the decoder computes: nil (the default) on the CPU, else a
+    // TDecoderDevice of Decoder - e.g. TQwen3Vulkan.Create(Decoder, gpu) or
+    // TQwen3Cuda.Create(Decoder, cu); the front end and the encoder stay on
+    // the CPU
+    // - owned: freed with this instance or when replaced; its GPU backend is
+    // not owned and must outlive this instance
+    // - waits for a running transcription to end; raises EAsrError for a
+    // device of another model (aDevice is then not taken over)
+    // - a context made outside of Transcribe with Decoder.NewContext uses the
+    // device of its creation: free it before Device changes
+    property Device: TDecoderDevice
+      read fDevice write SetDevice;
   end;
 
 
@@ -98,7 +118,7 @@ const
 { TNativeAsrQwen3 }
 
 constructor TNativeAsrQwen3.Create(const aFolder: TFileName;
-  const aModelName: RawUtf8; aThreads: integer);
+  const aModelName: RawUtf8; aThreads: integer; aDecoderWeights: TInferDType);
 var
   dir: TFileName;
   cfg: TInferMelConfig;
@@ -114,7 +134,7 @@ begin
   // plain Qwen3 under model.language_model., the head tied to the embedding
   fDecoder := TQwen3Model.CreateStack(dir, fBackend, 'text_config',
     'model.language_model.', 'model.language_model.embed_tokens.weight',
-    'model.language_model.embed_tokens.weight');
+    'model.language_model.embed_tokens.weight', aDecoderWeights);
   fTokenizer := TBpeTokenizer.Create(dir + 'tokenizer.json');
   fText := TQwen3AsrText.Create(fTokenizer, dir + 'tokenizer.json');
   if fEncoder.Config.OutputDim <> fDecoder.Config.Hidden then
@@ -132,6 +152,9 @@ begin
   fFrontEnd.Free;
   fText.Free;
   fTokenizer.Free;
+  if fDecoder <> nil then
+    fDecoder.Device := nil;
+  fDevice.Free; // after the decoder forgot it, before the decoder
   fDecoder.Free; // before the backend: it forgets its weights there
   fEncoder.Free;
   fBackend.Free;
@@ -142,6 +165,29 @@ end;
 function TNativeAsrQwen3.Model: RawUtf8;
 begin
   result := fModel;
+end;
+
+procedure TNativeAsrQwen3.SetDevice(aDevice: TDecoderDevice);
+var
+  old: TDecoderDevice;
+begin
+  if (aDevice <> nil) and (aDevice.Model <> fDecoder) then
+    EAsrError.RaiseUtf8('%.Device: % computes another model', [self, aDevice]);
+  old := nil;
+  fLock.Lock; // a transcription holds it until its last piece is done
+  try
+    // the same instance again: nothing to free
+    if aDevice <> fDevice then
+    begin
+      // a context is made and freed within a piece: none is left over
+      fDecoder.Device := aDevice;
+      old := fDevice;
+      fDevice := aDevice;
+    end;
+  finally
+    fLock.UnLock;
+  end;
+  old.Free;
 end;
 
 procedure TNativeAsrQwen3.Piece(aSamples: PSingleArray; aCount: PtrInt;
