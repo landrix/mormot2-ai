@@ -78,18 +78,22 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   für Tokens der Dauer 0 pro Frame), nur Dauern 0, 1, 2 ... angenommen; Ende-Token,
   Längengrenze und Blank der Dauer 0 sind in den Daten nicht nachweisbar und nur mit
   gescripteten Netzen getestet; die Regel für Gleichstände im Argmax ist ungetestet.
-- **Offen aus B3:** Gegenprobe der Greedy-Regeln mit NeMo (auf dem Mac nicht installiert;
-  NeMo könnte Ketten der Dauer 0 anders behandeln). Nächster Schritt: Paket NeMo in
-  eigenem venv unter `~/remote-toolchains/asr` installieren (Freigabe des Nutzers), ein
-  Lauf auf beiden Aufnahmen plus einem Fall mit Dauer-0-Kette.
   B4 fertig (2026-12-16, direkt auf main): `TNativeAsrParakeet` hinter `IAsrTranscriber`,
   Demo wählt per `model_type`; `de_long` ohne Wortfehler, auch in 8-s-Stücken. Parakeet
   Ultra läuft mit demselben Code (Referenzsatz `asr-parakeet-ultra`, ohne
   `generation_config.json`: Start beim Blank, kein Ende-Token - eigene Regel); dabei
   gefunden und behoben: Ziffern sind im Tokenizer added tokens und fielen weg.
-- **Nächster Schritt:** Phase B ist bis auf die NeMo-Gegenprobe fertig;
-  GPU-Encoder (A5 Schritt 2) und Q4/GGUF für Qwen3-ASR nur, wenn Messungen oder Speicher
-  es verlangen. Orakel auf dem Mac
+- **Nächster Schritt:** Phase B ist fertig. NeMo-Gegenprobe erledigt (2026-12-16, NeMo
+  3.0.0 in `~/remote-toolchains/asr/venv-nemo`, `tools/infer-ref/oracle_nemo_parakeet.py`):
+  Tokens ohne Blank, ihre Frames und Texte gleich der transformers-Referenz, auch die
+  Tokens der Dauer 0 (`de_long`, `de_cut`); Ende-Token und Längengrenze kommen in den
+  Fällen nicht vor, Blank der Dauer 0 und Gleichstände belegt der Vergleich nicht.
+  Live-Diktat kommt (Nutzer 2026-12-16): Konzept und Scheiben L0-L6 in
+  [`native-asr-live.md`](native-asr-live.md) - Parakeet mit Fenstern und fortgesetztem
+  Decoder-Zustand; L0 misst zuerst Fensterkosten und Abweichung zur Offline-Erkennung.
+  Offene Nutzerentscheidungen dort (Ziele, Server vs. Gerät, Zahl gleichzeitiger
+  Diktate, zweiter Durchgang, neue Testaufnahme). GPU-Encoder (A5 Schritt 2) wird
+  voraussichtlich mit L4 nötig; Q4/GGUF für Qwen3-ASR nur, wenn Speicher es verlangt. Orakel auf dem Mac
   (`~/remote-toolchains/asr/venv`, Pakete wie `tools/infer-ref/requirements.txt`;
   `qwen-asr` 0.0.6 getrennt in `~/remote-toolchains/asr/venv-qwenasr`,
   `tools/infer-ref/requirements-qwen-asr.txt`). Pegel bitgleich mit `qwen-asr`

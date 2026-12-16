@@ -19,6 +19,12 @@ the full reports of the inference engine are in
   that give text. Less than one frame of audio gives an empty piece. The demo
   `demos/asr/transcribe` picks the class by the `model_type` of `config.json`. `de_long`
   comes out word for word, in one piece and in pieces of 8 s.
+- **NeMo as a second oracle of Parakeet** (backlog B30, after B3):
+  `tools/infer-ref/oracle_nemo_parakeet.py` runs NVIDIA's NeMo 3.0.0 on the cases of
+  `asr-parakeet`; the tokens other than the blank, their frames and the texts equal the
+  transformers reference (with both greedy strategies).
+- **Concept for live dictation** (backlog B30): [docs/native-asr-live.md](docs/native-asr-live.md),
+  Parakeet in windows with the decoder state carried on, slices L0 to L6.
 - **Parakeet Ultra** (backlog B30, slice B4): `moondream/parakeet-ultra` (F16 weights, F32
   norms) runs with the same code. Without `generation_config.json` the search starts from
   the blank and has no end token (our rule). New reference set `asr-parakeet-ultra`;

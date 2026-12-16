@@ -154,8 +154,15 @@ shows them (the research notes on them are kept locally).
   which check our code, not transformers. The rule for ties is not tested at all (the
   scripted networks hand over the chosen indices; whether the reference steps met a
   tie is not known, the data keep the logits of the first step only).
-  Not done: the cross-check with NeMo (not installed on the Mac; it may decide the
-  duration-0 chains differently).
+  Cross-check with NeMo (2026-12-16, `tools/infer-ref/oracle_nemo_parakeet.py`, nemo_toolkit
+  3.0.0, torch 2.15.0, the `.nemo` file of the same revision, sha256
+  `3cbdc85877e668ca7b82d0d56770eb1fac76691f55d6b97545e8d61ca588d10d`): with both greedy
+  strategies (`greedy_batch`, the checkpoint's own, and `greedy`; two different decoder
+  classes) the tokens other than the blank, the frame of each and the text of the three
+  cases equal `asr-parakeet` - the tokens of duration 0 in `de_long` and `de_cut`
+  included. The comparison covers these, not the full sequence of steps and durations.
+  None of the reference searches ends on the end token or reaches the length bound; the
+  comparison does not establish how NeMo handles blanks of duration 0 or ties.
 - Tokenizer: `tokenizer.json` with a `Metaspace` decoder; the existing SentencePiece-BPE
   class (built for Gemma) refuses that pipeline. Parakeet only needs id → text:
   `TParakeetText` joins the pieces, U+2581 becomes a space, the space the first piece
@@ -413,7 +420,8 @@ this file, backlog, UPSTREAM_BASE/NOTICE with pinned revisions) before the commi
   ordinary path; unit tests for the corners (initial predictor state, repeated blanks,
   ten consecutive duration-0 emissions, a last duration past the valid frames); one
   cross-check with NeMo.
-  Done (2026-12-16) except the NeMo cross-check: `TParakeetDecoder` (embedding, LSTM,
+  Done (2026-12-16), the NeMo cross-check included (see the facts above):
+  `TParakeetDecoder` (embedding, LSTM,
   projector, joint), `TParakeetGreedy` (our rules, see the facts above),
   `TParakeetText`. The joint logits of the start token within 1e-4; on all three cases
   every step and duration equals the reference (27, 123 and 28 steps; `de_cut` bounds
@@ -469,8 +477,10 @@ this file, backlog, UPSTREAM_BASE/NOTICE with pinned revisions) before the commi
 
 ## Open decisions (user)
 
-1. Live dictation (streaming) — not in this plan; decide after A4/B3.
-2. Canary 1B v2 after phase B?
+1. Canary 1B v2 after phase B?
+
+Decided: live dictation (streaming) comes (2026-12-16); concept and slices L0 to L6 in
+[native-asr-live.md](native-asr-live.md).
 
 Decided: the two recorded clips are the author's own voice, under CC0 1.0 (2026-12-07).
 Decided: `qwen-asr` 0.0.6 installed on the Mac in its own venv

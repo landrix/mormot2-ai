@@ -1,0 +1,476 @@
+# Live dictation (streaming ASR) — concept
+
+Status: 2026-12-16, concept, reviewed in five rounds (Claude, Codex; findings worked in); nothing
+built yet. Decided by the user: live dictation comes. Builds on
+[native-asr.md](native-asr.md) (Qwen3-ASR and Parakeet TDT behind `IAsrTranscriber`,
+both checked against transformers, Parakeet v3 also against NeMo).
+
+## Goal
+
+Text appears while someone speaks, a few words behind the voice, and the text that stays
+is about as good as the offline transcription of the same audio. Typical use: dictating
+a note, a measurement or a report on a phone or laptop, minutes long, with pauses.
+
+Two kinds of text:
+
+- **Tentative**: may still change; replaced on every update.
+- **Committed**: never changes again in the stream. (An optional second pass, L6, may
+  offer a better text for a finished stretch as a separate event; the consumer decides
+  whether to use it. The committed text itself stays as it was.)
+
+Lag, as the design gives it (worst case inside a stretch, without backlog; the opening of
+a stretch adds `MinSpeechSeconds`, see Units and clocks):
+
+- tentative: `Hop + compute`
+- committed: `Hop + Right + compute`
+
+where `compute` is everything an update does: resampler delay (2 ms), the last frame
+window of a row (40 samples past its end, 2.5 ms), front end, encoder, the committed and
+the tentative search, and the wait for the model lock. With the starting values of the
+API (`HopSeconds` 0.5 s and `RightSeconds` 1.5 s, rounded to 0.48 s and 1.52 s) and the
+encoder alone on the M5 Pro (0.35 s, an estimate) that is at least 0.83 s and 2.35 s. Targets to confirm or change
+(open decision 1): tentative about 1 s, committed about 2.5 s; L0 measures what the
+machines give.
+
+Quality: the committed text of a dictation has no more word errors against the spoken
+text than the offline transcription of the same audio, plus at most one per started
+minute of audio (our bound, counted with `WordErrors` over the whole test clip; numbers
+and units are reported apart, since the models write them differently).
+
+Sessions of an hour run with bounded memory and without growing lag; several sessions
+on one server share one copy of the weights.
+
+Out of scope here: capturing the microphone and carrying the audio to the engine. That
+is the consumer's part (browser, mobile app, desktop client, transport); the library
+takes samples and gives text. A section below lists what a consumer has to provide.
+
+## Model: Parakeet for the live text
+
+Parakeet TDT (v3 or Ultra) is the live engine:
+
+- Its decoder is tiny (an LSTM and the joint) and its search walks the encoder rows
+  frame by frame; every token has a frame (80 ms each). The frame lets a stream commit
+  text by time instead of comparing strings.
+- On `de_long` (17.75 s) the encoder is the cost: 1.05 s (M5 Pro, FPC), 1.86 s (i9, FPC),
+  2.06 s (i9, Delphi 13); decoding 0.03 s (M5 Pro) to 0.19 s (i9, Delphi 13).
+
+Qwen3-ASR stays the offline model. Its decoder generates the whole text of a piece
+autoregressively, so redoing it every few hundred milliseconds costs many times more, and
+its text has no frame per token. It may serve as an optional second pass per stretch
+(L6).
+
+## The problem: Parakeet is an offline model
+
+The encoder of Parakeet TDT 0.6B v3 attends over the whole input (full attention), and the
+front end normalises every mel bin over all valid frames of the input. A row computed
+while the audio still grows is therefore not the row of the offline pass. Our own
+reference data show how much: `de_cut` is the first 61,440 samples of `de_short`
+(`asr-parakeet`). Already the features of frame 0 differ by up to 0.12 between the two
+(the statistics of the input differ), the projected encoder rows by up to 0.78 (row 0),
+2.52 (row 12) and 1.36 (row 40), and the first token (2445) sits on frame 12 in the whole
+clip and on frame 15 in the shorter one; the texts differ in the second last word
+("montiert" against "monter", the cut falls into it). So:
+
+1. Rows near the end of the audio heard so far lack right context and are unreliable.
+2. Whether rows further back settle, and how far back, is not known; the data above say
+   they keep moving by more than rounding. L0 measures how much that matters for the
+   tokens and their frames.
+3. Re-encoding everything heard so far on every update costs time growing with the
+   session; that is not possible for an hour.
+
+## Design
+
+### Units and clocks
+
+- All positions are `Int64` sample counts at 16 kHz since the start of the stream; an
+  interval is half open `[a, b)`.
+- One encoder row is 8 front-end frames of 160 samples = 1,280 samples (80 ms) for the
+  Parakeet checkpoints we load (`SubStages` = 3); another subsampling is refused by the
+  stream until it is handled.
+- `Hop`, `Left` and `Right` are whole rows: the options in seconds are rounded to the
+  nearest row, halves up (0.5 s gives 6 rows = 0.48 s, 1.5 s gives 19 rows = 1.52 s);
+  measurements report the rounded values.
+- A **stretch** (below) starts on a row boundary; inside it, rows and front-end frames
+  are counted from its start, so they lie on the grid of an offline pass over the
+  stretch alone.
+- Updates are driven by the audio, never by the wall clock or by how the audio arrived
+  (see `Process`): an update is due when `e` (below) reaches the next multiple of `Hop`
+  rows counted from the stretch start - 40 samples after the hop's last row, plus the
+  resampler delay. The first update of a stretch is due one `Hop` after its start, at
+  the latest one `Hop` after it opens (hops already due when it opens are processed at
+  once, as a backlog), and the first words of a stretch reach the
+  tentative text at most about `MinSpeechSeconds + Hop + compute` after their start.
+
+### Audio in
+
+`Transcribe` today resamples the whole input at once (a symmetric windowed sinc that
+treats the audio outside the input as zero) and then divides it by its peak when the
+peak exceeds 1. Neither works packet by packet. The stream needs:
+
+- **A resampler with state**: the input position and phase carried across `Feed` calls,
+  the input of the last half filter held back until the samples after it arrive, and a
+  flush at `Finish` that treats the end as the offline resampler does. The half filter is
+  `RESAMPLE_ZEROS / (RESAMPLE_ROLLOFF * lower rate)` = 32 / (0.94 * 16,000) = 2.13 ms when
+  the lower rate is 16 kHz - a delay to add to the lag. Check: any packet sizes give the
+  samples of one call over the whole input, bit for bit.
+- **A causal level rule** (our rule), on the resampled samples: the running peak of
+  their absolute values; once it exceeds 1, every later sample is divided by it; earlier
+  samples are not rescaled. Where the resampled audio never exceeds ±1 the stream sees
+  the samples of the offline pass. Input within ±1 does not guarantee that: resampling a
+  step can overshoot (a 48 kHz step from 0 to 1 gives about 1.088 at 16 kHz).
+
+### Features in
+
+The front end is split in two:
+
+- **Log-mel frames** of the stretch, each computed once as soon as its centred window
+  (400 samples in 512) has all its samples, in stretch coordinates: zeros before the
+  stretch start (as the offline front end pads its input) and the pre-emphasis started
+  afresh there. These frames are kept unnormalised in double, as the offline code holds
+  them before it normalises. When the stretch ends, the frames whose window reaches past
+  the end are computed again with zeros after it, and the padding frame of the offline
+  pass is added: the frames of a finished stretch are exactly those of an offline pass
+  over its audio. (`ComputeLogMel` rounds to single today; the stream needs the double
+  path of `Compute`.)
+- **Normalisation**, applied to a window of frames when it is encoded. Options, to be
+  measured in L0 against the offline features, rows and text:
+  - **a)** statistics of the window (what the offline code does to its input);
+  - **b)** running statistics of the stretch so far (each frame counted once, the
+    sample variance with N - 1 as offline, `+1e-5` on the deviation);
+  - **c)** statistics of the last N seconds (a ring of frames).
+  None of them reproduces the offline features of a window that starts after the stretch
+  start: the stream's frames there see the audio before the window (pre-emphasis,
+  centred windows), an offline pass over the window alone sees zeros. a) uses the
+  offline statistic, over the window's frames; b) and c) differ by design.
+
+Frame and row counts follow the offline code: `valid` frames = samples div 160, `total`
+= valid + 1 (the padding frame), rows `(n + 7) div 8` of each. While the stretch runs,
+`e` is the number of rows whose eight frames are all computed; the last partial row and
+the padding frame exist only once the stretch has ended.
+
+### Windows
+
+Every update (one `Hop` of new audio). Two positions are kept apart:
+
+- `NextRow`: where the search goes on (a TDT step may jump up to four rows, so it may
+  lie past what was committed and even past `e`);
+- `CommitEnd`: up to which row the text is final, `min(NextRow, e)`; what is reported
+  as committed audio.
+
+```
+          |<----- Left ----->|<--- commit --->|<-- Right -->|
+rows:     ...................................................e
+window:   [ max(0, CommitEnd - Left) ......................... e )
+commit:                      [ NextRow ...... e - Right )
+tentative:                                    [ .............. e )
+```
+
+1. Front end (frames, normalisation) and encoder on the window.
+2. **Commit**, when `NextRow < e - Right`: the search goes on from its saved state and
+   pauses at the first step whose row reaches `e - Right`. Its tokens are committed,
+   `NextRow` and `CommitEnd` move on, the state is saved. Before `Right + 1` rows are
+   heard nothing is committed.
+3. **Tentative**: on a deep copy of the state the search goes on to `e` (from
+   `NextRow`; nothing if `NextRow >= e`). Its tokens are the tentative text; the copy is
+   dropped.
+
+Nothing is decoded twice; a window never starts after `NextRow`.
+
+### The search state (L1)
+
+`TParakeetGreedy.Search` today runs from the start token on row 0 to the end in one call.
+It calls `Predict` for a token only when rows and budget remain after the step, a blank
+keeps the predictor output of the token before it, and it has three ends: the rows run
+out, the end token (v3: id 3; Ultra has none), and the length bound
+(`MaxSymbols * RowCount(total frames)` steps, the start token counted); rows and bound
+are checked before every step, the end token after the step that gives it. L1
+makes the search resumable with an explicit state:
+
+- the LSTM `h` and `c` of every layer and the predictor output of the last token that
+  was predicted, or the token whose `Predict` is still due;
+- `NextRow`, relative to the stretch;
+- the steps taken in the stretch;
+- the row of its last step;
+- why it stopped: **paused** (it reached the stop row given by the caller; it goes on
+  when more rows come), or **ended** (the end token, the budget, or the token limit).
+
+**`CutFloor`** = `max(1, NextRow, 1 + row of the last step)`: the first row boundary a
+stretch may end at without cutting into what the search has done. Every stretch end
+below falls at or after it, except the one `Finish` makes (at the end of the audio).
+
+**Budget** (our rule, causal): before a step on row `r` the steps taken in the stretch
+must be fewer than `MaxSymbols * (r + 1)`, the start token counted. Offline the bound is
+`MaxSymbols` times all rows of the input; the stream cannot know them, so it bounds by
+the rows up to the step. Every stretch end is at least `r + 1` for every searched row,
+so the stream's bound is never looser than the offline one of the same stretch; the two
+decide alike as long as neither is reached (a chain of `MaxSymbols` steps on average per
+row - not met by speech). A committed search that reaches the budget ends, and the
+stretch ends at `CutFloor` (`Complete` false), as offline the length bound ends the
+search.
+
+`MaxNewTokens` of the options counts per stretch the tokens that give text, as
+`TextIds` does offline: exactly `MaxNewTokens` of them is complete; the committed search
+ends before a further one, and the stretch ends at `CutFloor` (`Complete` false; what the
+search would have found on the rows before `CutFloor` is lost, as offline the rest of the
+input). When the committed search ends on the end token, the stretch ends at `CutFloor`
+too. The next stretch starts there - at least one row after the start of the one that
+ended, so the stream always makes progress.
+
+This holds for the committed search while the stretch runs. The **final search** - the
+rest of a stretch whose end `c` is already decided (pause, longest stretch, `Finish`) -
+runs on the rows before `c` only; an end it meets (end token, budget, token limit, rows
+run out, also a last jump past `c`) ends the search, not the stretch: the rows up to `c`
+give no more text, as offline, and the stretch still ends at `c`.
+
+Only committed searches end stretches. The tentative search runs on a copy with the same
+rules; when it reaches an end, it stops and its tokens are the tentative text.
+
+### Text out
+
+`TParakeetText.Decode` drops the space the first piece starts with, so decoding the new
+tokens of each update alone would glue words (`Decode([▁Im]) + Decode([▁Bad, ezimmer])`
+is "ImBadezimmer"). The stream decodes all committed tokens of the stretch and hands out
+the part after the text it already gave (decoding a longer list of the same tokens only
+appends); the tentative text is the decoding of committed plus tentative tokens minus the
+committed text. Stretches are joined as `AsrJoin` joins pieces (a space, or none for the
+languages written without).
+
+### Stretches (endpointing)
+
+A session is cut into **stretches**, each searched as if it were its own utterance.
+Every cut but the one of `Finish` (below) is causal: it falls on a row boundary `c` with
+`CutFloor <= c <= e`, never into what is committed or already searched and never past
+what was heard. When a rule below asks for a cut while `CutFloor > e` (a jump of the
+search past the heard rows), the cut waits for the update at which `e` reaches
+`CutFloor` and falls there. All values are our rules, tuned in L3 on synthetic signals
+(silence, a tone, noise, speech with pauses) and on the clips.
+
+- **Quiet frames**: 10-ms frames of energy (sum of squares, as `AsrSplit`); a frame is
+  quiet below `max(Floor, NoiseFactor * noise)`, where `noise` is the 10th percentile of
+  the frame energies heard so far, at most the last 10 s (`Floor` is an absolute floor,
+  so digital silence counts as quiet, also in the first frames).
+- **Idle**: the stream starts idle; no stretch is open, and only the audio a stretch
+  could still start in is kept: `PreRoll` (e.g. 0.3 s) plus `MinSpeechSeconds` (e.g.
+  0.2 s) plus one row. The idle rule runs frame by frame over all heard audio (not per
+  update): a stretch opens at the frame that completes `MinSpeechSeconds` of
+  consecutive non-quiet frames, starting at the row boundary at or before `PreRoll`
+  ahead of the first of them - but not before the start of the stream or the end of the
+  previous stretch. Long silence keeps the stream idle: no stretches, no events, no
+  cost.
+- **Pause**: an open stretch ends after `PauseSeconds` (e.g. 0.8 s) of quiet frames, at
+  the row boundary nearest the middle of the pause, or at `CutFloor` if that lies later
+  (the search may already have passed the middle: a long `Right` makes that rarer, a
+  jump of up to four rows and a pause noticed up to one `Hop` late make it possible);
+  the stream turns idle.
+- **Longest stretch**: on the first update at which the open stretch is `MaxStretchSeconds`
+  (e.g. 30 s) long or longer without a pause, it ends at the quietest row boundary of
+  `[CutFloor, e]` (ties: the latest, as `AsrSplit`); the next stretch opens there at
+  once.
+- A cut `c` is fixed when it is decided; the final search (above) then commits the rest
+  of the stretch (its right context is the pause or what was heard), the search state is
+  reset, and the next stretch starts with no left context from the old one. The audio
+  after the cut is kept for it.
+- `Finish` ends the open stretch at the end of the audio, whatever `CutFloor` is (a
+  waiting cut included): the final search runs over the valid rows of the stretch, the
+  last partial row included, with the length bound from its total frames - as an offline
+  pass over its audio.
+- The vad head of Parakeet Ultra stays unused (native-asr.md, B4): its wiring has no
+  oracle.
+
+The stream keeps the audio from `CommitEnd - Left` of the open stretch on, the frames it
+still needs, the tokens of the open stretch and the idle audio above: memory is bounded
+by the longest stretch, not by the session. (With L6 on, the whole audio of the open
+stretch is kept, and that of the stretches waiting for their second pass, at most
+`MaxPendingRevisions` of them; when more end, the oldest waiting one gets no second
+pass. The waiting revisions come before `aseFinished`.)
+
+### Cost
+
+Linear estimates from the whole-clip encoder times (front end and search not included,
+windows not measured yet):
+
+| Machine | encoder 17.75 s | window 6 s | per second of audio, `Hop` 0.48 s | `Hop` 1.04 s (window 6.5 s) |
+|---|---|---|---|---|
+| M5 Pro, FPC | 1.05 s | 0.35 s | 0.74 | 0.37 |
+| i9, FPC | 1.86 s | 0.63 s | 1.31 | 0.65 |
+| i9, Delphi 13 | 2.06 s | 0.70 s | 1.45 | 0.73 |
+
+With `Hop` 0.48 s one session does not keep up on the i9's CPU. Levers, in the order to
+try: a longer `Hop` (tentative lag grows), a shorter `Left` (L0), Q8_0 encoder weights,
+and the encoder on the GPU (L4). Throughput (sessions per machine) and lag are measured
+apart in L0 and L5; the GPU numbers are a hypothesis until L4 measures them.
+
+## API
+
+In `mormot.ai.asr` next to `IAsrTranscriber`, in the style of the unit (no generics, no
+anonymous methods; records and interfaces with GUIDs):
+
+```pascal
+type
+  TAsrStreamOptions = record
+    Options: TAsrOptions;              // Language, Context, MaxNewTokens (per stretch);
+                                       // PieceSeconds is not used by a stream
+    HopSeconds: double;                // default 0.5
+    LeftSeconds, RightSeconds: double; // defaults from L0
+    PauseSeconds, MinSpeechSeconds, PreRollSeconds: double;
+    MaxStretchSeconds: double;         // default 30
+    MaxBacklogSeconds: double;         // audio fed but not processed; default 10
+    MaxPendingRevisions: integer;      // L6 only: stretches waiting for the
+                                       // second pass; default 2
+  end;
+
+  TAsrStreamEvent = (aseNone, aseUpdate, aseStretchEnd, aseRevision, aseFinished);
+
+  TAsrStreamUpdate = record
+    Event: TAsrStreamEvent;
+    StretchId: integer;                // the stretch of the event (0, 1, 2 ... in
+                                       // order); aseFinished: the number of stretches
+    Committed: RawUtf8;                // committed by this event: append it
+    Tentative: RawUtf8;                // aseUpdate: the whole tentative text now,
+                                       // replace it; empty in the other events
+    Stretch: TAsrPiece;                // aseStretchEnd: the stretch, its whole text;
+                                       // aseRevision (L6): the second-pass text
+    AudioSeconds, CommittedSeconds, BacklogSeconds: double;
+  end;
+
+  IAsrStream = interface
+    ['{...}']
+    /// append mono samples at the rate the stream was opened with
+    // - may run on another thread than Process (a short lock on the input)
+    // - all or nothing: false, nothing taken, when MaxBacklogSeconds would be
+    // exceeded; EAsrError for a packet longer than MaxBacklogSeconds itself,
+    // samples that are not finite, or a call after Finish
+    function Feed(aSamples: PSingleArray; aCount: PtrInt): boolean;
+    /// one event per call; call until aseNone - from one thread only
+    // - aseUpdate covers every hop due (and heard) up to a stretch end: they
+    // commit in audio order, the tentative search runs once, on the last
+    // - aseStretchEnd: Committed holds the rest of the stretch
+    // - aseNone when nothing is due (also while idle); after aseFinished
+    // always aseNone; an exception leaves the stream broken (every later
+    // call raises EAsrError)
+    function Process(out aUpdate: TAsrStreamUpdate): TAsrStreamEvent;
+    /// the end of the audio (same thread rules as Feed): the next Process
+    // calls give the rest, the last stretch end and then aseFinished; a
+    // stream without speech gives aseFinished alone; a second Finish does
+    // nothing
+    procedure Finish;
+  end;
+
+  IAsrStreamer = interface(IAsrTranscriber)
+    ['{...}']
+    function OpenStream(aSampleRate: integer;
+      const aOptions: TAsrStreamOptions): IAsrStream;
+  end;
+
+procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
+```
+
+- `OpenStream` checks the options as `Transcribe` checks its own: finite, in range,
+  `Hop`, `Right` and `Left` at least one row after rounding, `Right` less than
+  `MaxStretchSeconds`, `MaxBacklogSeconds` at least `Hop + Right` plus one row and the
+  resampler delay; EAsrError otherwise.
+- `CommittedSeconds` is the end of `CommitEnd`, at most the audio heard (the last row of
+  a stretch may reach past the end of the audio).
+- **What is deterministic**: the committed text (all `Committed` joined), the stretch
+  ends and their positions, and the final text are the same for any packet sizes and
+  any rhythm of `Process` calls (as long as `Feed` never refuses). How the commits are
+  split into events and the tentative texts are not: with a backlog one event covers
+  several hops. Parakeet reports the language as given and ignores the context,
+  as in `Transcribe`; a 32-bit process is refused at `Create` as today.
+- Several streams of one transcriber share its weights; each stream holds a reference to
+  the transcriber, so the model lives as long as a stream. The encoder calls of all
+  streams are serialised by the transcriber's lock (today it locks a whole
+  `Transcribe`); L5 measures how many streams one machine serves and whether a batch of
+  windows from several streams pays off.
+- `TNativeAsrParakeet` implements `IAsrStreamer`, found with `Supports`;
+  `TNativeAsrQwen3` does not.
+- A demo `demos/asr/dictate` feeds a WAV file in real time or as fast as possible and
+  prints tentative and committed text with their lag; microphone capture is
+  platform-specific and stays out of the library.
+
+## What a consumer provides (outside this library)
+
+- Capture: mono at any rate, e.g. 20 to 100 ms per packet.
+- Transport: a bidirectional channel (e.g. WebSocket with binary audio frames and JSON
+  events); an HTTP request that holds a worker for the whole dictation does not fit a
+  server with a small worker pool.
+- A worker per stream (or a pool) that calls `Process`; the transport thread only calls
+  `Feed` and must not run the model. When `Feed` answers false, the consumer tells the
+  client that the server is behind (and drops or buffers audio itself).
+- The UI: committed text appended, tentative text replaced; an L6 revision
+  (`aseRevision`) offered for the stretch of its `StretchId`.
+
+## Checks
+
+- **L1, exact**: the resumable search, split at any row - several splits, empty
+  continuations (no new rows), a split inside a jump of duration 4, one right before
+  the end token, the budget running out - gives the steps of one call, the same `Predict`
+  calls in the same order and the same saved state; the tentative copy leaves the state
+  untouched. On scripted networks whose answers depend on the predicted tokens (so a
+  missing `Predict` changes the result), and on the rows of `asr-parakeet` and
+  `asr-parakeet-ultra` for every row of the three cases.
+- **Audio in**: packets of 1, 159, 160, 161, 1,279, 1,281 samples and random sizes, at
+  16, 44.1 and 48 kHz, impulses on packet borders, a late peak above 1: the samples of
+  one call over the whole input (bit for bit), and the level rule as written.
+- **Determinism**: the same audio in different packetings and with different `Process`
+  rhythms (after each packet, every second, only at the end - with `MaxBacklogSeconds`
+  large enough) gives the same joined committed text, stretch ends, positions and final
+  text; with `Process` after each hop also the same events and tentative texts.
+- **Front end at a stretch end**: the frames of a finished stretch equal those of the
+  offline front end over its audio, bit for bit (stretch start and end padding, the
+  padding frame, pre-emphasis).
+- **Stream against offline**: with option a), `Left` covering the whole stretch, `Right`
+  longer than any stretch with its pause (so no committed search runs before the final
+  one), a resampled peak of at most 1 and the budget not reached, the stream's text
+  equals the offline text of each stretch exactly (the only committed search is then the
+  final one, on the offline input; an end token or the token limit ends it as offline).
+- **Search bounds**: the per-row budget reached while the stretch runs ends it at
+  `CutFloor`, reached in the final search only ends that search (the cut stays);
+  `MaxNewTokens` reached exactly is complete; the end token, the budget or the token
+  limit on the first row of a stretch, also after a chain of duration-0 tokens, still
+  moves the next stretch on by a row; an end met only by the tentative search ends
+  nothing (scripted networks).
+- **Stretches**: on synthetic signals (silence, a tone, noise, bursts with pauses, speech
+  in the first 100 ms) the idle state, the stretch starts and ends follow the rules;
+  every cut lies in `[CutFloor, e]`, also after a jump past `e` (`Finish` excepted); the
+  longest-stretch cut
+  and its ties as written. With the defaults, and with commits happening
+  before `Finish`, the word errors against the spoken text stay within the bound above.
+- **Lag**: per token the time from the end of its row to its commit - the emission lag,
+  from the audio clock plus measured compute; per word that of its last token. It is
+  measured by the model's own frames, not by where the word ends acoustically; an
+  acoustic word lag needs word ends marked by hand on the new recording (optional).
+- **Long sessions**: an hour of audio (clips looped, with and without pauses, long
+  silences, and fed faster than processed until `Feed` refuses) with bounded memory and
+  lag.
+- New test audio: a dictation of 2 to 3 minutes with pauses, numbers and measurements,
+  recorded by the author under CC0 like the existing clips (open decision 5).
+- No oracle for the streaming rules themselves: they are our rules, checked against our
+  own offline result. Whether a framework's streaming mode would decide the same is not
+  claimed.
+
+## Slices
+
+| Slice | What | Done when |
+|---|---|---|
+| L0a | Measurements with a test program over the existing offline code, no stream code: the unnormalised frames of a whole clip (one stretch) in double, windows cut out of them (for the rows of a window they are the frames the stream would have), normalised by option a, b or c: encoder time per window length (M5 Pro, i9, Snapdragon laptop; front end included); how far features, rows, tokens and token frames of windows of the clips differ from the offline pass, per `Left`/`Right` and normalisation option | numbers in this file, starting defaults chosen |
+| L1 | Resumable TDT search with explicit state, pause and end | the L1 checks |
+| L0b | With L1: windows decoded with the state carried on, against offline, per setting | defaults confirmed |
+| L2 | Audio in (resampler with state, level rule), raw frames and normalisation, windows, commit and tentative, text out; `IAsrStream`, `IAsrStreamer` | audio, determinism, stream-against-offline and lag checks |
+| L3 | Stretches: pause rule, longest stretch, reset; bounded memory | stretch and long-session checks |
+| L4 | Encoder on Vulkan/CUDA - if L0a shows the CPU is not enough. New work: `TParakeetEncoder` refuses GPU backends today, and its attention passes temporary matrices as weights to `Linear`, which the address-keyed weight cache of the GPU backends does not allow; relative positions and scratch lifetimes on the device; own CPU/GPU bounds for the encoder rows (from B2), the TDT steps unchanged, and a check that the work really runs on the device | bounds met, window time measured |
+| L5 | Several streams on one transcriber; demo `dictate` | streams per machine measured |
+| L6 | Optional second pass with Qwen3-ASR per stretch, as `aseRevision`, with `MaxPendingRevisions` | only if L0/L2 show Parakeet's live text falls short |
+
+L0a to L3 run on the CPU; L4 is the first that needs the GPUs (RTX, Mac).
+
+## Open decisions (user)
+
+1. The targets (about 1 s tentative, 2.5 s committed, the word-error bound) - confirm or
+   set.
+2. Where the engine runs: on a server (assumed here; phones send audio) or also on the
+   device (desktop clients with the native library; phones would need their own build of
+   the engine - not planned).
+3. How many simultaneous dictations one server must carry (decides L4/L5).
+4. Second pass with Qwen3-ASR (L6): only after measurements.
+5. A new test recording (2 to 3 min dictation, CC0) by the author.

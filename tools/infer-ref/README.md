@@ -499,3 +499,16 @@ cd <copy of tools/infer-ref and tests/data/asr>
 
 It asserts what `docs/native-asr.md` says about the package (gain rule, how it cuts the
 long clip) and writes `tests/data/infer-ref/asr-qwen-asr`; copy that folder back.
+
+`oracle_nemo_parakeet.py` is the second oracle of Parakeet TDT 0.6B v3: NeMo, in its own
+venv on the Mac (packages: `requirements-nemo.txt`), runs the `.nemo` file of the
+revision in `asr-parakeet` with its greedy TDT decoding (strategies `greedy_batch` and
+`greedy`) on the cases of `asr-parakeet` and compares the tokens, the frame of each token
+and the text with that set. It refuses other inputs than those of the recorded result
+(digest of the `.nemo` file, nemo_toolkit version, reference blob, clips, cases), writes
+nothing and exits with 1 when a case differs.
+
+```bash
+cd <copy of tools/infer-ref, tests/data/asr and tests/data/infer-ref/asr-parakeet>
+HF_HOME=~/remote-toolchains/asr/hf ~/remote-toolchains/asr/venv-nemo/bin/python tools/infer-ref/oracle_nemo_parakeet.py
+```
