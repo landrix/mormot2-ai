@@ -105,7 +105,8 @@ type
     MaxSymbols: PtrInt;
     /// the token the search starts from (decoder_start_token_id, the blank)
     Start: integer;
-    /// the token that ends the search (eos_token_id of generation_config.json)
+    /// the token that ends the search (eos_token_id of generation_config.json);
+    // -1 for none
     Eos: integer;
     /// epsilon of every LayerNorm and of the BatchNorm (1e-5, our constant:
     // config.json names none)
@@ -154,6 +155,8 @@ type
     /// load <aFolder>config.json, <aFolder>generation_config.json and the
     // tensors of this piece of <aFolder>model.safetensors - raises
     // EInferError on another layout
+    // - our rule for a checkpoint without generation_config.json (Parakeet
+    // Ultra): the search starts from the blank and has no end token
     // - aBackend is not owned and must outlive the object
     constructor Create(const aFolder: TFileName; aBackend: TInferBackend); virtual;
     /// forget the weights on the backend, unmap the file
@@ -282,14 +285,18 @@ type
 
   /// token ids of Parakeet to text, from its tokenizer.json (a BPE model with
   // the Metaspace decoder)
-  // - our rule: the blank, ids outside the vocabulary and the added tokens
-  // (<unk>, <pad>, <|endoftext|> and the other control tokens) give no text
+  // - our rule: the blank, ids outside the vocabulary and the control tokens
+  // give no text - an added token that is special or reads <...> (<unk>,
+  // <pad>, <|endoftext|>, <|nospeech|> ...); the other added tokens of the
+  // vocabulary (the digits 0 to 9 of Parakeet) give their piece
+  // - Create refuses an added token whose content is not its piece, and one
+  // listed twice
   // - a piece may hold U+2581 only as its first character (Create refuses any
   // other vocabulary), so the text has a space exactly where a piece begins
   // with it - the first one dropped
   TParakeetText = class
   protected
-    fPieces: TRawUtf8DynArray; // '' for an added token
+    fPieces: TRawUtf8DynArray; // '' for a control token
   public
     /// read aTokenizerFile - raises EInferError on another pipeline
     constructor Create(const aTokenizerFile: TFileName);
@@ -299,7 +306,7 @@ type
     /// the ids of the vocabulary
     function Count: integer;
     /// true when aId gives text in Decode: an id of the vocabulary that is
-    // not an added token
+    // not a control token
     function HasText(aId: integer): boolean;
     /// the ids of aSteps that give text (HasText, aEos never), at most
     // aMaxTokens of them - our rules for a piece of a transcription
@@ -554,6 +561,18 @@ begin
   inherited Destroy;
 end;
 
+// true when aName of aDoc is a JSON integer, then in aValue
+function GenToken(var aDoc: TDocVariantData; const aName: RawUtf8;
+  var aValue: integer): boolean;
+var
+  i: PtrInt;
+begin
+  i := aDoc.GetValueIndex(aName);
+  result := (i >= 0) and
+    (TVarData(aDoc.Values[i]).VType in [varInteger, varInt64]) and
+    VariantToInteger(aDoc.Values[i], aValue);
+end;
+
 procedure TParakeetWeights.LoadConfig(const aFolder: TFileName);
 var
   doc, gen: TDocVariantData;
@@ -665,14 +684,20 @@ begin
       EInferError.RaiseUtf8('%: durations[%] = %, our search takes only ' +
         '0, 1, 2 ...', [self, i, fConfig.Durations[i]]);
   end;
-  // the start and the end token of the search
+  // the start and the end token of the search: without the file our rule
+  // (the blank, no end token)
+  if not FileExists(aFolder + 'generation_config.json') then
+  begin
+    fConfig.Start := fConfig.Blank;
+    fConfig.Eos := -1;
+    exit;
+  end;
+  // JSON integers only: null or true would convert to 0 or 1
   if not gen.InitJsonFromFile(aFolder + 'generation_config.json', JSON_FAST_FLOAT) or
-     (gen.GetValueIndex('decoder_start_token_id') < 0) or
-     (gen.GetValueIndex('eos_token_id') < 0) then
+     not GenToken(gen, 'decoder_start_token_id', fConfig.Start) or
+     not GenToken(gen, 'eos_token_id', fConfig.Eos) then
     EInferError.RaiseUtf8('%: no decoder_start_token_id and eos_token_id in ' +
       '%generation_config.json', [self, aFolder]);
-  fConfig.Start := gen.I['decoder_start_token_id'];
-  fConfig.Eos := gen.I['eos_token_id'];
   if (fConfig.Start < 0) or (fConfig.Start >= fConfig.Vocab) or
      (fConfig.Eos < 0) or (fConfig.Eos >= fConfig.Vocab) then
     EInferError.RaiseUtf8('%: start token % or end token % outside the vocabulary',
@@ -1423,9 +1448,10 @@ end;
 constructor TParakeetText.Create(const aTokenizerFile: TFileName);
 var
   doc: TDocVariantData;
-  model, vocab, dec, added: PDocVariantData;
+  model, vocab, dec, added, tok: PDocVariantData;
   i, id, n: PtrInt;
-  ms: RawUtf8;
+  ms, content: RawUtf8;
+  seen: TBooleanDynArray;
 begin
   inherited Create;
   ms := Metaspace;
@@ -1453,12 +1479,26 @@ begin
       EInferError.RaiseUtf8('%: piece % holds U+2581 past its start', [self, id]);
     fPieces[id] := vocab^.Names[i];
   end;
-  // the added tokens give no text (our rule, see the class)
+  // the control tokens give no text (our rule, see the class)
   if doc.GetAsArray('added_tokens', added) then
     for i := 0 to added^.Count - 1 do
     begin
-      id := _Safe(added^.Values[i])^.I['id'];
-      if (id >= 0) and (id < n) then
+      tok := _Safe(added^.Values[i]);
+      id := tok^.I['id'];
+      content := tok^.U['content'];
+      if (id < 0) or (id >= n) then
+        continue; // outside the vocabulary: no text anyway
+      if seen = nil then
+        SetLength(seen, n);
+      if seen[id] then
+        EInferError.RaiseUtf8('%: added token % listed twice', [self, id]);
+      seen[id] := true;
+      // its content must be its piece: the rule reads the content
+      if content <> fPieces[id] then
+        EInferError.RaiseUtf8('%: added token % reads "%", its piece "%"',
+          [self, id, content, fPieces[id]]);
+      if tok^.B['special'] or
+         ((content[1] = '<') and (content[length(content)] = '>')) then
         fPieces[id] := '';
     end;
 end;
@@ -1495,7 +1535,7 @@ begin
   for i := 0 to aSteps.Count - 1 do
   begin
     if (aSteps.Tokens[i] = aEos) or not HasText(aSteps.Tokens[i]) then
-      continue; // the blank, the end token, the other added tokens
+      continue; // the blank, the end token, the other control tokens
     if n >= aMaxTokens then
     begin
       result := false; // a token past the limit: cut before it

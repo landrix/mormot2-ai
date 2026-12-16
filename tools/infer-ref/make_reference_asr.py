@@ -20,7 +20,10 @@ Targets (all of them when called without arguments):
                   clips: the processor's features, the encoder stages (subsampling,
                   three layers, the last one, the projection to the joint), the joint
                   logits of the first step and the greedy steps of transformers'
-                  generate (tokens with blanks, durations) and their text
+                  generate (tokens with blanks, durations) and their text, and the
+                  processor's text of six id lists
+  asr-parakeet-ultra  tests/data/infer-ref/asr-parakeet-ultra: the same for Parakeet
+                  Ultra (moondream/parakeet-ultra, the processor borrowed from v3)
   asr-qwen3-text  tests/data/infer-ref/asr-qwen3-text: the text side of the Qwen3-ASR
                   processor (tokenizer files only): prompt ids for contexts, languages
                   and audio lengths, the resolution of a language argument,
@@ -54,6 +57,8 @@ QWEN_17_ID = "Qwen/Qwen3-ASR-1.7B-hf"
 QWEN_17_REVISION = "bcd2b5b7f32b480ab5790554cfa8347f246a14f3"
 PARAKEET_ID = "nvidia/parakeet-tdt-0.6b-v3"
 PARAKEET_REVISION = "541d1f99c6b0c3cd0b11a95167540bb8edefd82b"
+ULTRA_ID = "moondream/parakeet-ultra"
+ULTRA_REVISION = "73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b"
 SAMPLE_RATE = 16000
 SIGNAL_SEED = 20261207
 
@@ -625,8 +630,9 @@ PARAKEET_MODEL_FILES = ["config.json", "generation_config.json", "model.safetens
                         "processor_config.json", "tokenizer.json", "tokenizer_config.json"]
 
 
-def asr_parakeet():
-    """Parakeet TDT 0.6B v3 on the German clips of tests/data/asr (transformers, CPU,
+def asr_parakeet(model_id=PARAKEET_ID, revision=PARAKEET_REVISION,
+                 files=None, dataset="asr-parakeet", borrowed=False):
+    """Parakeet TDT 0.6B v3 (or model_id) on the German clips of tests/data/asr (transformers, CPU,
     float32, eager attention): the processor's features and valid frames, the
     subsampled rows, the outputs of the first, a middle and the last encoder layer
     (short clip; the last layer for both), the encoder rows projected for the joint,
@@ -634,16 +640,37 @@ def asr_parakeet():
     generate: the token of each step (blanks included, the start token first) and
     its duration, with the processor's text; a third case cuts the short clip to
     PARAKEET_CUT samples, a multiple of 8 frames, so that its last encoder row is
-    padding (the rows past encoder_valid are stored but are not compared)"""
+    padding (the rows past encoder_valid are stored but are not compared)
+    - borrowed: the checkpoint has no processor and no generation_config.json (Parakeet
+      Ultra): the processor of v3 at PARAKEET_REVISION computes the features and the
+      text, and generate starts from the blank with no end token - our rule, the one
+      the Pascal loader applies to such a checkpoint - and suppresses the duration
+      logits in its token choice"""
     import soundfile as sf
     from huggingface_hub import snapshot_download
     from transformers import AutoProcessor, ParakeetForTDT
-    snap = snapshot_download(PARAKEET_ID, revision=PARAKEET_REVISION,
-                             allow_patterns=PARAKEET_MODEL_FILES)
-    proc = AutoProcessor.from_pretrained(snap)
+    files = files or PARAKEET_MODEL_FILES
+    # generation_config.json asked for too: a borrowed checkpoint must not have one
+    snap = snapshot_download(model_id, revision=revision,
+                             allow_patterns=files + ["generation_config.json"])
+    if borrowed:
+        proc_snap = snapshot_download(PARAKEET_ID, revision=PARAKEET_REVISION,
+                                      allow_patterns=PARAKEET_MODEL_FILES)
+        if os.path.exists(os.path.join(snap, "generation_config.json")):
+            raise ValueError(f"{model_id}: has a generation_config.json, not borrowed")
+    else:
+        proc_snap = snap
+    proc = AutoProcessor.from_pretrained(proc_snap)
     model = ParakeetForTDT.from_pretrained(snap, dtype=torch.float32,
                                            attn_implementation="eager")
     model.eval()
+    if borrowed:
+        model.generation_config.decoder_start_token_id = model.config.blank_token_id
+        model.generation_config.eos_token_id = None
+        # the duration logits kept out of the token choice: our rule, our token
+        # argmax never sees them
+        model.generation_config.suppress_tokens = list(range(
+            model.config.vocab_size, model.config.vocab_size + len(model.config.durations)))
     enc = model.encoder
     ecfg = model.config.encoder_config
     layers = ecfg.num_hidden_layers
@@ -722,11 +749,11 @@ def asr_parakeet():
         print(f"  {name}: {feats.shape[1]} frames, {rows.shape[0]} encoder rows, "
               f"{seq.shape[0]} steps, {len(tokens)} tokens: {text!r}")
     manifest = {
-        "dataset": "asr-parakeet",
+        "dataset": dataset,
         "environment": environment(),
-        "model": {"id": PARAKEET_ID, "revision": PARAKEET_REVISION,
+        "model": {"id": model_id, "revision": revision,
                   "files": {n: mr.sha256_file(os.path.join(snap, n))
-                            for n in PARAKEET_MODEL_FILES}},
+                            for n in files}},
         "clips": {c["file"]: mr.sha256_file(os.path.join(CLIPS, c["file"]))
                   for c in transcripts["clips"]},
         "config": {
@@ -744,8 +771,54 @@ def asr_parakeet():
                         "eos": model.generation_config.eos_token_id}},
         "dump_layers": list(dump_layers),
         "cases": cases,
+        "decodes": parakeet_decodes(proc, model.config.blank_token_id),
     }
-    blob.write(os.path.join(mr.OUT, "asr-parakeet"), manifest)
+    if borrowed:
+        manifest["borrowed"] = {
+            "processor": {"id": PARAKEET_ID, "revision": PARAKEET_REVISION},
+            "generation": "decoder_start_token_id = blank_token_id, no eos_token_id, "
+                          "suppress_tokens = the duration logits"}
+    blob.write(os.path.join(mr.OUT, dataset), manifest)
+
+
+# pieces of the Parakeet tokenizer: text, the digits (added tokens, not special) and
+# control tokens of both kinds (special and not)
+PARAKEET_DECODES = [
+    ["\u2581Im", "\u2581", "1", "5", "\u2581m", "m"],
+    ["\u2581Im", "<|endoftext|>", "2"],
+    ["\u2581Im", "<unk>", "<pad>", "3"],
+    ["\u2581Im", "<|nospeech|>", "4"],
+    ["\u2581Im", "<|startoftranscript|>", "<|pnc|>", "\u2581", "5"],
+    [None, "\u2581Im", None, "\u2581mit", None],
+]
+
+
+def parakeet_decodes(proc, blank):
+    """the processor's text (skip_special_tokens=True, as for the cases) of
+    PARAKEET_DECODES - None stands for the blank"""
+    tok = proc.tokenizer
+    out = []
+    for parts in PARAKEET_DECODES:
+        ids = []
+        for p in parts:
+            if p is None:
+                ids.append(blank)
+                continue
+            i = tok.convert_tokens_to_ids(p)
+            if i is None or (i == tok.unk_token_id and p != tok.unk_token):
+                raise ValueError(f"piece {p!r} not in the tokenizer")
+            ids.append(int(i))
+        out.append({"ids": ids, "text": proc.decode(ids, skip_special_tokens=True)})
+        print(f"  decode {ids}: {out[-1]['text']!r}")
+    return out
+
+
+def asr_parakeet_ultra():
+    """asr-parakeet for Parakeet Ultra (moondream/parakeet-ultra): F16 and F32
+    weights, no processor and no generation_config.json of its own"""
+    asr_parakeet(ULTRA_ID, ULTRA_REVISION, ["config.json", "model.safetensors",
+                                            "tokenizer.json"],
+                 "asr-parakeet-ultra", borrowed=True)
 
 
 def asr_qwen3_17():
@@ -755,7 +828,7 @@ def asr_qwen3_17():
 
 TARGETS = {"asr-frontend": asr_frontend, "asr-audio": asr_audio, "asr-qwen3": asr_qwen3,
            "asr-qwen3-1.7b": asr_qwen3_17, "asr-qwen3-text": asr_qwen3_text,
-           "asr-parakeet": asr_parakeet}
+           "asr-parakeet": asr_parakeet, "asr-parakeet-ultra": asr_parakeet_ultra}
 
 if __name__ == "__main__":
     torch.set_grad_enabled(False)

@@ -1,7 +1,7 @@
 {
  "dataset": "asr-parakeet",
  "environment": {
-  "created_utc": "2026-12-16T12:52:11Z",
+  "created_utc": "2026-12-16T14:13:26Z",
   "platform": "Darwin arm64",
   "python": "3.12.16",
   "torch": "2.14.1",
@@ -261,6 +261,64 @@
    ],
    "text": "Im Badezimmer muss ein neues Waschbecken monter werden.",
    "spoken": null
+  }
+ ],
+ "decodes": [
+  {
+   "ids": [
+    2445,
+    7863,
+    235,
+    239,
+    282,
+    7875
+   ],
+   "text": "Im 15 mm"
+  },
+  {
+   "ids": [
+    2445,
+    3,
+    236
+   ],
+   "text": "Im2"
+  },
+  {
+   "ids": [
+    2445,
+    0,
+    2,
+    237
+   ],
+   "text": "Im3"
+  },
+  {
+   "ids": [
+    2445,
+    1,
+    238
+   ],
+   "text": "Im<|nospeech|>4"
+  },
+  {
+   "ids": [
+    2445,
+    4,
+    5,
+    7863,
+    239
+   ],
+   "text": "Im<|startoftranscript|><|pnc|> 5"
+  },
+  {
+   "ids": [
+    8192,
+    2445,
+    8192,
+    1027,
+    8192
+   ],
+   "text": "Im mit"
   }
  ],
  "format": 1,

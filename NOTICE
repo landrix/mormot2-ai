@@ -130,12 +130,19 @@ Parakeet TDT  (NVIDIA)  (MODEL INTERFACE, NOT CODE)
   tests/data/infer-ref/asr-parakeet holds features, encoder states, logits and
   the token, duration and text outputs computed with it; no weights.
   https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+  The same code reads Parakeet Ultra, Moondream's further training of it:
+  moondream/parakeet-ultra (revision 73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b,
+  CC-BY-4.0), read at runtime, not part of this repository;
+  tests/data/infer-ref/asr-parakeet-ultra holds outputs computed with it; no
+  weights.
+  https://huggingface.co/moondream/parakeet-ultra
 
 Speech clips  (Sven Harazim)  (OWN RECORDINGS)
   tests/data/asr/de_short.wav and de_long.wav (the author's own voice) and their
   transcripts in tests/data/asr/transcripts.json are dedicated to the public
   domain under CC0 1.0 Universal; so are the values derived from them in
-  tests/data/infer-ref/asr-qwen3, asr-qwen3-1.7b and asr-parakeet.
+  tests/data/infer-ref/asr-qwen3, asr-qwen3-1.7b, asr-parakeet and
+  asr-parakeet-ultra.
   https://creativecommons.org/publicdomain/zero/1.0/
 
 Qwen3-TTS reference data  (flydev-fr; model by Alibaba Cloud, Qwen team)  (ADOPTED TEST DATA)

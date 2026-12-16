@@ -547,13 +547,30 @@ never a build input.
     samples of de_short (48 valid encoder rows of 49) (2026-12-16): the processor's
     features, the subsampled rows, encoder layers 0, 11 and 23, the projected rows,
     the joint logits of the start token, and the token and duration of every step of
-    generate with the decoded text.
+    generate with the decoded text; the manifest also keeps the processor's text of
+    six id lists (decodes: digits, blanks and control tokens; added in B4, the
+    tensors unchanged).
     tensors.bin cf70dee321a6e96130872914309e22a2e3feb23744a57eae7e0661da5e20f8c6;
     deterministic: two runs give the same file. tests/test.infer.parakeet.pas reads
     it; the model tests need the files above under vendor/models/parakeet-tdt-0.6b-v3.
     src/infer/mormot.ai.infer.model.parakeet.pas is written anew from transformers
     5.19.0 modeling_parakeet.py and generation_parakeet.py (Apache-2.0, looked up
     only) and checked against asr-parakeet.
+  Dataset asr-parakeet-ultra (same generator, target asr-parakeet-ultra; slice B4)
+    needs the checkpoint of moondream/parakeet-ultra (CC-BY-4.0) at revision
+    73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b; files (sha256):
+    config.json                       e747b85e1bdfd300c8b8ac63bac8dd5221f8fe9bc275b48d06c735fcd6971b6e
+    model.safetensors                 c9608f36d0ab956c14bfcc525479b0746b3b42a56f6949ec85c14eb7466717dc
+    tokenizer.json                    bd321b096832a3f270bd3b2a88823957920f1a5c5ada71114a26ea729d0cbe91
+    It ships no processor and no generation_config.json: the generator takes the
+    processor of nvidia/parakeet-tdt-0.6b-v3 at the revision above and runs
+    generate from the blank, without an end token and with the duration logits
+    suppressed (the manifest names both under "borrowed"). Same environment and
+    tensors as asr-parakeet (2026-12-16).
+    tensors.bin 19cdcd2b84a628ac51a230f2d98228a9fd5d56fc6f58bf812bb88a9ec7bda5e7;
+    deterministic: two runs give the same file. tests/test.infer.parakeet.pas
+    (TTestInferParakeetUltra) reads it; the model tests need the files above under
+    vendor/models/parakeet-ultra.
 
   Rule: a new revision, model or environment means regenerating every dataset and
         updating this section in the same commit.

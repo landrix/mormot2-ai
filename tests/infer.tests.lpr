@@ -65,6 +65,7 @@ begin
     TTestInferAsr,
     TTestInferAsr17,
     TTestInferParakeet,
+    TTestInferParakeetUltra,
     TTestInferAsrText,
     TTestAsrApi
   ]);

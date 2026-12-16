@@ -119,7 +119,7 @@ type
   // - our rules for the options: the model is not told the language and gives
   // none - a language of the options is reported as the pieces' language, as
   // given; the context is ignored; MaxNewTokens bounds the tokens of a piece
-  // that give text (blanks, the end token and the other added tokens not
+  // that give text (blanks, the end token and the other control tokens not
   // counted): a piece with more is cut there - maybe within a word - and not
   // complete; a piece is not complete either when the search stopped at its
   // length bound before the last row; a piece of less than one frame (160

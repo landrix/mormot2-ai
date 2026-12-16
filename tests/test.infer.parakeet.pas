@@ -46,12 +46,20 @@ type
     fFilesChecked, fFilesMatch: boolean;
     fExpectRows: PtrInt;
     fBadShapes: RawUtf8;
-    /// load asr-parakeet once; false (and a failure) when it is missing
+    /// the reference set under tests/data/infer-ref ('asr-parakeet')
+    function RefName: RawUtf8; virtual;
+    /// the folder of the checkpoint under vendor/models
+    // ('parakeet-tdt-0.6b-v3')
+    function ModelName: RawUtf8; virtual;
+    /// the Hugging Face repository of the checkpoint
+    function HubName: RawUtf8; virtual;
+    /// load the reference set once; false (and a failure) when it is missing
     function Ready: boolean;
     /// the folder of the German clips, with a trailing delimiter
     function ClipFolder: TFileName;
     /// a value of the model configuration the manifest keeps, e.g.
-    // ConfigValue('encoder', 'hidden'); -1 when it is missing
+    // ConfigValue('encoder', 'hidden'); -1 for a JSON null (no end token),
+    // -2 when it is missing
     function ConfigValue(const aPart, aName: RawUtf8): PtrInt;
     /// the folder of the checkpoint with the files of the reference, '' (a
     // SKIP line, or a failure under LAI_REQUIRE_MODEL=1) when absent
@@ -83,7 +91,8 @@ type
     // query rows
     procedure ParakeetRelativeAttention;
     /// slice B3: the rules of the greedy search on scripted networks (no
-    // model): start, blanks, chains of duration 0, the bounds
+    // model): start, blanks, chains of duration 0, the bounds, the end token
+    // and its absence
     procedure ParakeetGreedyCorners;
     /// slice B3: the decoder on the reference's projected rows and on our
     // own: the joint logits of the start, every step and duration, the text
@@ -93,17 +102,28 @@ type
     // the long clip in pieces
     procedure ParakeetTranscribe;
     /// slice B4: the tokens of a piece (TParakeetText.TextIds) on scripted
-    // steps and a small tokenizer (no model): the end token and the added
-    // tokens give no text, the token limit, the length bound of the search
+    // steps and a small tokenizer (no model): the end token and the control
+    // tokens give no text, an added digit does, the token limit, the length bound of the search
     procedure ParakeetTextIds;
+    /// slice B4: the start and end token from generation_config.json on small
+    // configurations (no model): without the file our rule (the blank, no end
+    // token), a file without them, with null or outside the vocabulary refused
+    procedure ParakeetGenerationConfig;
+  end;
+
+  /// the same checks for Parakeet Ultra (moondream/parakeet-ultra: F16 and F32
+  // weights, no generation_config.json) against asr-parakeet-ultra
+  // - the checks without a model run again here, as inherited
+  TTestInferParakeetUltra = class(TTestInferParakeet)
+  protected
+    function RefName: RawUtf8; override;
+    function ModelName: RawUtf8; override;
+    function HubName: RawUtf8; override;
   end;
 
 
 implementation
 
-const
-  PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3';
-  PARAKEET_REF = 'asr-parakeet';
 
 type
   /// networks that answer from a script: Joint gives the next pair of
@@ -119,8 +139,9 @@ type
     Predicted: TIntegerDynArray;
     /// the frames Joint saw, in order
     Frames: TIntegerDynArray;
+    /// aEos: the end token of the search (3 = S_EOS, -1 for none)
     procedure Run(const aScript: array of integer; aValid, aMaxLength: PtrInt;
-      out aSteps: TParakeetSteps);
+      out aSteps: TParakeetSteps; aEos: integer = 3);
   end;
 
 const
@@ -153,7 +174,7 @@ begin
 end;
 
 procedure TScriptedGreedy.Run(const aScript: array of integer;
-  aValid, aMaxLength: PtrInt; out aSteps: TParakeetSteps);
+  aValid, aMaxLength: PtrInt; out aSteps: TParakeetSteps; aEos: integer);
 var
   i: PtrInt;
   durations: TIntegerDynArray;
@@ -167,7 +188,44 @@ begin
   SetLength(durations, 5);
   for i := 0 to 4 do
     durations[i] := i;
-  Search(aValid, aMaxLength, durations, S_BLANK, S_BLANK, S_EOS, aSteps);
+  Search(aValid, aMaxLength, durations, S_BLANK, S_BLANK, aEos, aSteps);
+end;
+
+type
+  /// only the configuration of a folder: LoadConfig without the tensors
+  TParakeetConfigProbe = class(TParakeetWeights)
+  protected
+    procedure LoadWeights; override;
+  public
+    constructor CreateConfig(const aFolder: TFileName);
+  end;
+
+procedure TParakeetConfigProbe.LoadWeights;
+begin
+end;
+
+constructor TParakeetConfigProbe.CreateConfig(const aFolder: TFileName);
+begin
+  // no inherited Create: it would map model.safetensors
+  LoadConfig(IncludeTrailingPathDelimiter(aFolder));
+end;
+
+// aText without its <|...|> markers: what our rule gives where the processor
+// prints a control token that is not special
+function StripMarkers(const aText: RawUtf8): RawUtf8;
+var
+  i, j: PtrInt;
+begin
+  result := aText;
+  repeat
+    i := PosEx('<|', result);
+    if i = 0 then
+      break;
+    j := PosEx('|>', result, i + 2);
+    if j = 0 then
+      break;
+    delete(result, i, j + 2 - i);
+  until false;
 end;
 
 function IntsText(const aValues: array of integer; aCount: PtrInt = -1): RawUtf8;
@@ -192,25 +250,55 @@ begin
   inherited Destroy;
 end;
 
+function TTestInferParakeet.RefName: RawUtf8;
+begin
+  result := 'asr-parakeet';
+end;
+
+function TTestInferParakeet.ModelName: RawUtf8;
+begin
+  result := 'parakeet-tdt-0.6b-v3';
+end;
+
+function TTestInferParakeet.HubName: RawUtf8;
+begin
+  result := 'nvidia/parakeet-tdt-0.6b-v3';
+end;
+
+function TTestInferParakeetUltra.RefName: RawUtf8;
+begin
+  result := 'asr-parakeet-ultra';
+end;
+
+function TTestInferParakeetUltra.ModelName: RawUtf8;
+begin
+  result := 'parakeet-ultra';
+end;
+
+function TTestInferParakeetUltra.HubName: RawUtf8;
+begin
+  result := 'moondream/parakeet-ultra';
+end;
+
 function TTestInferParakeet.Ready: boolean;
 var
   dir: TFileName;
 begin
   if fRef = nil then
   begin
-    dir := FindInferRefDir(PARAKEET_REF);
+    dir := FindInferRefDir(RefName);
     if dir <> '' then
       fRef := TInferRefSet.CreateFromFolder(dir);
   end;
   result := fRef <> nil;
-  CheckUtf8(result, 'tests/data/infer-ref/% found', [PARAKEET_REF]);
+  CheckUtf8(result, 'tests/data/infer-ref/% found', [RefName]);
 end;
 
 function TTestInferParakeet.ClipFolder: TFileName;
 begin
   // tests/data/infer-ref/asr-parakeet/ -> tests/data/asr/
   result := ExtractFilePath(ExcludeTrailingPathDelimiter(ExtractFilePath(
-    ExcludeTrailingPathDelimiter(FindInferRefDir(PARAKEET_REF))))) +
+    ExcludeTrailingPathDelimiter(FindInferRefDir(RefName))))) +
     'asr' + PathDelim;
 end;
 
@@ -218,11 +306,19 @@ function TTestInferParakeet.ConfigValue(const aPart, aName: RawUtf8): PtrInt;
 var
   part: PDocVariantData;
   v: integer;
+  i: PtrInt;
 begin
-  result := -1;
-  if (fRef <> nil) and
-     fRef.Manifest^.O['config']^.GetAsDocVariant(aPart, part) and
-     part^.GetAsInteger(aName, v) then
+  result := -2;
+  if (fRef = nil) or
+     not fRef.Manifest^.O['config']^.GetAsDocVariant(aPart, part) then
+    exit;
+  i := part^.GetValueIndex(aName);
+  if i < 0 then
+    exit;
+  // null (no end token) is -1: GetAsInteger would give 0 for it
+  if VarIsEmptyOrNull(part^.Values[i]) then
+    result := -1
+  else if part^.GetAsInteger(aName, v) then
     result := v;
 end;
 
@@ -238,14 +334,15 @@ begin
   {$endif CPU32}
   if not Ready then
     exit;
-  result := FindVendorModel(PARAKEET_MODEL + PathDelim + 'model.safetensors');
+  result := FindVendorModel(Utf8ToString(ModelName) + PathDelim +
+    'model.safetensors');
   if result = '' then
   begin
     CheckUtf8(GetEnvironmentVariable('LAI_REQUIRE_MODEL') <> '1',
-      'LAI_REQUIRE_MODEL=1 but no vendor/models/%', [PARAKEET_MODEL]);
-    AddConsole(FormatString('SKIP %: no vendor/models/% (Hugging Face nvidia/%, ' +
-      'revision in tests/data/infer-ref/%)', [aWhat, PARAKEET_MODEL,
-      PARAKEET_MODEL, PARAKEET_REF]));
+      'LAI_REQUIRE_MODEL=1 but no vendor/models/%', [ModelName]);
+    AddConsole(FormatString('SKIP %: no vendor/models/% (Hugging Face %, ' +
+      'revision in tests/data/infer-ref/%)', [aWhat, ModelName, HubName,
+      RefName]));
     exit;
   end;
   result := ExtractFilePath(result);
@@ -723,6 +820,10 @@ begin
     g.Run([S_WORD, 1, S_EOS, 1], 10, 100, st);
     CheckUtf8((IntsText(st.Tokens) = '7,3') and (IntsText(g.Frames) = '0,1'),
       'end token: %', [IntsText(st.Tokens)]);
+    // no end token (Parakeet Ultra): id 3 is a token like any other
+    g.Run([S_WORD, 1, S_EOS, 1, S_WORD, 1], 10, 100, st, -1);
+    CheckUtf8((st.Count = 10) and (IntsText(st.Tokens, 3) = '7,3,7'),
+      'no end token: %', [IntsText(st.Tokens)]);
     // a word of duration 0 at the last row: the decoder runs, the search goes on
     g.Run([S_WORD, 0, S_BLANK, 1], 1, 100, st);
     CheckUtf8((IntsText(st.Tokens) = '7,9') and (IntsText(st.Frames) = '0,0') and
@@ -739,7 +840,7 @@ var
   enc: TParakeetEncoder;
   dec: TParakeetDecoder;
   text: TParakeetText;
-  cases, c, toks: PDocVariantData;
+  cases, c, toks, decs, arr: PDocVariantData;
   name, got: RawUtf8;
   i, j, n, rows, total, frames, valid, bad, f, sum: PtrInt;
   projected, ref: PSingleArray;
@@ -766,6 +867,22 @@ begin
       (IntsText(dec.Config.Durations) = '0,1,2,3,4') and
       (text.Count = dec.Config.Blank), 'decoder config: start %, eos %, % pieces',
       [dec.Config.Start, dec.Config.Eos, text.Count]);
+    // the processor's decodings: the same text, but for the control tokens it
+    // prints (<|nospeech|> ..., not special) - our rule drops them
+    if CheckUtf8(fRef.Manifest^.GetAsArray('decodes', decs) and
+       (decs^.Count = 6), 'decodes in the manifest') then
+      for i := 0 to decs^.Count - 1 do
+      begin
+        c := _Safe(decs^.Values[i]);
+        if not c^.GetAsArray('ids', arr) then
+          arr := @DocVariantDataFake;
+        SetLength(ids, arr^.Count);
+        for j := 0 to arr^.Count - 1 do
+          ids[j] := VariantToIntegerDef(arr^.Values[j], -1);
+        got := text.Decode(ids);
+        CheckUtf8((arr^.Count > 0) and (got = StripMarkers(c^.U['text'])),
+          'decode %: "%" for "%"', [IntsText(ids), got, c^.U['text']]);
+      end;
     if not KnownCases(cases) then
       exit;
     for i := 0 to cases^.Count - 1 do
@@ -1019,7 +1136,10 @@ const
   T_IM = 2;
   T_BAD = 3;
   T_EZ = 4;
-  T_BLANK = 5;
+  T_ONE = 5;       // an added token, not special: gives text
+  T_SPECIAL = 6;   // an added token marked special
+  T_NOSPEECH = 7;  // an added token reading <...>, not special
+  T_BLANK = 8;
 var
   ms, json: RawUtf8;
   fn: TFileName;
@@ -1048,17 +1168,26 @@ var
 begin
   FastSetString(ms, @MS_BYTES, 3);
   json := FormatUtf8('{"model":{"type":"BPE","vocab":{"<unk>":0,' +
-    '"<|endoftext|>":1,"%Im":2,"%Bad":3,"ezimmer":4}},"decoder":' +
+    '"<|endoftext|>":1,"%Im":2,"%Bad":3,"ezimmer":4,"1":5,"x":6,' +
+    '"<|nospeech|>":7}},"decoder":' +
     '{"type":"Metaspace","replacement":"%","prepend_scheme":"always"},' +
-    '"added_tokens":[{"id":0,"content":"<unk>"},{"id":1,"content":' +
-    '"<|endoftext|>"}]}', [ms, ms, ms]);
+    '"added_tokens":[{"id":0,"content":"<unk>","special":true},{"id":1,' +
+    '"content":"<|endoftext|>","special":false},{"id":5,"content":"1",' +
+    '"special":false},{"id":6,"content":"x","special":true},{"id":7,' +
+    '"content":"<|nospeech|>","special":false}]}', [ms, ms, ms]);
   fn := TemporaryFileName;
   FileFromString(json, fn);
   text := TParakeetText.Create(fn);
   try
     Check((text.Count = T_BLANK) and not text.HasText(T_UNK) and
       not text.HasText(T_EOS) and text.HasText(T_EZ) and
-      not text.HasText(T_BLANK), 'pieces');
+      text.HasText(T_ONE) and not text.HasText(T_SPECIAL) and
+      not text.HasText(T_NOSPEECH) and not text.HasText(T_BLANK), 'pieces');
+    // the added token that is no control token: text, counted
+    Steps([T_IM, T_ONE, T_NOSPEECH, T_SPECIAL, T_BLANK]);
+    ok := text.TextIds(st, 5, T_EOS, 100, ids);
+    CheckUtf8(ok and (IntsText(ids) = '2,5') and (text.Decode(ids) = 'Im1'),
+      'digit: % "%"', [IntsText(ids), text.Decode(ids)]);
     // every row read, the end token last: complete, the end token no text
     Steps([T_IM, T_BLANK, T_BAD, T_EZ, T_EOS]);
     ok := text.TextIds(st, 5, T_EOS, 100, ids);
@@ -1071,10 +1200,10 @@ begin
     ok := text.TextIds(st, 5, T_EOS, 2, ids);
     Check(not ok and (IntsText(ids) = '2,3') and (text.Decode(ids) = 'Im Bad'),
       'limit 2');
-    // an added token in the middle gives no text and is not counted
+    // a control token in the middle gives no text and is not counted
     Steps([T_IM, T_UNK, T_BAD, T_BLANK]);
     ok := text.TextIds(st, 4, T_EOS, 2, ids);
-    Check(ok and (IntsText(ids) = '2,3'), 'added token');
+    Check(ok and (IntsText(ids) = '2,3'), 'control token');
     // an end token that has a piece of text: never counted
     Steps([T_IM, T_EZ]);
     ok := text.TextIds(st, 2, T_EZ, 100, ids);
@@ -1091,6 +1220,112 @@ begin
   finally
     text.Free;
     DeleteFile(fn);
+  end;
+  // an added token whose content is not its piece: refused
+  FileFromString(StringReplaceAll(json, '"content":"1"', '"content":"2"'), fn);
+  text := nil;
+  ok := false;
+  try
+    try
+      text := TParakeetText.Create(fn);
+    except
+      on EInferError do
+        ok := true;
+    end;
+  finally
+    text.Free;
+    DeleteFile(fn);
+  end;
+  Check(ok, 'added token not its piece');
+  // an added token listed twice: refused
+  FileFromString(StringReplaceAll(json, '"added_tokens":[', '"added_tokens":[' +
+    '{"id":0,"content":"<unk>","special":true},'), fn);
+  text := nil;
+  ok := false;
+  try
+    try
+      text := TParakeetText.Create(fn);
+    except
+      on EInferError do
+        ok := true;
+    end;
+  finally
+    text.Free;
+    DeleteFile(fn);
+  end;
+  Check(ok, 'added token twice');
+end;
+
+procedure TTestInferParakeet.ParakeetGenerationConfig;
+const
+  // a small configuration LoadConfig accepts: vocabulary 10, blank 9
+  CONFIG = '{"model_type":"parakeet_tdt","decoder_hidden_size":8,' +
+    '"num_decoder_layers":1,"vocab_size":10,"blank_token_id":9,' +
+    '"durations":[0,1,2,3,4],"hidden_act":"relu","max_symbols_per_step":10,' +
+    '"encoder_config":{"hidden_size":8,"num_hidden_layers":1,' +
+    '"num_attention_heads":2,"num_key_value_heads":2,"intermediate_size":16,' +
+    '"conv_kernel_size":3,"num_mel_bins":128,"subsampling_conv_channels":4,' +
+    '"subsampling_conv_kernel_size":3,"subsampling_conv_stride":2,' +
+    '"subsampling_factor":8,"hidden_act":"silu","attention_bias":false,' +
+    '"convolution_bias":false,"scale_input":false}}';
+var
+  dir, gen: TFileName;
+  probe: TParakeetConfigProbe;
+  start, eos: integer;
+
+  // LoadConfig with aGen as generation_config.json ('' for none): true and
+  // the tokens when it is accepted, false when it raises EInferError
+  function Load(const aGen: RawUtf8): boolean;
+  begin
+    start := -100;
+    eos := -100;
+    DeleteFile(gen);
+    if aGen <> '' then
+      FileFromString(aGen, gen);
+    probe := nil;
+    try
+      try
+        probe := TParakeetConfigProbe.CreateConfig(dir);
+        start := probe.Config.Start;
+        eos := probe.Config.Eos;
+        result := true;
+      except
+        on EInferError do
+          result := false;
+      end;
+    finally
+      probe.Free;
+    end;
+  end;
+
+begin
+  dir := TemporaryFileName;
+  Check(ForceDirectories(dir), 'folder');
+  dir := IncludeTrailingPathDelimiter(dir);
+  gen := dir + 'generation_config.json';
+  FileFromString(CONFIG, dir + 'config.json');
+  try
+    // without the file: the blank, no end token (our rule)
+    CheckUtf8(Load('') and (start = 9) and (eos = -1), 'no file: % %',
+      [start, eos]);
+    CheckUtf8(Load('{"decoder_start_token_id":9,"eos_token_id":3}') and
+      (start = 9) and (eos = 3), 'file: % %', [start, eos]);
+    CheckUtf8(Load('{"decoder_start_token_id":4,"eos_token_id":3}') and
+      (start = 4) and (eos = 3), 'start not the blank: % %', [start, eos]);
+    // a file must hold both as JSON integers of the vocabulary
+    Check(not Load('{"decoder_start_token_id":9}'), 'no eos_token_id');
+    Check(not Load('{"eos_token_id":3}'), 'no decoder_start_token_id');
+    Check(not Load('{"decoder_start_token_id":9,"eos_token_id":null}'), 'null');
+    Check(not Load('{"decoder_start_token_id":9,"eos_token_id":true}'), 'true');
+    Check(not Load('{"decoder_start_token_id":9,"eos_token_id":10}'),
+      'outside the vocabulary');
+    Check(not Load('{"decoder_start_token_id":-1,"eos_token_id":3}'),
+      'negative start');
+    Check(not Load('not json'), 'no JSON');
+  finally
+    DeleteFile(gen);
+    DeleteFile(dir + 'config.json');
+    RemoveDir(dir);
   end;
 end;
 

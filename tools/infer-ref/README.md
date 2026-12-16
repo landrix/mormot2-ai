@@ -459,10 +459,23 @@ the same Mac venv and writes `tests/data/infer-ref/asr-parakeet`: features, the 
 rows, layers 0, 11 and 23 (the other cases only the last), the projected rows, the joint
 logits of the start token, and every step of `generate` (blanks included) with its
 duration and the decoded text, for both clips and for `de_cut`, the short clip cut to
-61,440 samples so that its last encoder row is padding; copy that folder back.
+61,440 samples so that its last encoder row is padding; copy that folder back. The
+manifest also keeps `decodes`: the processor's text of six id lists (digits, blanks,
+control tokens special and not).
 
 ```bash
 HF_HOME=~/remote-toolchains/asr/hf ~/remote-toolchains/asr/venv/bin/python tools/infer-ref/make_reference_asr.py asr-parakeet
+```
+
+`asr-parakeet-ultra` writes the same tensors for Parakeet Ultra
+(`moondream/parakeet-ultra`, 1.26 GB, F16 weights) into
+`tests/data/infer-ref/asr-parakeet-ultra`. The checkpoint ships no processor and no
+`generation_config.json`: the target takes the processor of v3 (same front end) and runs
+`generate` from the blank, without an end token and with the duration logits suppressed;
+the manifest records both under `borrowed`.
+
+```bash
+HF_HOME=~/remote-toolchains/asr/hf ~/remote-toolchains/asr/venv/bin/python tools/infer-ref/make_reference_asr.py asr-parakeet-ultra
 ```
 
 `asr-qwen3-text` needs only the tokenizer and processor files of the 0.6B revision

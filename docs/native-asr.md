@@ -19,8 +19,9 @@ done (2026-12-16, branch `feat/asr-b`, `mormot.ai.infer.model.parakeet`): Parake
 0.6B v3 on the CPU - our front end, the FastConformer encoder, the TDT decoder and the
 text give every step, duration and text of transformers on both clips and on a cut
 of the short one with a padded encoder row (`asr-parakeet`).
-B4 first part done (`TNativeAsrParakeet` behind `IAsrTranscriber`, demo). Next: Parakeet
-Ultra; a GPU encoder only if measurements ask for it (see A5).
+B4 done (2026-12-16, on main): `TNativeAsrParakeet` behind `IAsrTranscriber`, demo, and
+Parakeet Ultra with the same code (`asr-parakeet-ultra`). Next: a GPU encoder only if
+measurements ask for it (see A5).
 The speech clips of A0 are the author's own recordings under CC0 1.0 (NOTICE).
 
 ## Goal
@@ -141,7 +142,8 @@ shows them (the research notes on them are kept locally).
   state; a blank of duration 0 advances 1 frame; any other token of duration 0 stays on
   its frame, with no limit of tokens per frame (`max_symbols_per_step` only bounds the
   length: 10 steps per encoder row of the whole input, the start token counted);
-  `<|endoftext|>` (id 3) ends the search; the argmax takes the first of equal values.
+  the end token of `generation_config.json` ends the search (v3: `<|endoftext|>`, id 3;
+  Ultra has none, see B4); the argmax takes the first of equal values.
   Only the list of durations 0, 1, 2 ... is accepted (the duration logit's index is the
   number of frames; another list is refused when the model loads).
   What the reference data back: every step and duration of the three cases in
@@ -158,8 +160,15 @@ shows them (the research notes on them are kept locally).
   class (built for Gemma) refuses that pipeline. Parakeet only needs id → text:
   `TParakeetText` joins the pieces, U+2581 becomes a space, the space the first piece
   starts with is dropped; a vocabulary with U+2581 inside a piece is refused, so the
-  space falls exactly where a piece begins with it. Our rule: the added tokens (`<unk>`,
-  `<pad>`, `<|endoftext|>` and the other control tokens) give no text.
+  space falls exactly where a piece begins with it. Our rule: the control tokens give no
+  text - an added token marked special or reading `<...>` (`<unk>`, `<pad>`,
+  `<|endoftext|>`, `<|nospeech|>` ...); the other added tokens give their piece. In the
+  `tokenizer.json` of v3 and of Ultra those are the digits 0 to 9 (ids 234 to 243,
+  special=false): the reference text of `de_long` in `asr-parakeet-ultra` holds "15 mm",
+  and ours gives the same (B4 found this; the clips of `asr-parakeet` hold no digit). An added token whose content is not its piece, or one listed twice, is refused. Both
+  manifests also keep six decodings of the processor (`decodes`, `skip_special_tokens=True`):
+  ours give the same text except for the control tokens that are not special, which the
+  processor prints (`Im<|nospeech|>4`) and our rule drops (`Im4`).
 - Memory: full attention over 20 min = 15,000 frames is a 7.2 GB score tensor for eight
   heads in F32 (the relative scores before the shift almost twice that). The model card
   names local attention [256, 256] for long audio. B2 never holds the whole tensor: each
@@ -440,10 +449,22 @@ this file, backlog, UPSTREAM_BASE/NOTICE with pinned revisions) before the commi
   reference for both clips, a second of silence gives no text, refused input, the token
   limit, language and context, `de_long` in pieces of 8 s without a word error. The demo
   `demos/asr/transcribe` picks the class by the `model_type` of `config.json`.
-- **B4 Parakeet Ultra**: mixed F16/F32 checkpoint, same code; the VAD head stays unused
-  unless its wiring can be reproduced against an oracle (energy-based splitting from A4
-  otherwise). Published Ultra numbers were measured with Moondream's runtime; our check is
-  parity with transformers plus our own WER on the test clips.
+- **B4 Parakeet Ultra**: done (2026-12-16). The checkpoint (`moondream/parakeet-ultra`,
+  revision `73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b`) mixes F16 weights and F32 norms;
+  the loader widens F16 as it does BF16, and the tensors under `vad_head.` stay unread
+  (energy-based splitting from A4 instead). It ships only `config.json`,
+  `model.safetensors` and `tokenizer.json`: no `generation_config.json`, no processor
+  files. Our rule for a checkpoint without `generation_config.json`: the search starts
+  from the blank and has no end token (`Eos = -1`). The reference set
+  `asr-parakeet-ultra` comes from the same generator: it borrows the processor of v3 (same
+  front end) and runs `generate` with the blank as start token, no end token and the
+  duration logits suppressed in the token choice (our token argmax never sees them). Same tests
+  as v3 (`TTestInferParakeetUltra` inherits every check of `TTestInferParakeet`): every
+  step, duration and text of the reference on both clips and `de_cut`, and the
+  transcriber checks. On `de_long` Ultra writes "15 mm" in digits and drops "Uhr dreißig"
+  ("ab sieben. durchgeführt"), as the reference does - a property of the model, not of
+  our code. Published Ultra numbers were measured with Moondream's runtime; ours are only
+  parity with transformers on the test clips.
 - **B5 GPU** if CPU is too slow for live dictation.
 
 ## Open decisions (user)

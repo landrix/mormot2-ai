@@ -19,6 +19,10 @@ the full reports of the inference engine are in
   that give text. Less than one frame of audio gives an empty piece. The demo
   `demos/asr/transcribe` picks the class by the `model_type` of `config.json`. `de_long`
   comes out word for word, in one piece and in pieces of 8 s.
+- **Parakeet Ultra** (backlog B30, slice B4): `moondream/parakeet-ultra` (F16 weights, F32
+  norms) runs with the same code. Without `generation_config.json` the search starts from
+  the blank and has no end token (our rule). New reference set `asr-parakeet-ultra`;
+  `TTestInferParakeetUltra` passes every check of the v3 tests.
 - **Parakeet TDT 0.6B v3 on the CPU** (backlog B30, slices B1 to B3):
   `mormot.ai.infer.model.parakeet` with the FastConformer encoder (`TParakeetEncoder`:
   subsampling in pieces, relative attention in blocks of 64 query rows, conv module with
@@ -312,6 +316,10 @@ the full reports of the inference engine are in
 
 ### Fixed
 
+- **Parakeet writes digits** (B30, B4): `TParakeetText` dropped every added token of
+  `tokenizer.json`, the digits 0 to 9 among them (added tokens there, not special), so
+  "15 mm" came out as " mm". Now only the control tokens (special, or reading `<...>`)
+  give no text; found with the `de_long` reference of Parakeet Ultra.
 - **A KV cache no longer grows during a short decode** (B32; found with flydev's
   comparison against llama.cpp b12977, see
   [native-inference.md](docs/native-inference.md#comparison-with-llamacpp-b12977-2026-12-14)):
