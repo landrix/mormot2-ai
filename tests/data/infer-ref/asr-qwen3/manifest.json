@@ -1,7 +1,7 @@
 {
  "dataset": "asr-qwen3",
  "environment": {
-  "created_utc": "2026-12-07T07:20:03Z",
+  "created_utc": "2026-12-16T11:15:18Z",
   "platform": "Darwin arm64",
   "python": "3.12.16",
   "torch": "2.14.1",
@@ -43,6 +43,19 @@
   "<|audio_pad|>": 151676,
   "<|audio_end|>": 151670,
   "<asr_text>": 151704
+ },
+ "config": {
+  "encoder": {
+   "hidden": 896,
+   "layers": 18,
+   "heads": 14,
+   "output_dim": 1024
+  },
+  "decoder": {
+   "hidden": 1024,
+   "layers": 28,
+   "vocab": 151936
+  }
  },
  "dump_layers": [
   0,

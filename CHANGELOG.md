@@ -12,6 +12,14 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Speech recognition with Qwen3-ASR-1.7B** (backlog B30, slice A6): the larger model
+  runs with the same code; the new reference set `asr-qwen3-1.7b` and the test class
+  `TTestInferAsr17`, which inherits every check of the 0.6B model (encoder stages, first
+  logits, greedy tokens, texts, Vulkan, CUDA, Q8_0). The reference generator takes the
+  model as a parameter, and both manifests keep the model configuration the tests
+  compare with. Decoding `de_long` (17.75 s of audio): RTX 5090 CUDA 0.51 s, Vulkan
+  0.61 s, i9-14900K CPU F32 21.2 s, Q8_0 9.54 s (Delphi 13); M5 Pro CPU F32 4.56 s,
+  Q8_0 1.65 s, Vulkan 2.20 s. Details: [docs/native-asr.md](docs/native-asr.md), A6.
 - **Speech recognition with the decoder on the GPU** (backlog B30, slice A5 step 1):
   `TNativeAsrQwen3.Device` takes a `TQwen3Vulkan` or `TQwen3Cuda` of its decoder (owned,
   swapped under the transcription lock, a device of another model refused); front end

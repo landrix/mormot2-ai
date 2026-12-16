@@ -15,6 +15,7 @@ Targets (all of them when called without arguments):
                   detection): prompt ids, features, encoder stages, projector rows,
                   the logits of the first generated token, the greedy tokens; and
                   the projector rows of the long clip cut to 799, 800 and 801 frames
+  asr-qwen3-1.7b  tests/data/infer-ref/asr-qwen3-1.7b: the same for Qwen3-ASR-1.7B
   asr-qwen3-text  tests/data/infer-ref/asr-qwen3-text: the text side of the Qwen3-ASR
                   processor (tokenizer files only): prompt ids for contexts, languages
                   and audio lengths, the resolution of a language argument,
@@ -23,7 +24,7 @@ Targets (all of them when called without arguments):
 Same environment, format and rules as make_reference.py (CPU, float32). asr-audio and
 asr-frontend download only the preprocessor configuration of each model (into the
 Hugging Face cache); asr-qwen3 needs the whole checkpoint (1.56 GB) and runs on a
-machine with the memory for it.
+machine with the memory for it, asr-qwen3-1.7b likewise (4.08 GB, about 8 GB in float32).
 """
 import json
 import math
@@ -44,6 +45,8 @@ from transformers.models.parakeet.feature_extraction_parakeet import (  # noqa: 
 
 QWEN_ID = "Qwen/Qwen3-ASR-0.6B-hf"
 QWEN_REVISION = "7f1569a48a89f3e3f4dc3a5c9d28bddd903bc76c"
+QWEN_17_ID = "Qwen/Qwen3-ASR-1.7B-hf"
+QWEN_17_REVISION = "bcd2b5b7f32b480ab5790554cfa8347f246a14f3"
 PARAKEET_ID = "nvidia/parakeet-tdt-0.6b-v3"
 PARAKEET_REVISION = "541d1f99c6b0c3cd0b11a95167540bb8edefd82b"
 SAMPLE_RATE = 16000
@@ -275,27 +278,32 @@ QWEN_MODEL_FILES = ["config.json", "generation_config.json", "model.safetensors"
                     "processor_config.json", "tokenizer.json", "tokenizer_config.json",
                     "chat_template.jinja"]
 CLIPS = os.path.join(mr.ROOT, "tests", "data", "asr")
-# the encoder layers whose outputs the short clip keeps (first, middle, last)
-DUMP_LAYERS = (0, 8, 17)
 MAX_NEW_TOKENS = 200
 # valid frames around the first attention window (8 chunks of 100 frames)
 EDGE_FRAMES = (799, 800, 801)
 
 
-def asr_qwen3():
-    """Qwen3-ASR-0.6B on the German clips of tests/data/asr: the processor's prompt ids
-    and features, the stages of the audio encoder, the projector rows, the logits of
-    the first generated token and the greedy token sequence (transformers, CPU,
-    float32 - the BF16 weights widened exactly)"""
+def asr_qwen3(model_id=QWEN_ID, revision=QWEN_REVISION, dataset="asr-qwen3"):
+    """Qwen3-ASR (0.6B by default) on the German clips of tests/data/asr: the
+    processor's prompt ids and features, the stages of the audio encoder, the projector
+    rows, the logits of the first generated token and the greedy token sequence
+    (transformers, CPU, float32 - the BF16 weights widened exactly)"""
     import soundfile as sf
     from huggingface_hub import snapshot_download
     from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
-    snap = snapshot_download(QWEN_ID, revision=QWEN_REVISION, allow_patterns=QWEN_MODEL_FILES)
+    snap = snapshot_download(model_id, revision=revision, allow_patterns=QWEN_MODEL_FILES)
     proc = AutoProcessor.from_pretrained(snap)
     model = Qwen3ASRForConditionalGeneration.from_pretrained(
         snap, dtype=torch.float32, attn_implementation="eager")
     model.eval()
     tower = model.model.audio_tower
+    acfg = model.config.audio_config
+    tcfg = model.config.text_config
+    hid, out_dim = acfg.d_model, acfg.output_dim
+    # the encoder layers whose outputs the short clip keeps: first, middle, last
+    # (0, 8, 17 for the 18 layers of the 0.6B model)
+    layers = acfg.encoder_layers
+    dump_layers = (0, layers // 2 - 1, layers - 1)
     with open(os.path.join(CLIPS, "transcripts.json"), encoding="utf-8") as f:
         transcripts = json.load(f)
     blob = mr.Blob()
@@ -325,7 +333,7 @@ def asr_qwen3():
             hooks = [tower.layers[0].register_forward_pre_hook(
                 lambda m, a, kw: stages.__setitem__("embed", a[0].clone()),
                 with_kwargs=True)]
-            for l in DUMP_LAYERS:
+            for l in dump_layers:
                 hooks.append(tower.layers[l].register_forward_hook(
                     lambda m, a, o, l=l: stages.__setitem__(
                         f"layer{l:02d}", (o[0] if isinstance(o, tuple) else o).clone())))
@@ -342,16 +350,17 @@ def asr_qwen3():
                 blob.add(f"{name}/features", feats.numpy(),
                          "[128, T padded to a multiple of 100]: the processor's features")
                 blob.add(f"{name}/encoder/embed", stages["embed"].numpy(),
-                         "[N, 896]: the rows entering encoder layer 0")
+                         f"[N, {hid}]: the rows entering encoder layer 0")
                 if name == "de_short":
-                    for l in DUMP_LAYERS:
+                    for l in dump_layers:
                         blob.add(f"{name}/encoder/layer{l:02d}",
                                  stages[f"layer{l:02d}"].numpy(),
-                                 f"[N, 896]: the output of encoder layer {l}")
+                                 f"[N, {hid}]: the output of encoder layer {l}")
                 blob.add(f"{name}/encoder/ln_post", audio.last_hidden_state.numpy(),
-                         "[N, 896]: after ln_post")
+                         f"[N, {hid}]: after ln_post")
                 blob.add(f"{name}/projector", rows.numpy(),
-                         "[N, 1024]: the projector rows that replace the <|audio_pad|> ids")
+                         f"[N, {out_dim}]: the projector rows that replace the "
+                         "<|audio_pad|> ids")
             # the decoder: the logits after the whole prompt, then greedy decoding
             out = model(**inputs)
             logits = out.logits[0, -1]
@@ -392,14 +401,14 @@ def asr_qwen3():
         if valid != frames:
             raise ValueError(f"edge {frames}: {valid} valid frames")
         blob.add(f"edge/{frames}/projector", rows.numpy(),
-                 f"[N, 1024]: de_long cut to {frames} * hop samples")
+                 f"[N, {out_dim}]: de_long cut to {frames} * hop samples")
         edges.append({"frames": frames, "samples": int(len(x)),
                       "padded_frames": int(feats.shape[2]), "audio_tokens": int(rows.shape[0])})
         print(f"  edge {frames}: {rows.shape[0]} rows, {feats.shape[2]} padded frames")
     manifest = {
-        "dataset": "asr-qwen3",
+        "dataset": dataset,
         "environment": environment(),
-        "model": {"id": QWEN_ID, "revision": QWEN_REVISION,
+        "model": {"id": model_id, "revision": revision,
                   "files": {n: mr.sha256_file(os.path.join(snap, n))
                             for n in QWEN_MODEL_FILES}},
         "clips": {c["file"]: mr.sha256_file(os.path.join(CLIPS, c["file"]))
@@ -407,12 +416,17 @@ def asr_qwen3():
         "special_ids": {t: proc.tokenizer.convert_tokens_to_ids(t) for t in (
             "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|audio_start|>",
             "<|audio_pad|>", "<|audio_end|>", "<asr_text>")},
-        "dump_layers": list(DUMP_LAYERS),
+        "config": {
+            "encoder": {"hidden": hid, "layers": layers,
+                        "heads": acfg.encoder_attention_heads, "output_dim": out_dim},
+            "decoder": {"hidden": tcfg.hidden_size, "layers": tcfg.num_hidden_layers,
+                        "vocab": tcfg.vocab_size}},
+        "dump_layers": list(dump_layers),
         "edges": edges,
         "max_new_tokens": MAX_NEW_TOKENS,
         "cases": cases,
     }
-    blob.write(os.path.join(mr.OUT, "asr-qwen3"), manifest)
+    blob.write(os.path.join(mr.OUT, dataset), manifest)
 
 
 QWEN_TEXT_FILES = ["config.json", "processor_config.json", "tokenizer.json",
@@ -598,8 +612,13 @@ def bytes_to_unicode():
     return dict(zip(bs, (chr(c) for c in cs)))
 
 
+def asr_qwen3_17():
+    """asr-qwen3 for Qwen3-ASR-1.7B"""
+    asr_qwen3(QWEN_17_ID, QWEN_17_REVISION, "asr-qwen3-1.7b")
+
+
 TARGETS = {"asr-frontend": asr_frontend, "asr-audio": asr_audio, "asr-qwen3": asr_qwen3,
-           "asr-qwen3-text": asr_qwen3_text}
+           "asr-qwen3-1.7b": asr_qwen3_17, "asr-qwen3-text": asr_qwen3_text}
 
 if __name__ == "__main__":
     torch.set_grad_enabled(False)

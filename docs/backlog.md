@@ -34,7 +34,7 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 
 Lokal transkribieren mit der eigenen Engine. Plan, Fakten und Scheiben:
 [`native-asr.md`](native-asr.md) (Recherche mit Fable, Plan von Codex geprüft). Arbeit im
-Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-a5` (A0-A4 seit 2026-12-07 in main).
+Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-a6` (A0-A4 seit 2026-12-07, A5 Schritt 1 seit 2026-12-16 in main).
 
 - **Phase A, Qwen3-ASR** (0.6B, dann 1.7B; Apache-2.0): Audio-Encoder + Qwen3-Decoder über
   `CreateStack`/`ForwardEmbeds`. Scheiben A0 Testaudio, A1 Audio-Vorstufe, A2 Decoder mit
@@ -64,8 +64,13 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-a5` (A0-A4 seit 2026-12-0
   bleibt auf der CPU (1,06 s für 17,75 s Audio). Das langsame Dekodieren unter Delphi 13
   lag an der Maschine, nicht am Compiler: FPC ist auf demselben i9 langsamer. Messwerte:
   `native-asr.md`, A5.
-- **Nächster Schritt:** A6 (1.7B); GPU-Encoder (A5 Schritt 2) nur, wenn Messungen es
-  verlangen. Orakel auf dem Mac
+  A6 fertig (2026-12-16): Qwen3-ASR-1.7B läuft ohne Engine-Änderung; Referenzsatz
+  `asr-qwen3-1.7b` (Mac), `TTestInferAsr17` erbt alle Prüfungen des 0.6B (Encoder-Stufen,
+  Logits, Greedy-Tokens, Texte, GPU, Q8_0) und besteht sie. `de_long` dekodiert auf der RTX
+  in 0,51 s (CUDA) statt 21,2 s (CPU F32); auf dem M5 Pro ist Q8_0 auf der CPU (1,65 s)
+  schneller als Vulkan (2,20 s).
+- **Nächster Schritt:** Phase B (Parakeet); GPU-Encoder (A5 Schritt 2) und Q4/GGUF für
+  Qwen3-ASR nur, wenn Messungen oder Speicher es verlangen. Orakel auf dem Mac
   (`~/remote-toolchains/asr/venv`, Pakete wie `tools/infer-ref/requirements.txt`;
   `qwen-asr` 0.0.6 getrennt in `~/remote-toolchains/asr/venv-qwenasr`,
   `tools/infer-ref/requirements-qwen-asr.txt`). Pegel bitgleich mit `qwen-asr`

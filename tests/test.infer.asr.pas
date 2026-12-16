@@ -2,11 +2,12 @@
 // - part of the mormot.ai.* extension (LandrixAI)
 // - licensed under a MPL/GPL/LGPL three license - see LICENSE
 // - against tests/data/infer-ref/asr-qwen3 (transformers 5.19.0, CPU float32):
-// the front end on the German clips of tests/data/asr, and slice A2, the
-// decoder of Qwen3-ASR-0.6B fed with the prompt and the projector rows of the
-// reference
-// - the decoder needs vendor/models/Qwen3-ASR-0.6B-hf (the files of the
-// revision in the manifest) and a 64-bit process; it says SKIP otherwise,
+// the front end on the German clips of tests/data/asr, and slices A2 to A5 with
+// Qwen3-ASR-0.6B: decoder, encoder, WAV to text, the transcriber on the CPU, the
+// GPU and in Q8_0; TTestInferAsr17 runs the same checks for Qwen3-ASR-1.7B
+// against tests/data/infer-ref/asr-qwen3-1.7b (slice A6)
+// - the model tests need vendor/models/Qwen3-ASR-0.6B-hf (or -1.7B-hf; the files
+// of the revision in the manifest) and a 64-bit process; they say SKIP otherwise,
 // LAI_REQUIRE_MODEL=1 makes a missing model a failure (a 32-bit process skips
 // always: the weights do not fit, as with the Qwen3-TTS stacks)
 unit test.infer.asr;
@@ -57,11 +58,22 @@ type
     fShapes: TIntegerDynArray; // rows, cols of every kept state
     // the shape every state of Encode must have: rows, hidden, projector
     fExpectRows, fExpectHidden, fExpectOut: PtrInt;
-    /// load asr-qwen3 once; false (and a failure) when it is missing
+    /// the reference set of this suite: asr-qwen3
+    function RefName: RawUtf8; virtual;
+    /// the folder of the checkpoint under vendor/models: Qwen3-ASR-0.6B-hf
+    function ModelName: RawUtf8; virtual;
+    /// a word the model writes wrongly on the long clip, forced German, and
+    // the same word after the context of Qwen3AsrTranscribe: 'Kupferrohre mit'
+    // and 'Kupferrohr mit' for 0.6B
+    procedure ContextFix(out aWithout, aWith: RawUtf8); virtual;
+    /// a value of the model configuration the manifest keeps, e.g.
+    // ConfigValue('encoder', 'hidden'); -1 when it is missing
+    function ConfigValue(const aPart, aName: RawUtf8): PtrInt;
+    /// load the reference set once; false (and a failure) when it is missing
     function Ready: boolean;
     /// the folder of the German clips, with a trailing delimiter
     function ClipFolder: TFileName;
-    /// the folder of Qwen3-ASR-0.6B with the files of the reference, '' (a
+    /// the folder of the checkpoint with the files of the reference, '' (a
     // SKIP line, or a failure under LAI_REQUIRE_MODEL=1) when absent
     function ModelFolder(const aWhat: RawUtf8): TFileName;
     /// the decoder of the checkpoint in aFolder
@@ -110,6 +122,15 @@ type
     /// slice A5: the decoder's matrices in Q8_0 on the CPU - the texts within
     // one word of the processor's
     procedure Qwen3AsrTranscribeQ8;
+  end;
+
+  /// slice A6: every check of TTestInferAsr for Qwen3-ASR-1.7B, against
+  // tests/data/infer-ref/asr-qwen3-1.7b and vendor/models/Qwen3-ASR-1.7B-hf
+  TTestInferAsr17 = class(TTestInferAsr)
+  protected
+    function RefName: RawUtf8; override;
+    function ModelName: RawUtf8; override;
+    procedure ContextFix(out aWithout, aWith: RawUtf8); override;
   end;
 
   /// the engine-independent rules of mormot.ai.asr (our own: no reference)
@@ -168,25 +189,53 @@ begin
   inherited Destroy;
 end;
 
+function TTestInferAsr.RefName: RawUtf8;
+begin
+  result := 'asr-qwen3';
+end;
+
+function TTestInferAsr.ModelName: RawUtf8;
+begin
+  result := ASR_MODEL;
+end;
+
+procedure TTestInferAsr.ContextFix(out aWithout, aWith: RawUtf8);
+begin
+  aWithout := 'Kupferrohre mit';
+  aWith := 'Kupferrohr mit';
+end;
+
+function TTestInferAsr.ConfigValue(const aPart, aName: RawUtf8): PtrInt;
+var
+  part: PDocVariantData;
+  v: integer;
+begin
+  result := -1;
+  if (fRef <> nil) and
+     fRef.Manifest^.O['config']^.GetAsDocVariant(aPart, part) and
+     part^.GetAsInteger(aName, v) then
+    result := v;
+end;
+
 function TTestInferAsr.Ready: boolean;
 var
   dir: TFileName;
 begin
   if fRef = nil then
   begin
-    dir := FindInferRefDir('asr-qwen3');
+    dir := FindInferRefDir(RefName);
     if dir <> '' then
       fRef := TInferRefSet.CreateFromFolder(dir);
   end;
   result := fRef <> nil;
-  CheckUtf8(result, 'tests/data/infer-ref/asr-qwen3 found', []);
+  CheckUtf8(result, 'tests/data/infer-ref/% found', [RefName]);
 end;
 
 function TTestInferAsr.ClipFolder: TFileName;
 begin
   // tests/data/infer-ref/asr-qwen3/ -> tests/data/asr/
   result := ExtractFilePath(ExcludeTrailingPathDelimiter(ExtractFilePath(
-    ExcludeTrailingPathDelimiter(FindInferRefDir('asr-qwen3'))))) +
+    ExcludeTrailingPathDelimiter(FindInferRefDir(RefName))))) +
     'asr' + PathDelim;
 end;
 
@@ -255,19 +304,21 @@ var
 begin
   result := '';
   {$ifdef CPU32}
-  AddConsole(FormatString('SKIP %: 2.4 GB of widened weights need a 64-bit ' +
-    'process', [aWhat]));
+  AddConsole(FormatString('SKIP %: the widened weights need a 64-bit process',
+    [aWhat]));
   exit;
   {$endif CPU32}
   if not Ready then
     exit;
-  result := FindVendorModel(ASR_MODEL + PathDelim + 'model.safetensors');
+  result := FindVendorModel(Utf8ToString(ModelName) + PathDelim +
+    'model.safetensors');
   if result = '' then
   begin
     CheckUtf8(GetEnvironmentVariable('LAI_REQUIRE_MODEL') <> '1',
-      'LAI_REQUIRE_MODEL=1 but no vendor/models/%', [ASR_MODEL]);
+      'LAI_REQUIRE_MODEL=1 but no vendor/models/%', [ModelName]);
     AddConsole(FormatString('SKIP %: no vendor/models/% (Hugging Face Qwen/%, ' +
-      'revision in tests/data/infer-ref/asr-qwen3)', [aWhat, ASR_MODEL, ASR_MODEL]));
+      'revision in tests/data/infer-ref/%)', [aWhat, ModelName, ModelName,
+      RefName]));
     exit;
   end;
   result := ExtractFilePath(result);
@@ -387,8 +438,10 @@ begin
   model := NewDecoder(dir);
   try
     h := model.Config.Hidden;
-    CheckUtf8((h = 1024) and (model.Config.VocabSize = 151936) and
-      (model.Config.Layers = 28), 'config: hidden %, vocab %, layers %',
+    CheckUtf8((h = ConfigValue('decoder', 'hidden')) and
+      (model.Config.VocabSize = ConfigValue('decoder', 'vocab')) and
+      (model.Config.Layers = ConfigValue('decoder', 'layers')),
+      'config: hidden %, vocab %, layers %',
       [h, model.Config.VocabSize, model.Config.Layers]);
     cases := fRef.Manifest^.A['cases'];
     Check(cases^.Count = 4, 'cases');
@@ -406,7 +459,7 @@ begin
       if CheckUtf8((nRows = c^.I['audio_tokens'] * h) and (nRows > 0),
          '% projector rows', [key]) then
         // measured 2026-12-07 on the short clip: 7.0e-5 (forced German),
-        // 1.7e-4 (auto)
+        // 1.7e-4 (auto); 1.7B (2026-12-16): 6.2e-5 and 1.4e-4
         if CheckCase(model, c, rows, nRows div h, 'Qwen3-ASR', true, 1e-3) then
         begin
           inc(compared);
@@ -485,19 +538,47 @@ var
   fe: TInferMelFrontEnd;
   cfg: TInferMelConfig;
   rate, channels: integer;
-const
-  STAGES: array[0..5] of RawUtf8 = ('embed', 'layer00', 'layer08', 'layer17',
-    'ln_post', 'projector');
+  dumped: PDocVariantData;
+  stages: array[0..5] of RawUtf8;
 begin
   dir := ModelFolder('Qwen3-ASR encoder');
   if dir = '' then
     exit;
   enc := TQwen3AsrEncoder.Create(dir, fFast);
   try
-    CheckUtf8((enc.Config.Hidden = 896) and (enc.Config.Layers = 18) and
+    CheckUtf8((enc.Config.Hidden = ConfigValue('encoder', 'hidden')) and
+      (enc.Config.Layers = ConfigValue('encoder', 'layers')) and
+      (enc.Config.Heads = ConfigValue('encoder', 'heads')) and
       (enc.Config.ChunkSteps = 13) and (enc.Config.WindowChunks = 8) and
-      (enc.Config.ConvFreq = 16) and (enc.Config.OutputDim = 1024),
+      (enc.Config.ConvFreq = 16) and
+      (enc.Config.OutputDim = ConfigValue('encoder', 'output_dim')),
       'encoder config: hidden %, layers %', [enc.Config.Hidden, enc.Config.Layers]);
+    // the stages the reference keeps: the rows entering layer 0, three layers
+    // (named as Encode names them), ln_post and the projector
+    dumped := fRef.Manifest^.A['dump_layers'];
+    if not CheckUtf8(dumped^.Count = 3, 'dump_layers: %', [dumped^.Count]) then
+      exit;
+    stages[0] := 'embed';
+    for i := 0 to 2 do
+    begin
+      n := VariantToIntegerDef(dumped^.Values[i], -1);
+      // first, middle and last layer, as the generator picks them
+      case i of
+        0:
+          fr := 0;
+        1:
+          fr := enc.Config.Layers div 2 - 1;
+      else
+        fr := enc.Config.Layers - 1;
+      end;
+      CheckUtf8(n = fr, 'dump_layers[%] = %, % expected', [i, n, fr]);
+      if n < 10 then
+        stages[i + 1] := FormatUtf8('layer0%', [n])
+      else
+        stages[i + 1] := FormatUtf8('layer%', [n]);
+    end;
+    stages[4] := 'ln_post';
+    stages[5] := 'projector';
     windowRuns := 0;
     cases := fRef.Manifest^.A['cases'];
     for i := 0 to cases^.Count - 1 do
@@ -529,17 +610,17 @@ begin
          '% rows: %', [name, length(rows)]) then
         continue;
       compared := 0;
-      for s := 0 to high(STAGES) do
+      for s := 0 to high(stages) do
       begin
         if s = 0 then
           stage := name + '/encoder/embed'
-        else if s = high(STAGES) then
+        else if s = high(stages) then
           stage := name + '/projector'
         else
-          stage := name + '/encoder/' + STAGES[s];
+          stage := name + '/encoder/' + stages[s];
         // the short clip keeps every stage, the long one embed, ln_post and
         // the projector
-        required := (name = 'de_short') or (s = 0) or (s >= high(STAGES) - 1);
+        required := (name = 'de_short') or (s = 0) or (s >= high(stages) - 1);
         if fRef.IndexOf(stage) < 0 then
         begin
           CheckUtf8(not required, '% missing', [stage]);
@@ -547,17 +628,17 @@ begin
         end;
         fRef.F32(stage, n);
         cols := enc.Config.Hidden;
-        if s = high(STAGES) then
+        if s = high(stages) then
           cols := enc.Config.OutputDim;
-        if not CheckUtf8(StateShape(STAGES[s], sr, sc) and (sr = tokens) and
+        if not CheckUtf8(StateShape(stages[s], sr, sc) and (sr = tokens) and
            (sc = cols) and ShapeIs(stage, tokens, cols), '% %: % x % of % values',
-           [name, STAGES[s], sr, sc, n]) then
+           [name, stages[s], sr, sc, n]) then
           continue;
         inc(compared);
-        cmp := InferCompare(State(STAGES[s]), fRef.F32(stage, n), n, 1e-3, 1e-3);
-        CheckUtf8(InferCompareOk(cmp), '% %: %', [name, STAGES[s],
+        cmp := InferCompare(State(stages[s]), fRef.F32(stage, n), n, 1e-3, 1e-3);
+        CheckUtf8(InferCompareOk(cmp), '% %: %', [name, stages[s],
           InferCompareText(cmp)]);
-        AddConsole(FormatString('Qwen3-ASR encoder % %: %', [name, STAGES[s],
+        AddConsole(FormatString('Qwen3-ASR encoder % %: %', [name, stages[s],
           InferCompareText(cmp)]));
       end;
       CheckUtf8(compared >= 3, '% stages compared', [compared]);
@@ -638,7 +719,8 @@ end;
 
 procedure TTestInferAsr.Qwen3AsrEndToEnd;
 const
-  // measured 2026-12-07 (Mac): rows from our own features within 1.2e-6
+  // measured 2026-12-07 (Mac): rows from our own features within 1.2e-6;
+  // 1.7B within 1.5e-6 (2026-12-16)
   E2E_ATOL = 1e-3;
   E2E_RTOL = 0;
 var
@@ -976,6 +1058,25 @@ begin
       raised := true;
   end;
   Check(raised, 'id past the tokenizer');
+end;
+
+
+{ TTestInferAsr17 }
+
+function TTestInferAsr17.RefName: RawUtf8;
+begin
+  result := 'asr-qwen3-1.7b';
+end;
+
+function TTestInferAsr17.ModelName: RawUtf8;
+begin
+  result := 'Qwen3-ASR-1.7B-hf';
+end;
+
+procedure TTestInferAsr17.ContextFix(out aWithout, aWith: RawUtf8);
+begin
+  aWithout := 'Absperventile';
+  aWith := 'Absperrventile';
 end;
 
 
@@ -1371,7 +1472,7 @@ var
   wav: RawByteString;
   cases, c: PDocVariantData;
   i, whole, pieces: PtrInt;
-  clip, want, spoken, plain: RawUtf8;
+  clip, want, spoken, plain, without, with_: RawUtf8;
   one: TSingleDynArray;
   nan: cardinal;
 
@@ -1471,14 +1572,15 @@ begin
   asr.TranscribeWav(wav, opt, res);
   Check((length(res.Pieces) = 1) and (res.Tokens = 1) and
     not res.Pieces[0].Complete, 'one token');
-  // the context reaches the model: without it the long clip has "Kupferrohre",
-  // where "Kupferrohr" was spoken (as in the reference), with it the word
+  // the context reaches the model: a word it writes wrongly without the
+  // context (as in the reference) is the spoken one with it (ContextFix)
+  ContextFix(without, with_);
   wav := StringFromFile(ClipFolder + 'de_long.wav');
   opt.MaxNewTokens := 0;
   opt.Context := 'Kupferrohr, Absperrventil, Pressfitting, Eckventil';
   asr.TranscribeWav(wav, opt, res);
-  CheckUtf8((PosEx('Kupferrohre mit', plain) > 0) and
-    (PosEx('Kupferrohr mit', res.Text) > 0), 'context: %', [res.Text]);
+  CheckUtf8((PosEx(without, plain) > 0) and (PosEx(without, res.Text) = 0) and
+    (PosEx(with_, res.Text) > 0), 'context: %', [res.Text]);
   // the long clip in pieces of 8 s: cut at quiet moments, the text joined
   AsrOptionsInit(opt);
   opt.Language := 'German';
@@ -1499,7 +1601,9 @@ begin
       'piece % of % s', [i, res.Pieces[i].EndSeconds - res.Pieces[i].StartSeconds]);
   end;
   // cut at quiet moments, the pieces lose no word: no more word errors
-  // against what was spoken than the clip in one piece
+  // against what was spoken than the clip in one piece - measured 2026-12-16:
+  // 0.6B 2 in one piece, 1 in pieces; 1.7B 4 in one piece (it writes 15 and
+  // 7:30 there), 1 in pieces (with the numbers in words)
   pieces := WordErrors(res.Text, spoken);
   CheckUtf8((whole >= 0) and (pieces <= whole) and (pieces <= 1),
     '% word errors in pieces, % in one', [pieces, whole]);
