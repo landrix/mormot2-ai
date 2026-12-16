@@ -12,6 +12,25 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **CUDA products on one input side by side** (backlog B31, slice P3 step 5): the new
+  `TInferCudaBackend.EnqueueLinears` takes products on the same input. Where there are two
+  or three, they all run on the tensor cores on x in half floats (`UseMmaHalf`, within the
+  scratch of 32 MiB) and their blocks together reach the split budget (`MmaSplitBlocks`),
+  the new kernel `gemmmmag` runs them in one launch, never split: the
+  sums of each are those of the product alone, unsplit, bit for bit. Otherwise they run one
+  after another as `EnqueueLinear` runs each. The CUDA forward pass of the decoder models
+  gives it the queries, keys and values and the gate and up projections, as Vulkan records
+  them side by side since P2 step 7. `MmaSideLaunches` counts the launches, `UseMmaSide`
+  (`LAI_MMA_SIDE=0` in `llm-bench`) turns them off.
+
+  RTX 5090, Qwen3-0.6B Q8_0, prefill in tokens/s, decode unchanged:
+
+  | | pp512 | pp1024 | pp2048 | pp4096 |
+  |---|---|---|---|---|
+  | one after another | 46,110 | 55,870 | 52,380 | 45,740 |
+  | side by side | 53,480 | 60,530 | 56,430 | 48,850 |
+
+  The GPU time of pp2048 went from 39.9 to 32.5 ms.
 - **Faster CUDA prefill products** (backlog B31, slice P3 step 4): `gemmmma` moved into the
   new module `tools/cuda/mma.cu`, built twice.
   - On compute capability 8 and newer it runs `mma.sync` m16n8k16 (`PTX_MMA80`), on 7.5 the
@@ -164,6 +183,15 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **CUDA products check their buffers** (backlog B31, slice P3 step 5):
+  `TInferCudaBackend.EnqueueLinear`, `EnqueueLinearAt`, `EnqueueLinears` and
+  `EnqueueLinearIds` raise `EInferCuda` for an x or y smaller than the product or nil, for a
+  y over x (`EnqueueLinearIds` and `EnqueueLinears`; the other two refused it before) and
+  for a buffer of the weight cache (`DeviceWeight`) as y, before anything is uploaded or
+  enqueued; a product also refuses a y over its own weights or bias (weights of
+  `EnqueueLinearAt` in a buffer of the caller's that is also y) before it is enqueued;
+  `EnqueueLinearIds` does not check its raw addresses of weights, bias and ids against y. No
+  model does either.
 - **A CUDA product into its own input is refused** (backlog B31, slice P3 step 4):
   `TInferCudaBackend.EnqueueLinear` and `EnqueueLinearAt` raise `EInferCuda` when y overlaps
   x, before anything is uploaded or enqueued (as `RecordProduct` on Vulkan); the blocks of

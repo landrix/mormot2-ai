@@ -14,6 +14,8 @@
 //   products on one input (queries, keys and values; gate and up) then read
 //   half the bytes and convert nothing; the sums are bit for bit those of
 //   gemmmma (the same rounding, done once)
+// - gemmmmag: gemmmmah of two or three products on the same input in one
+//   launch, never split (backlog B31 P3 step 5)
 // - dtype as in linear.cu; the dequantization of tools/cuda/dequant.cuh
 
 #include "dequant.cuh"
@@ -134,7 +136,7 @@ template <bool XH>
 __device__ __forceinline__ void gemmmmaBody(const unsigned int* w,
   const void* x, const float* bias, float* y, unsigned int rows,
   unsigned int nin, unsigned int nout, unsigned int dtype, unsigned int hasBias,
-  unsigned int ksplit)
+  unsigned int ksplit, unsigned int bx)
 {
   __shared__ unsigned int xs[MM_ROWS * MM_STRIDE];
   __shared__ unsigned int ws[MM_FEAT * MM_STRIDE];
@@ -144,7 +146,7 @@ __device__ __forceinline__ void gemmmmaBody(const unsigned int* w,
   unsigned int g = lane >> 2;
   unsigned int q = lane & 3u;
   unsigned int r0 = blockIdx.y * MM_ROWS;
-  unsigned int o0 = blockIdx.x * MM_FEAT;
+  unsigned int o0 = bx * MM_FEAT; // bx: the tile of features (grid x)
   unsigned int wr = (warp & 3u) * 32u;
   unsigned int wc = (warp >> 2) * 32u;
   unsigned long long rowBytes = rowBytesOf(dtype, nin);
@@ -272,7 +274,8 @@ extern "C" __global__ void __launch_bounds__(256) gemmmma(const unsigned int* w,
   unsigned int nin, unsigned int nout, unsigned int dtype, unsigned int hasBias,
   unsigned int ksplit)
 {
-  gemmmmaBody<false>(w, x, bias, y, rows, nin, nout, dtype, hasBias, ksplit);
+  gemmmmaBody<false>(w, x, bias, y, rows, nin, nout, dtype, hasBias, ksplit,
+    blockIdx.x);
 }
 
 // on activations in half floats (tohalf): xh holds rows * nin of them
@@ -281,7 +284,56 @@ extern "C" __global__ void __launch_bounds__(256) gemmmmah(const unsigned int* w
   unsigned int nin, unsigned int nout, unsigned int dtype, unsigned int hasBias,
   unsigned int ksplit)
 {
-  gemmmmaBody<true>(w, xh, bias, y, rows, nin, nout, dtype, hasBias, ksplit);
+  gemmmmaBody<true>(w, xh, bias, y, rows, nin, nout, dtype, hasBias, ksplit,
+    blockIdx.x);
+}
+
+// gemmmmah of two or three products on the same activations in half floats
+// side by side in one launch (queries, keys and values; gate and up): the
+// tiles of features (grid x) of product 0 first, from cut1 on those of
+// product 1, from cut2 on those of product 2 (cut2 past the grid: two
+// products) - each block computes the tile of one product, its sums the
+// same bits as gemmmmah of that product alone, never split (as the matrix
+// products recorded side by side on Vulkan, backlog B31 P2 step 7: together
+// they fill the GPU without split-K and without its sums)
+extern "C" __global__ void __launch_bounds__(256) gemmmmag(
+  const unsigned int* xh, unsigned int rows, unsigned int nin,
+  const unsigned int* w0, const float* b0, float* y0, unsigned int nout0,
+  unsigned int dtype0, unsigned int hasBias0,
+  const unsigned int* w1, const float* b1, float* y1, unsigned int nout1,
+  unsigned int dtype1, unsigned int hasBias1,
+  const unsigned int* w2, const float* b2, float* y2, unsigned int nout2,
+  unsigned int dtype2, unsigned int hasBias2,
+  unsigned int cut1, unsigned int cut2)
+{
+  unsigned int bx = blockIdx.x;
+  const unsigned int* w = w0;
+  const float* b = b0;
+  float* y = y0;
+  unsigned int nout = nout0;
+  unsigned int dtype = dtype0;
+  unsigned int hasBias = hasBias0;
+  if (bx >= cut2)
+  {
+    w = w2;
+    b = b2;
+    y = y2;
+    nout = nout2;
+    dtype = dtype2;
+    hasBias = hasBias2;
+    bx -= cut2;
+  }
+  else if (bx >= cut1)
+  {
+    w = w1;
+    b = b1;
+    y = y1;
+    nout = nout1;
+    dtype = dtype1;
+    hasBias = hasBias1;
+    bx -= cut1;
+  }
+  gemmmmaBody<true>(w, xh, b, y, rows, nin, nout, dtype, hasBias, 0u, bx);
 }
 
 // xh = x in half floats, rounded to nearest even as gemmmma rounds them: n8

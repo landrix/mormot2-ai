@@ -1232,8 +1232,9 @@ begin
   ly := @fModel.Layers[aLayer];
   h := fModel.Config.Hidden;
   f := fModel.FfnWidth(aLayer); // Gemma 4 E2B: twice as wide in some layers
-  fBackend.EnqueueLinear(aCtx.fDevH, aRows, h, ly^.Gate, f, aCtx.fDevGate);
-  fBackend.EnqueueLinear(aCtx.fDevH, aRows, h, ly^.Up, f, aCtx.fDevUp);
+  // gate and up side by side (EnqueueLinears)
+  fBackend.EnqueueLinears(aCtx.fDevH, aRows, h, [InferCuSide(ly^.Gate, f,
+    aCtx.fDevGate), InferCuSide(ly^.Up, f, aCtx.fDevUp)]);
   EnqueueGlu(aCtx.fDevGate.Ptr, aCtx.fDevUp.Ptr, aRows * f);
   fBackend.EnqueueLinear(aCtx.fDevGate, aRows, f, ly^.Down, h, aCtx.fDevTmp);
 end;
@@ -1606,6 +1607,8 @@ var
   eps, ascale, scalar: single;
   capture, device, share, parts: boolean;
   qkrope, attention, attention512, att: TCuHandle;
+  sides: array[0..2] of TInferCuSide;
+  nside: PtrInt;
 begin
   c := fModel.Config;
   n := aCount;
@@ -1794,28 +1797,36 @@ begin
         src := fModel.KvLayer(l);
         // attention block: the projections, per head the norms, rotary positions
         // and the store of k and v into the cache, the attention, the output
+        // - the projections on the same input side by side (EnqueueLinears)
         if c.Spec[l].OutputGate then
-        begin
           // per head the query, then its gate
-          fBackend.EnqueueLinear(aCtx.fDevH, m, h, ly^.Q, 2 * qw, aCtx.fDevQg);
-          px := aCtx.fDevQg.Ptr;
-          pg := aCtx.fDevGateQ.Ptr;
-          count := m * c.Heads;
-          fCu.Enqueue(fSplitGate, [@px, @pq, @pg, @count, @headDim],
-            (count * headDim + OPS_BLOCK - 1) div OPS_BLOCK, OPS_BLOCK);
-        end
+          sides[0] := InferCuSide(ly^.Q, 2 * qw, aCtx.fDevQg)
         else
-          fBackend.EnqueueLinear(aCtx.fDevH, m, h, ly^.Q, qw, aCtx.fDevQ, ly^.QBias);
+          sides[0] := InferCuSide(ly^.Q, qw, aCtx.fDevQ, ly^.QBias);
+        nside := 1;
         if not share then
-          fBackend.EnqueueLinear(aCtx.fDevH, m, h, ly^.K, kvw, aCtx.fDevK, ly^.KBias);
+        begin
+          sides[nside] := InferCuSide(ly^.K, kvw, aCtx.fDevK, ly^.KBias);
+          inc(nside);
+        end;
         // K=V (Gemma 4): the raw keys are the values, read before qkrope
         // norms the keys (it only reads k); a shared layer: not read at all
         if c.Spec[l].KIsV or share then
           pv := pk
         else
         begin
-          fBackend.EnqueueLinear(aCtx.fDevH, m, h, ly^.V, kvw, aCtx.fDevV, ly^.VBias);
+          sides[nside] := InferCuSide(ly^.V, kvw, aCtx.fDevV, ly^.VBias);
+          inc(nside);
           pv := aCtx.fDevV.Ptr;
+        end;
+        fBackend.EnqueueLinears(aCtx.fDevH, m, h, sides, nside);
+        if c.Spec[l].OutputGate then
+        begin
+          px := aCtx.fDevQg.Ptr;
+          pg := aCtx.fDevGateQ.Ptr;
+          count := m * c.Heads;
+          fCu.Enqueue(fSplitGate, [@px, @pq, @pg, @count, @headDim],
+            (count * headDim + OPS_BLOCK - 1) div OPS_BLOCK, OPS_BLOCK);
         end;
         // without head norms (Qwen2) the kernel reads no qn or kn
         norm := ord(ly^.QNorm <> nil);

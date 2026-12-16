@@ -116,15 +116,27 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
       51.700 / 45.240 (Vulkan 59.640 / 65.350 / 60.180 / 51.230).
     - GPU-Zeit bei pp2048: 39,9 statt 44,9 ms. Davon `gemmmmah` 23,8 ms (59 %), `attnmma`
       8,0, `splitsum` 1,45, `tohalf` 1,0.
-  - *Offen nach P3 Schritt 4:* (b) Die Produkte selbst: alle Produkte bei 512 / 2048 Zeilen
-    6,0 / 16,1 ms gegen 5,25 / 14,0 auf Vulkan. Eine Messprobe ohne jede Dequantisierung
+  - **P3 Schritt 5 (Produkte auf einer Eingabe nebeneinander) erledigt 2026-12-16:**
+    `EnqueueLinears` mit dem Kernel `gemmmmag` startet Q, K und V sowie gate und up in einem
+    Launch, ungeteilt, wo sie x in Halbfloats lesen und ihre Blöcke zusammen das
+    Split-Budget erreichen (wie Vulkan P2 Schritt 7). Siehe `CHANGELOG.md` und `native-inference.md`, „B31 P3, step 5“.
+    - RTX CUDA, pp512/1024/2048/4096: 46.110 / 55.870 / 52.380 / 45.740 -> 53.480 /
+      60.530 / 56.430 / 48.850 (Vulkan 59.640 / 65.350 / 60.180 / 51.230).
+    - GPU-Zeit bei pp2048: 32,5 statt 39,9 ms. Davon `gemmmmag` 10,9 ms, `attnmma` 8,0,
+      `gemmmmah` (O und down, geteilt) 6,4, `tohalf` 1,0, `splitsum` 0,72.
+  - *Offen nach P3 Schritt 5:* (b) Die Produkte selbst: vor Schritt 5 alle Produkte bei
+    512 / 2048 Zeilen 6,0 / 16,1 ms gegen 5,25 / 14,0 auf Vulkan (`linear-bench` misst
+    jede Form für sich, also ohne die gemeinsamen Launches von Schritt 5). Eine Messprobe ohne jede Dequantisierung
     kam auf 5,53 / 14,65; die Lücke liegt also im Lade- und Entpackpfad der Gewichte, nicht in
     der ALU-Arbeit (eine bitgleiche Q8_0-Entpackung in Halbfloat-Paaren brachte nichts;
     `ldmatrix`, 16-Byte-Stores, doppelter Shared-Puffer, K-Schritte von 64 ebenfalls nicht).
     Kandidaten: Gewichte als ganze Blöcke laden statt 8 Bytes je Thread; `tohalf` (1,0 ms
-    bei pp2048) entfallen lassen, indem `addnorm`, `swiglu` und `attnmerge` x gleich auch
+    bei pp2048, auch nach Schritt 5) entfallen lassen, indem `addnorm`, `swiglu` und `attnmerge` x gleich auch
     in Halbfloats schreiben (wie `HalfInputOf` auf Vulkan); `splitsum` wie auf Vulkan (P2
-    Schritt 7) mit den Teilsummen von O und down in `addnorm` falten. (g) Das CUDA-Profil
+    Schritt 7) mit den Teilsummen von O und down in `addnorm` falten (0,72 ms bei pp2048
+    nach Schritt 5); die vier Projektionen von DeltaNet (`LinQkv`, `LinZ`, `LinB`, `LinA`)
+    laufen noch einzeln (`gemmmmag` startet höchstens drei nebeneinander, mehr laufen
+    nacheinander). (g) Das CUDA-Profil
     bläht ohne Graphen die kleinen Decode-Kernel auf (5,92 statt 3,04 ms je Token): Die GPU
     läuft zwischen den zusätzlichen Event-Aufrufen leer, und der Launch durch den Host fällt
     dann zwischen die beiden Events einer Operation. Für Anteile taugt es, für absolute

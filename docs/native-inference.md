@@ -6387,6 +6387,114 @@ belonged to one `TInferCuda` and missed writes through another one sharing the c
 that a product into its own input was a race on float activations, and that switching
 `MmaK16` was not safe against a failing module load or another thread.
 
+**B31 P3, step 5: the products on one input side by side (2026-12-16).** After step 4 the
+CUDA products still ran one after another, each on its own blocks: at 1024 rows of
+Qwen3-0.6B the keys and values (8 x 16 = 128 blocks each) split over their inputs, each
+followed by `splitsum`, while the queries (256 blocks) did not. On Vulkan, recording the
+products of one input side by side (P2 step 7) brought most of that step. CUDA has no
+barriers to leave out, so the same needs one launch:
+
+- `TInferCudaBackend.EnqueueLinears(x, rows, in, sides, count)` takes products on the
+  same x (`TInferCuSide`: weights, outputs, y, bias). Where there are two or three, all run
+  on the tensor cores (`IsMma`), read x in half floats and their blocks together reach
+  `MmaSplitBlocks` (or the budget is 0), the new kernel `gemmmmag` in `tools/cuda/mma.cu`
+  runs them in one launch: the tiles of features (grid x) of product 0 first, from `cut1`
+  those of product 1, from `cut2` those of product 2 (past the grid with two products).
+  Each block picks its product uniformly and runs `gemmmmaBody` on it, never split - so the
+  sums of each product are those of `gemmmmah` alone, unsplit, bit for bit. Below the
+  budget each product runs on its own as `EnqueueLinear` runs it, split on its own blocks.
+- The decision is made from the shapes before the weights are looked up, so a decode step
+  (one row) looks them up once, as before.
+- `TQwen3Cuda` gives it Q, K and V (with the variants of the models: the gated query of
+  Qwen3.5, no K and V in a layer sharing the cache of another, K as V in Gemma 4) and gate
+  and up. `MmaSideLaunches` counts the launches; `UseMmaSide` false (`LAI_MMA_SIDE=0` in
+  `llm-bench`) runs the products one after another, for comparisons.
+
+RTX 5090, Qwen3-0.6B Q8_0 (tokens/s, two runs each, alternating `LAI_MMA_SIDE` in one
+build; decode unchanged):
+
+| | pp512 | pp1024 | pp2048 | pp4096 |
+|---|---|---|---|---|
+| one after another | 46,110 | 55,870 | 52,380 | 45,740 |
+| side by side | 53,480 | 60,530 | 56,430 | 48,850 |
+| Vulkan (P2 step 8) | 59,640 | 65,350 | 60,180 | 51,230 |
+
+Profile of pp2048 (two chunks of 1024 rows), GPU time 32.50 ms (39.86 after step 4):
+
+| Kernel | ms | Launches |
+|---|---|---|
+| `gemmmmag` (Q, K, V; gate, up) | 10.90 | 112 |
+| `attnmma` | 7.99 | 56 |
+| `gemmmmah` (O, down; split) | 6.45 | 112 |
+| `attnmerge`, `qkrope16`, `addnorm`, `swiglu` | 4.66 | 278 |
+| `tohalf` | 1.02 | 224 |
+| `splitsum` | 0.72 | 112 |
+
+`splitsum` now sums only the O and down projections (128 blocks each at 1024 rows); folding
+them into `addnorm` as on Vulkan would save at most those 0.72 ms, and `tohalf` written by
+`addnorm` and `swiglu` themselves at most 1.02 ms (backlog B31, open after P3 step 5).
+
+The products of a launch must not write what another one reads: `EnqueueLinears` refuses a
+y over another y. `EnqueueLinear`, `EnqueueLinearAt`, `EnqueueLinears` and
+`EnqueueLinearIds` refuse an x or y smaller than the product, a y over x and a buffer of
+the weight cache as y (`CheckBuffers`: the cache makes its buffers as
+`TInferCuWeightBuffer`), before anything is uploaded or enqueued - so
+no product, of the same call or a later one, reads a weight another one wrote. A product
+also refuses a y over its own weights or bias (`RunLinear`): weights of `EnqueueLinearAt`
+in a buffer of the caller's that is also y. `EnqueueLinearIds`, which takes raw addresses
+of weights, bias and ids, does not check them against y; its only caller, the MoE experts,
+writes to buffers of its own.
+
+Tests:
+
+- `LinearSideBySide`:
+  - Three products of Q8_0, Q4_K and Q6_K (200, 72 and 130 outputs, two with a bias, 300
+    rows: partial tiles both ways) run side by side, enqueued and in a graph, with the bits
+    of each alone unsplit; one launch and one conversion of x each time.
+  - Two of them run side by side with the y of the third untouched.
+  - Below the budget the three run one after another, each split.
+  - On float activations they run one after another with the same bits.
+  - Two groups on one x convert it once.
+  - Refused before anything is uploaded or enqueued: a y over another, a y or x too small,
+    the bias of the other product of a group and a single product's own weights of the
+    cache as y; of `EnqueueLinearIds` too its own weights of the cache as y, y over x, an
+    x short of one row per slot (one row shared by all slots is enough) and a y short of
+    one row per slot; before anything is enqueued: a y over its weights in a buffer of the
+    caller's (`EnqueueLinearAt`).
+- `TinyQwen3MatchesCpu` runs the prompt of the Q8_0 file with `UseMmaSide` false and true,
+  both unsplit: no launch side by side, then 4 per layer (two chunks), and the logits the
+  same bit for bit. `Qwen35MatchesCpu` does the same for its Q8_0 case with the gated query
+  of Qwen3.5 (twice as wide, split by `splitgate` after K and V): two launches side by side
+  per attention layer and per dense feed-forward block, counted from the model's layers.
+
+The CUDA test class passes, 0 of 4712 checks failed (FPC and Delphi 13; Delphi 7 builds and
+runs the other classes, a 32-bit process has no CUDA tests). The
+counterproofs, each against the tests of its time (the runs of 4702 checks also failed the
+case of two groups on one x, which then left the budget too high for the first group -
+not counted below):
+
+| Counterproof | Checks failed | Of |
+|---|---|---|
+| `gemmmmag` gives the first tile of product 1 to product 0 | 5 | 4699 |
+| a y over another y not refused | 1 | 4702 |
+| side by side below the budget too | 1 | 4699 |
+| the sizes of x and y not checked | 3 | 4705 |
+| a buffer of the weight cache accepted as y | 1 | 4707 |
+| a y over its own weights not refused (`RunLinear`) | 1 | 4707 |
+| `EnqueueLinearIds` without both `CheckBuffers` calls | 2 | 4711 |
+| `EnqueueLinearIds` without the size of y for a shared x | 1 | 4711 |
+| `EnqueueLinearIds` without the check of y over x | 1 | 4712 |
+| the model runs Q, K and V one by one again | 3 | 4708 |
+
+The reviews (Claude and Codex, seven rounds) found that a y over a buffer of the weight cache
+went unchecked - first closed by address checks within a group, which left two calls one
+after another open, then by the class of the cache's buffers - that the buffer sizes were
+not checked at all, that the side-by-side path looked the weights up twice on decode steps
+and with `UseMmaHalf` false, that the model test compared another switch than the one it
+named, that `EnqueueLinearIds` checked none of the buffers, nor y over x, nor the width of
+x, and that the Qwen3.5 test only asked for some launch side by side instead of their exact
+count.
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further

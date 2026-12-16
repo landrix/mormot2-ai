@@ -47,6 +47,15 @@ uses
   mormot.ai.infer.cuda;
 
 type
+  /// one product of TInferCudaBackend.EnqueueLinears: [rows, Out] floats of
+  // x * W^T (+ Bias) into Y
+  TInferCuSide = record
+    W: TInferWeight;
+    Out: PtrInt;
+    Y: TInferCuBuffer;
+    Bias: PSingleArray;
+  end;
+
   /// the fast CPU backend with Linear on a CUDA device
   TInferCudaBackend = class(TInferCpuFastBackend)
   protected
@@ -55,12 +64,12 @@ type
     // capability 8 and newer: fMmaK16)
     fLinearModule, fMmaModule: TInferCuModule;
     fLinear, fLinear8, fGemm8, fLinear8Ids: TCuHandle;
-    fGemmMma, fGemmMmaH, fToHalf, fSplitSum: TCuHandle;
+    fGemmMma, fGemmMmaH, fGemmMmaG, fToHalf, fSplitSum: TCuHandle;
     // matvec8 with 1 or 2 features per warp, per LINEAR_DTYPE (2 Q8_0, 3 Q4_K,
     // 4 Q6_K, 5 Q5_0, 7 Q4_0, 8 Q5_1; none for 6 MXFP4)
     fMatvec8: array[1..2, 2..8] of TCuHandle;
     fFastLinear, fUseMatvec, fUseMma: boolean;
-    fMmaLinears, fMmaSplitLinears: Int64;
+    fMmaLinears, fMmaSplitLinears, fMmaSideLaunches: Int64;
     fMmaSplitBlocks, fMmaSplitMinK: integer;
     // the partial sums of split-K: MMA_PART_BYTES, made on first use and
     // kept (never freed while an enqueued product may still use it)
@@ -74,7 +83,7 @@ type
     fMmaHalfRows, fMmaHalfIn: cardinal;
     fMmaHalfOps: PtrUInt;
     fMmaHalfConversions: Int64;
-    fUseMmaHalf, fMmaK16: boolean;
+    fUseMmaHalf, fUseMmaSide, fMmaK16: boolean;
     fMatvecPairsFrom: PtrInt;
     fGpu: TLightLock;
     // the weight cache: parallel arrays, searched linearly (a model has a few
@@ -97,6 +106,9 @@ type
     // words), linear8 when the inputs allow, linear otherwise
     procedure LinearShape(aType: TInferDType; aIn, aRows, aOut: PtrInt;
       aWeight: TCuDevicePtr; out aKernel: TCuHandle; out aX, aY, aBlock: cardinal);
+    // true when LinearShape gives the product gemmmma
+    function IsMma(aType: TInferDType; aIn, aRows: PtrInt;
+      aWeight: TCuDevicePtr): boolean;
     // split-K of gemmmma: how many input ranges (of aK inputs, the last one
     // shorter) for a product of aBlocks blocks - 1 (aK 0): not split
     function MmaSplits(aIn, aRows, aOut: PtrInt; aBlocks: Int64;
@@ -105,6 +117,12 @@ type
     // floats from fMmaHalf: UseMmaHalf, within MMA_HALF_BYTES, the scratch
     // made (not during a capture; none on the device: UseMmaHalf false)
     function MmaHalfReady(aBytes: Int64): boolean;
+    // true when a gemmmma product reads the aRows x aIn activations at px in
+    // half floats from fMmaHalf (MmaHalfReady): enqueues tohalf unless
+    // fMmaHalf holds them since aOps (the count before the product), its two
+    // counts added to aOwn
+    function MmaHalfInput(px: TCuDevicePtr; aRows, aIn: cardinal; aOps: PtrUInt;
+      var aOwn: PtrUInt): boolean;
     // the kernels of mma.cu: PTX_MMA80 (aK16) or PTX_MMA
     procedure LoadMma(aK16: boolean);
     procedure SetMmaK16(aValue: boolean);
@@ -116,6 +134,14 @@ type
     // raise EInferCuda when the [aRows, aOut] floats at py overlap the
     // [aRows, aIn] at px
     procedure CheckOverlap(px, py: TCuDevicePtr; aRows, aIn, aOut: PtrInt);
+    // raise EInferCuda when x or y is nil or smaller than [aRows, aIn] /
+    // [aRows, aOut] floats, or y a buffer of the weight cache
+    procedure CheckBuffers(x, y: TInferCuBuffer; aRows, aIn, aOut: PtrInt);
+    // raise EInferCuda when the aYBytes at py overlap the [aOut, aIn] weights
+    // of aType at pw or the [aOut] bias at pb (0: none) - weights of
+    // EnqueueLinearAt in a buffer of the caller's that is also y
+    procedure CheckOverlapWeights(py: TCuDevicePtr; aYBytes: Int64;
+      pw, pb: TCuDevicePtr; aType: TInferDType; aIn, aOut: PtrInt);
     // y = x * w^T (+ the bias at pb when hasBias) at the device addresses:
     // the kernel of LinearShape, enqueued or launched (and waited for); a
     // split gemmmma writes its partial sums to fMmaPart, then splitsum
@@ -144,11 +170,15 @@ type
     procedure GpuLock;
     procedure GpuUnLock;
     /// the device copy of a weight (uploaded on first use) - GpuLock held
+    // - the buffer of the cache itself: a product refuses it as y (raises
+    // EInferCuda before anything is uploaded or enqueued)
     function DeviceWeight(aData: pointer; aType: TInferDType;
       aBytes: Int64): TInferCuBuffer;
     /// enqueue y = x * w^T (+ aBias), the weights from the cache - GpuLock
     // held; x and y are [aRows, aIn] and [aRows, aOut] at offset 0, in two
-    // buffers (y over x raises EInferCuda, also in EnqueueLinearAt); no wait
+    // buffers (y over x, an x or y too small or y a buffer of the weight
+    // cache raise EInferCuda before anything is uploaded, also in
+    // EnqueueLinearAt and EnqueueLinears); no wait
     // - aBias ([aOut] floats) from the cache too: upload it beforehand
     // (DeviceWeight) when the call is captured into a graph
     procedure EnqueueLinear(x: TInferCuBuffer; aRows, aIn: PtrInt;
@@ -161,6 +191,18 @@ type
     procedure EnqueueLinearAt(x: TInferCuBuffer; aRows, aIn: PtrInt;
       aType: TInferDType; aWeight: TCuDevicePtr; aOut: PtrInt; y: TInferCuBuffer;
       aBias: TCuDevicePtr = 0);
+    /// enqueue the products of aSides (the first aCount, -1: all) on the same
+    // x as EnqueueLinear does each - GpuLock held; no y over x nor over
+    // another y, every buffer as EnqueueLinear checks it (raises EInferCuda
+    // before anything is uploaded)
+    // - two or three products on the tensor cores, reading x in half floats
+    // (UseMmaHalf, UseMmaSide, within MMA_HALF_BYTES), whose blocks together
+    // reach MmaSplitBlocks run side by side in one launch (gemmmmag: queries,
+    // keys and values; gate and up), never split - the sums of each the bits
+    // of the product alone unsplit; otherwise one after another, each split
+    // on its own blocks as EnqueueLinear does
+    procedure EnqueueLinears(x: TInferCuBuffer; aRows, aIn: PtrInt;
+      const aSides: array of TInferCuSide; aCount: PtrInt = -1);
     /// true when EnqueueLinearIds runs weights of aType with aIn inputs (the
     // form of linear8: any block type, F32 with aIn a multiple of 8)
     function GpuLinearIds(aType: TInferDType; aIn: PtrInt): boolean;
@@ -170,6 +212,9 @@ type
     // experts of a layer in one buffer); x is row s of x when aXPerSlot, else
     // row 0; y receives row s - linear8ids, the arithmetic of linear8
     // - aBias: a device address of [experts, aOut] floats (row id added), or 0
+    // - an x or y too small or nil, y over x, or y a buffer of the weight
+    // cache raise EInferCuda before anything is enqueued; y over the memory
+    // of aWeight, aBias or aIds is the caller's to avoid (not checked)
     procedure EnqueueLinearIds(x: TInferCuBuffer; aIn: PtrInt; aType: TInferDType;
       aWeight: TCuDevicePtr; aStride: Int64; aOut: PtrInt; aIds: TCuDevicePtr;
       aSlots: PtrInt; aXPerSlot: boolean; y: TInferCuBuffer;
@@ -206,6 +251,12 @@ type
     property MmaSplitMinK: integer read fMmaSplitMinK write fMmaSplitMinK;
     /// how many gemmmma products were split
     property MmaSplitLinears: Int64 read fMmaSplitLinears;
+    /// how many launches of EnqueueLinears ran products side by side
+    // (gemmmmag)
+    property MmaSideLaunches: Int64 read fMmaSideLaunches;
+    /// EnqueueLinears runs products side by side where it may - default
+    // true; false: one after another, for comparisons
+    property UseMmaSide: boolean read fUseMmaSide write fUseMmaSide;
     /// the products on the tensor cores read their activations in half
     // floats, converted once per input by tohalf (tools/cuda/mma.cu; as
     // tohalf.comp on Vulkan): products on the same input one after another
@@ -233,6 +284,10 @@ type
     // warp - default MATVEC_PAIRS; MaxInt: never
     property MatvecPairsFrom: PtrInt read fMatvecPairsFrom write fMatvecPairsFrom;
   end;
+
+/// a TInferCuSide of these fields
+function InferCuSide(const w: TInferWeight; aOut: PtrInt; y: TInferCuBuffer;
+  aBias: PSingleArray = nil): TInferCuSide;
 
 
 implementation
@@ -285,6 +340,22 @@ const
   MMA_HALF_BYTES = 32 shl 20;
 
 
+function InferCuSide(const w: TInferWeight; aOut: PtrInt; y: TInferCuBuffer;
+  aBias: PSingleArray): TInferCuSide;
+begin
+  result.W := w;
+  result.Out := aOut;
+  result.Y := y;
+  result.Bias := aBias;
+end;
+
+
+type
+  /// a buffer of the weight cache (TInferCudaBackend.Weight): CheckBuffers
+  // refuses it as y
+  TInferCuWeightBuffer = class(TInferCuBuffer);
+
+
 { TInferCudaBackend }
 
 constructor TInferCudaBackend.Create(aThreads: integer);
@@ -309,6 +380,7 @@ begin
   fUseMatvec := true;
   fUseMma := true;
   fUseMmaHalf := true;
+  fUseMmaSide := true;
   fMmaSplitBlocks := MMA_SPLIT_BLOCKS;
   fMmaSplitMinK := MMA_SPLIT_MIN_K;
   fMatvecPairsFrom := MATVEC_PAIRS;
@@ -326,8 +398,7 @@ begin
   // number of 18-byte blocks starts 2-aligned only, review B2): the plain
   // kernel then, which reads bytes
   whole := aWeight and 3 = 0;
-  if fFastLinear and whole and fUseMma and (aRows >= GEMM_ROWS) and
-     (aIn and 31 = 0) and (aType in MMA_TYPES) then
+  if IsMma(aType, aIn, aRows, aWeight) then
   begin
     // 128 rows x 64 features per block, on the tensor cores
     aKernel := fGemmMma;
@@ -375,6 +446,13 @@ begin
   end;
 end;
 
+function TInferCudaBackend.IsMma(aType: TInferDType; aIn, aRows: PtrInt;
+  aWeight: TCuDevicePtr): boolean;
+begin
+  result := fFastLinear and (aWeight and 3 = 0) and fUseMma and
+    (aRows >= GEMM_ROWS) and (aIn and 31 = 0) and (aType in MMA_TYPES);
+end;
+
 function TInferCudaBackend.MmaSplits(aIn, aRows, aOut: PtrInt; aBlocks: Int64;
   out aK: cardinal): integer;
 var
@@ -417,7 +495,7 @@ end;
 procedure TInferCudaBackend.LoadMma(aK16: boolean);
 var
   m: TInferCuModule;
-  g, h, c, s: TCuHandle;
+  g, h, gg, c, s: TCuHandle;
 begin
   // the new module and its kernels first: when one fails, the old ones stay
   if aK16 then
@@ -427,6 +505,7 @@ begin
   try
     g := m.Kernel('gemmmma');
     h := m.Kernel('gemmmmah');
+    gg := m.Kernel('gemmmmag');
     c := m.Kernel('tohalf');
     s := m.Kernel('splitsum');
   except
@@ -437,6 +516,7 @@ begin
   fMmaModule := m;
   fGemmMma := g;
   fGemmMmaH := h;
+  fGemmMmaG := gg;
   fToHalf := c;
   fSplitSum := s;
   fMmaK16 := aK16;
@@ -489,23 +569,82 @@ begin
   result := true;
 end;
 
+function TInferCudaBackend.MmaHalfInput(px: TCuDevicePtr; aRows, aIn: cardinal;
+  aOps: PtrUInt; var aOwn: PtrUInt): boolean;
+var
+  ph: TCuDevicePtr;
+  n8, gh: cardinal;
+begin
+  result := MmaHalfReady(Int64(aRows) * aIn * 2);
+  if not result or ((fMmaHalfX = px) and (fMmaHalfRows = aRows) and
+     (fMmaHalfIn = aIn) and (fMmaHalfOps = aOps)) then
+    exit;
+  fMmaHalfX := 0; // unknown until the product is enqueued
+  ph := fMmaHalf.Ptr;
+  n8 := (aRows * aIn) shr 3; // aIn a multiple of 32 (IsMma), within MMA_HALF_BYTES
+  gh := (n8 + LINEAR_BLOCK - 1) div LINEAR_BLOCK;
+  if gh > 65535 then
+    gh := 65535; // the blocks loop over the values
+  fCu.Enqueue(fToHalf, [@px, @ph, @n8], gh, LINEAR_BLOCK);
+  inc(aOwn, 2); // TInferCuda.Ops counts a call twice
+  inc(fMmaHalfConversions);
+end;
+
+function Overlaps(a: TCuDevicePtr; aBytes: Int64; b: TCuDevicePtr;
+  bBytes: Int64): boolean;
+begin
+  result := (a < b + TCuDevicePtr(bBytes)) and (b < a + TCuDevicePtr(aBytes));
+end;
+
+function WeightBytes(aType: TInferDType; aIn, aOut: PtrInt): Int64;
+begin
+  result := Int64(aOut) * (aIn div INFER_DTYPE_BLOCK[aType]) * INFER_DTYPE_SIZE[aType];
+end;
+
 procedure TInferCudaBackend.CheckOverlap(px, py: TCuDevicePtr; aRows, aIn,
   aOut: PtrInt);
 begin
   // y over x: the blocks of one product would read inputs others overwrite
-  if (py < px + Int64(aRows) * aIn * 4) and (px < py + Int64(aRows) * aOut * 4) then
+  if Overlaps(py, Int64(aRows) * aOut * 4, px, Int64(aRows) * aIn * 4) then
     raise EInferCuda.CreateUtf8('%.Linear: y overlaps x', [self]);
+end;
+
+procedure TInferCudaBackend.CheckBuffers(x, y: TInferCuBuffer; aRows, aIn,
+  aOut: PtrInt);
+begin
+  if (x = nil) or (y = nil) or (x.Size < Int64(aRows) * aIn * 4) or
+     (y.Size < Int64(aRows) * aOut * 4) then
+    raise EInferCuda.CreateUtf8('%.Linear: % rows of % into % beyond x or y',
+      [self, aRows, aIn, aOut]);
+  // a buffer of the weight cache is never written: another product (of
+  // this call or a later one) may read it
+  if y is TInferCuWeightBuffer then
+    raise EInferCuda.CreateUtf8('%.Linear: y is a weight of the cache', [self]);
+end;
+
+procedure TInferCudaBackend.CheckOverlapWeights(py: TCuDevicePtr; aYBytes: Int64;
+  pw, pb: TCuDevicePtr; aType: TInferDType; aIn, aOut: PtrInt);
+begin
+  // the same with the weights and the bias: never written by a product
+  if Overlaps(py, aYBytes, pw, WeightBytes(aType, aIn, aOut)) or
+     ((pb <> 0) and Overlaps(py, aYBytes, pb, Int64(aOut) * 4)) then
+    raise EInferCuda.CreateUtf8('%.Linear: y overlaps the weights or the bias',
+      [self]);
 end;
 
 procedure TInferCudaBackend.RunLinear(aEnqueue: boolean; aType: TInferDType;
   aIn, aRows, aOut: PtrInt; pw, px, pb, py: TCuDevicePtr; hasBias: cardinal);
 var
-  rows, nin, nout, dtype, gx, gy, block, ksplit, splits, n, noBias, n8, gh: cardinal;
+  rows, nin, nout, dtype, gx, gy, block, ksplit, splits, n, noBias: cardinal;
   kernel: TCuHandle;
-  part, ph, halfX: TCuDevicePtr;
+  part, halfX: TCuDevicePtr;
   ops, own: PtrUInt;
 begin
   CheckOverlap(px, py, aRows, aIn, aOut);
+  if hasBias = 0 then
+    CheckOverlapWeights(py, Int64(aRows) * aOut * 4, pw, 0, aType, aIn, aOut)
+  else
+    CheckOverlapWeights(py, Int64(aRows) * aOut * 4, pw, pb, aType, aIn, aOut);
   rows := aRows;
   nin := aIn;
   nout := aOut;
@@ -539,21 +678,8 @@ begin
   halfX := 0;
   own := 0;
   ops := fCu.Ops;
-  if (kernel = fGemmMma) and MmaHalfReady(Int64(rows) * nin * 2) then
+  if (kernel = fGemmMma) and MmaHalfInput(px, rows, nin, ops, own) then
   begin
-    if (fMmaHalfX <> px) or (fMmaHalfRows <> rows) or (fMmaHalfIn <> nin) or
-       (fMmaHalfOps <> ops) then
-    begin
-      fMmaHalfX := 0; // unknown until the product is enqueued
-      ph := fMmaHalf.Ptr;
-      n8 := (rows * nin) shr 3; // nin a multiple of 32 (LinearShape)
-      gh := (n8 + LINEAR_BLOCK - 1) div LINEAR_BLOCK;
-      if gh > 65535 then
-        gh := 65535; // the blocks loop over the values
-      fCu.Enqueue(fToHalf, [@px, @ph, @n8], gh, LINEAR_BLOCK);
-      inc(own, 2); // TInferCuda.Ops counts a call twice
-      inc(fMmaHalfConversions);
-    end;
     halfX := px;
     kernel := fGemmMmaH;
     px := fMmaHalf.Ptr;
@@ -712,12 +838,13 @@ begin
      (Int64(aIn) > high(integer)) then
     raise EInferCuda.CreateUtf8('%.EnqueueLinear: % rows of % % into %',
       [self, aRows, aIn, INFER_DTYPE_NAME[w.DType], aOut]);
-  CheckOverlap(x.Ptr, y.Ptr, aRows, aIn, aOut); // before any weight upload
+  CheckBuffers(x, y, aRows, aIn, aOut); // before any weight upload
+  CheckOverlap(x.Ptr, y.Ptr, aRows, aIn, aOut);
   pb := 0;
   if aBias <> nil then
     pb := Weight(aBias, idtF32, Int64(aOut) * 4).Ptr;
-  EnqueueLinearAt(x, aRows, aIn, w.DType, Weight(w.Data, w.DType, Int64(aOut) *
-    (aIn div INFER_DTYPE_BLOCK[w.DType]) * INFER_DTYPE_SIZE[w.DType]).Ptr, aOut, y, pb);
+  EnqueueLinearAt(x, aRows, aIn, w.DType, Weight(w.Data, w.DType,
+    WeightBytes(w.DType, aIn, aOut)).Ptr, aOut, y, pb);
 end;
 
 procedure TInferCudaBackend.EnqueueLinearAt(x: TInferCuBuffer; aRows, aIn: PtrInt;
@@ -729,9 +856,120 @@ begin
      (Int64(aIn) > high(integer)) or (aWeight = 0) then
     raise EInferCuda.CreateUtf8('%.EnqueueLinearAt: % rows of % % into %',
       [self, aRows, aIn, INFER_DTYPE_NAME[aType], aOut]);
+  CheckBuffers(x, y, aRows, aIn, aOut);
   // aBias: never read without a bias
   RunLinear(true, aType, aIn, aRows, aOut, aWeight, x.Ptr, aBias, y.Ptr,
     ord(aBias <> 0));
+end;
+
+procedure TInferCudaBackend.EnqueueLinears(x: TInferCuBuffer; aRows, aIn: PtrInt;
+  const aSides: array of TInferCuSide; aCount: PtrInt);
+var
+  i, j, n: PtrInt;
+  pw, pb, py: array[0..2] of TCuDevicePtr;
+  nout, dtype, hasBias: array[0..2] of cardinal;
+  rows, nin, gx, gy, cut1, cut2: cardinal;
+  blocks: Int64;
+  ph: TCuDevicePtr;
+  ops, own: PtrUInt;
+  side: boolean;
+begin
+  n := aCount;
+  if (n < 0) or (n > length(aSides)) then
+    n := length(aSides);
+  // the checks of EnqueueLinear and EnqueueLinearAt for every product, before
+  // any upload: no y over x, none over another y (side by side, the blocks
+  // of one product would race with those of the other)
+  for i := 0 to n - 1 do
+  begin
+    if not GpuLinear(aSides[i].W.DType, aIn) or (aRows < 1) or (aRows > 65535) or
+       (aSides[i].Out < 1) or (Int64(aSides[i].Out) > high(integer)) or
+       (Int64(aIn) > high(integer)) then
+      raise EInferCuda.CreateUtf8('%.EnqueueLinears: % rows of % % into %',
+        [self, aRows, aIn, INFER_DTYPE_NAME[aSides[i].W.DType], aSides[i].Out]);
+    CheckBuffers(x, aSides[i].Y, aRows, aIn, aSides[i].Out);
+    CheckOverlap(x.Ptr, aSides[i].Y.Ptr, aRows, aIn, aSides[i].Out);
+    for j := 0 to i - 1 do
+      if Overlaps(aSides[i].Y.Ptr, Int64(aRows) * aSides[i].Out * 4,
+           aSides[j].Y.Ptr, Int64(aRows) * aSides[j].Out * 4) then
+        raise EInferCuda.CreateUtf8('%.EnqueueLinears: y of product % overlaps ' +
+          'that of product %', [self, i, j]);
+  end;
+  // side by side: two or three products on the tensor cores whose blocks
+  // together fill the budget of split-K (MmaSplits would split none of them
+  // then, or only the smaller ones, Vulkan step 7) - and all reading the
+  // half floats of x; decided by the shapes before the weights are looked up
+  // (one row of a decode step never runs side by side)
+  side := fUseMmaSide and (n >= 2) and (n <= 3) and fFastLinear and fUseMma and
+    (aRows >= GEMM_ROWS) and (aIn and 31 = 0) and fUseMmaHalf and
+    (Int64(aRows) * aIn * 2 <= MMA_HALF_BYTES);
+  blocks := 0;
+  gy := (aRows + 127) shr 7;
+  if side then
+    for i := 0 to n - 1 do
+      if aSides[i].W.DType in MMA_TYPES then
+        inc(blocks, Int64((aSides[i].Out + 63) shr 6) * gy)
+      else
+        side := false;
+  side := side and ((fMmaSplitBlocks <= 0) or (blocks >= fMmaSplitBlocks));
+  if side then
+  begin
+    // the weights and biases from the cache (IsMma: their alignment too)
+    for i := 0 to n - 1 do
+    begin
+      pw[i] := Weight(aSides[i].W.Data, aSides[i].W.DType,
+        WeightBytes(aSides[i].W.DType, aIn, aSides[i].Out)).Ptr;
+      pb[i] := 0; // never read without a bias
+      if aSides[i].Bias <> nil then
+        pb[i] := Weight(aSides[i].Bias, idtF32, Int64(aSides[i].Out) * 4).Ptr;
+      py[i] := aSides[i].Y.Ptr;
+      nout[i] := aSides[i].Out;
+      dtype[i] := LINEAR_DTYPE[aSides[i].W.DType];
+      hasBias[i] := ord(aSides[i].Bias <> nil);
+      if not IsMma(aSides[i].W.DType, aIn, aRows, pw[i]) then
+        side := false;
+    end;
+    // no y over the weights or biases of the group: they all come from the
+    // cache, whose buffers CheckBuffers refused as y above
+  end;
+  own := 0;
+  ops := fCu.Ops;
+  if side then
+    side := MmaHalfInput(x.Ptr, aRows, aIn, ops, own);
+  if not side then
+  begin
+    for i := 0 to n - 1 do
+      EnqueueLinear(x, aRows, aIn, aSides[i].W, aSides[i].Out, aSides[i].Y,
+        aSides[i].Bias);
+    exit;
+  end;
+  // one launch: the tiles of features of product 0, then 1, then 2 - with
+  // two, cut2 is past the grid (product 2 never chosen: the fields of 1)
+  if n = 2 then
+  begin
+    pw[2] := pw[1];
+    pb[2] := pb[1];
+    py[2] := py[1];
+    nout[2] := nout[1];
+    dtype[2] := dtype[1];
+    hasBias[2] := hasBias[1];
+  end;
+  rows := aRows;
+  nin := aIn;
+  cut1 := (nout[0] + 63) shr 6;
+  cut2 := cut1 + (nout[1] + 63) shr 6;
+  gx := cut2;
+  if n = 3 then
+    inc(gx, (nout[2] + 63) shr 6);
+  ph := fMmaHalf.Ptr;
+  fCu.Enqueue(fGemmMmaG, [@ph, @rows, @nin,
+    @pw[0], @pb[0], @py[0], @nout[0], @dtype[0], @hasBias[0],
+    @pw[1], @pb[1], @py[1], @nout[1], @dtype[1], @hasBias[1],
+    @pw[2], @pb[2], @py[2], @nout[2], @dtype[2], @hasBias[2],
+    @cut1, @cut2], gx, GEMM_BLOCK, gy);
+  inc(fMmaLinears, n);
+  inc(fMmaSideLaunches);
+  MmaHalfKeep(x.Ptr, rows, nin, ops + own + 2);
 end;
 
 function TInferCudaBackend.GpuLinearIds(aType: TInferDType; aIn: PtrInt): boolean;
@@ -749,10 +987,26 @@ var
   nin, nout, dtype, xslot: cardinal;
 begin
   if not GpuLinearIds(aType, aIn) or (aSlots < 1) or (aSlots > 65535) or
-     (aOut < 1) or (Int64(aOut) > high(integer)) or (aStride <= 0) or
+     (aOut < 1) or (Int64(aOut) > high(integer)) or
+     (Int64(aIn) > high(integer)) or (aStride <= 0) or
      (aWeight = 0) or (aIds = 0) then
     raise EInferCuda.CreateUtf8('%.EnqueueLinearIds: % slots of % % into %',
       [self, aSlots, aIn, INFER_DTYPE_NAME[aType], aOut]);
+  // x of one row per slot or of one, y of one per slot: as CheckBuffers
+  // checks the others (and y never a buffer of the weight cache)
+  if aXPerSlot then
+    CheckBuffers(x, y, aSlots, aIn, aOut)
+  else
+  begin
+    CheckBuffers(x, y, 1, aIn, 0);
+    if y.Size < Int64(aSlots) * aOut * 4 then
+      raise EInferCuda.CreateUtf8('%.EnqueueLinearIds: % slots into % beyond y',
+        [self, aSlots, aOut]);
+  end;
+  // y over x: the blocks of a slot would read inputs others overwrite
+  if Overlaps(y.Ptr, Int64(aSlots) * aOut * 4, x.Ptr,
+     Int64(ord(aXPerSlot) * (aSlots - 1) + 1) * aIn * 4) then
+    raise EInferCuda.CreateUtf8('%.EnqueueLinearIds: y overlaps x', [self]);
   pw := aWeight;
   px := x.Ptr;
   pids := aIds;
@@ -782,7 +1036,7 @@ begin
   // rounded up to whole 32-bit words: linear8 and gemm8 read the weights as
   // words, the last one of a Q8_0 or Q6_K row (34 and 210 bytes per block)
   // reaches up to 2 bytes beyond the data (both sizes are even)
-  result := TInferCuBuffer.Create(fCu, (aBytes + 3) and not Int64(3));
+  result := TInferCuWeightBuffer.Create(fCu, (aBytes + 3) and not Int64(3));
   try
     result.Upload(0, aData, aBytes);
   except

@@ -98,6 +98,17 @@ type
     // on x converts in the graph; a capture before the scratch exists keeps
     // the floats; MmaK16 by compute capability
     procedure MmaHalfInputs;
+    /// backlog B31 P3 step 5: EnqueueLinears - three products of three weight
+    // types (two with a bias) side by side in one launch, enqueued and in a
+    // graph, and two of them: the bits of each alone unsplit, the third y
+    // untouched; below the split budget one after another, each split; on
+    // float activations one after another; two groups on one x converting it
+    // once; a y over another, an x or y too small and a buffer of the
+    // weight cache as y (also of EnqueueLinearIds) refused before anything
+    // is uploaded or enqueued, a
+    // y over the weights of EnqueueLinearAt in a buffer of the caller's
+    // before anything is enqueued
+    procedure LinearSideBySide;
     /// slice C3 (attention: C5): rmsnorm, addnorm, swiglu, qkrope and attention of
     // tools/cuda/ops.cu against the CPU reference's RmsNorm, Add, SwiGlu, Rope
     // and CausalAttention (a tolerance: float arithmetic, another order),
@@ -2607,6 +2618,341 @@ begin
   end;
 end;
 
+procedure TTestInferCuda.LinearSideBySide;
+const
+  // 3 tiles of rows x 4 + 2 + 3 tiles of features: 27 blocks side by side
+  ROWS = 300;
+  NIN = 256;
+  OUTS: array[0..2] of PtrInt = (200, 72, 130);
+  KINDS: array[0..2] of TInferDType = (idtQ8_0, idtQ4_K, idtQ6_K);
+var
+  gpu: TInferCudaBackend;
+  x, bias0, bias2, zero, mark, y, third: TSingleDynArray;
+  refs: array[0..2] of TSingleDynArray;
+  wq: array[0..5] of RawByteString;
+  xb, x16, yBig, bb, wb, raw, ids, x1, ys: TInferCuBuffer;
+  zeroIds: array[0..2] of integer;
+  biasB: TSingleDynArray;
+  yb: array[0..2] of TInferCuBuffer;
+  sides, bad: array[0..2] of TInferCuSide;
+  exec: TCuHandle;
+  i, run: PtrInt;
+  side, split, mma, conv: Int64;
+  ops: PtrUInt;
+  e: double;
+
+  procedure Clear;
+  var
+    j: PtrInt;
+  begin
+    for j := 0 to 2 do
+      yb[j].Upload(0, pointer(zero), ROWS * OUTS[j] * 4);
+  end;
+
+  function Same(j: PtrInt): boolean;
+  begin
+    SetLength(y, ROWS * OUTS[j]);
+    yb[j].Download(0, pointer(y), ROWS * OUTS[j] * 4);
+    result := SameBits(pointer(y), pointer(refs[j]), ROWS * OUTS[j]);
+  end;
+
+begin
+  if not HasDevice then
+    exit;
+  gpu := TInferCudaBackend.Create;
+  xb := nil;
+  x16 := nil;
+  yBig := nil;
+  raw := nil;
+  ids := nil;
+  x1 := nil;
+  ys := nil;
+  FillChar(yb, SizeOf(yb), 0);
+  exec := nil;
+  try
+    Fill(x, ROWS * NIN, 401, 2);
+    Fill(bias0, OUTS[0], 402, 3);
+    Fill(bias2, OUTS[2], 403, 3);
+    SetLength(zero, ROWS * OUTS[0]); // the widest y
+    wq[0] := RandomQ8(OUTS[0], NIN, 404);
+    wq[1] := RandomK(KINDS[1], OUTS[1], NIN, 405);
+    wq[2] := RandomK(KINDS[2], OUTS[2], NIN, 406);
+    wq[3] := RandomQ8(OUTS[0], NIN, 407);
+    wq[4] := RandomQ8(64, NIN, 409);
+    wq[5] := RandomQ8(1024, NIN, 410);
+    Fill(biasB, 1024, 411, 1);
+    gpu.GpuLock;
+    try
+      xb := TInferCuBuffer.Create(gpu.Cuda, ROWS * NIN * 4);
+      for i := 0 to 2 do
+        yb[i] := TInferCuBuffer.Create(gpu.Cuda, ROWS * OUTS[i] * 4);
+      xb.Upload(0, pointer(x), ROWS * NIN * 4);
+      sides[0] := InferCuSide(InferWeight(pointer(wq[0]), KINDS[0]), OUTS[0], yb[0],
+        pointer(bias0));
+      sides[1] := InferCuSide(InferWeight(pointer(wq[1]), KINDS[1]), OUTS[1], yb[1]);
+      sides[2] := InferCuSide(InferWeight(pointer(wq[2]), KINDS[2]), OUTS[2], yb[2],
+        pointer(bias2));
+      // the references: each product alone, unsplit (LinearMatchesReference
+      // checks those against the CPU)
+      gpu.MmaSplitBlocks := 0;
+      for i := 0 to 2 do
+      begin
+        gpu.EnqueueLinear(xb, ROWS, NIN, sides[i].W, OUTS[i], yb[i], sides[i].Bias);
+        gpu.Cuda.Synchronize;
+        SetLength(refs[i], ROWS * OUTS[i]);
+        yb[i].Download(0, pointer(refs[i]), ROWS * OUTS[i] * 4);
+      end;
+      // side by side: 27 blocks fill a budget of 27 - enqueued (run 0), then
+      // in a graph (the weights, biases and scratch made by run 0)
+      gpu.MmaSplitBlocks := 27;
+      side := gpu.MmaSideLaunches;
+      split := gpu.MmaSplitLinears;
+      mma := gpu.MmaLinears;
+      conv := gpu.MmaHalfConversions;
+      for run := 0 to 1 do
+      begin
+        Clear;
+        if run = 1 then
+          gpu.Cuda.CaptureBegin;
+        try
+          gpu.EnqueueLinears(xb, ROWS, NIN, sides);
+          if run = 1 then
+            gpu.Cuda.CaptureEnd(exec); // and launches it
+        except
+          if run = 1 then
+            gpu.Cuda.CaptureAbort;
+          raise;
+        end;
+        gpu.Cuda.Synchronize;
+        for i := 0 to 2 do
+          CheckUtf8(Same(i), 'side by side, run %: product % the bits of it alone',
+            [run, i]);
+      end;
+      // one launch each run, x converted once each (the uploads into y came
+      // in between), none split
+      CheckUtf8((gpu.MmaSideLaunches = side + 2) and (gpu.MmaLinears = mma + 6) and
+        (gpu.MmaSplitLinears = split) and (gpu.MmaHalfConversions = conv + 2),
+        'side by side: % launches, % products, % split, % conversions',
+        [gpu.MmaSideLaunches - side, gpu.MmaLinears - mma,
+         gpu.MmaSplitLinears - split, gpu.MmaHalfConversions - conv]);
+      // two of them: (4 + 2) x 3 = 18 blocks, y of the third untouched
+      gpu.MmaSplitBlocks := 18;
+      Clear;
+      Fill(mark, ROWS * OUTS[2], 408, 1);
+      yb[2].Upload(0, pointer(mark), ROWS * OUTS[2] * 4);
+      side := gpu.MmaSideLaunches;
+      gpu.EnqueueLinears(xb, ROWS, NIN, sides, 2);
+      gpu.Cuda.Synchronize;
+      SetLength(third, ROWS * OUTS[2]);
+      yb[2].Download(0, pointer(third), ROWS * OUTS[2] * 4);
+      CheckUtf8((gpu.MmaSideLaunches = side + 1) and Same(0) and Same(1) and
+        SameBits(pointer(third), pointer(mark), ROWS * OUTS[2]),
+        'two side by side: % launches, the third y untouched',
+        [gpu.MmaSideLaunches - side]);
+      // below the budget (27 of 28): one after another, each split on its
+      // own 12, 6 and 9 blocks (ranges of 32 inputs and more: 2, 4 and 3 of
+      // them) - the sums in another order
+      gpu.MmaSplitBlocks := 28;
+      gpu.MmaSplitMinK := 32;
+      Clear;
+      side := gpu.MmaSideLaunches;
+      split := gpu.MmaSplitLinears;
+      gpu.EnqueueLinears(xb, ROWS, NIN, sides);
+      gpu.Cuda.Synchronize;
+      e := 0;
+      for i := 0 to 2 do
+      begin
+        SetLength(y, ROWS * OUTS[i]);
+        yb[i].Download(0, pointer(y), ROWS * OUTS[i] * 4);
+        if RelError(pointer(y), pointer(refs[i]), ROWS * OUTS[i]) > e then
+          e := RelError(pointer(y), pointer(refs[i]), ROWS * OUTS[i]);
+      end;
+      CheckUtf8((gpu.MmaSideLaunches = side) and (gpu.MmaSplitLinears = split + 3) and
+        (e <= 1e-5), 'below the budget: % launches side by side, % split, ' +
+        'relative error %', [gpu.MmaSideLaunches - side,
+        gpu.MmaSplitLinears - split, e]);
+      gpu.MmaSplitMinK := 256;
+      // on float activations: one after another, the same bits
+      gpu.MmaSplitBlocks := 27;
+      gpu.UseMmaHalf := false;
+      try
+        Clear;
+        side := gpu.MmaSideLaunches;
+        gpu.EnqueueLinears(xb, ROWS, NIN, sides);
+        gpu.Cuda.Synchronize;
+        CheckUtf8((gpu.MmaSideLaunches = side) and Same(0) and Same(1) and Same(2),
+          'float activations: % launches side by side, the bits of each alone',
+          [gpu.MmaSideLaunches - side]);
+      finally
+        gpu.UseMmaHalf := true;
+      end;
+      // two groups one after another on the same x (18 and 27 blocks of a
+      // budget of 18): converted once
+      gpu.MmaSplitBlocks := 18;
+      Clear;
+      side := gpu.MmaSideLaunches;
+      conv := gpu.MmaHalfConversions;
+      gpu.EnqueueLinears(xb, ROWS, NIN, sides, 2);
+      gpu.EnqueueLinears(xb, ROWS, NIN, sides);
+      gpu.Cuda.Synchronize;
+      CheckUtf8((gpu.MmaSideLaunches = side + 2) and
+        (gpu.MmaHalfConversions = conv + 1) and Same(0) and Same(1) and Same(2),
+        'two groups on one x: % launches, % conversions',
+        [gpu.MmaSideLaunches - side, gpu.MmaHalfConversions - conv]);
+      // a y over another refused before anything is uploaded (wq[3] not on
+      // the device yet) or enqueued - both large enough for their product
+      bad[0] := sides[0];
+      bad[1] := InferCuSide(InferWeight(pointer(wq[3]), KINDS[0]), OUTS[0], yb[0]);
+      mma := gpu.MmaLinears;
+      ops := gpu.Cuda.Ops;
+      try
+        gpu.EnqueueLinears(xb, ROWS, NIN, bad, 2);
+        Check(false, 'y over another y refused');
+      except
+        on EInferCuda do
+          Check((gpu.MmaLinears = mma) and (gpu.Cuda.Ops = ops),
+            'y over another y refused');
+      end;
+      // x or a y smaller than its product refused before anything is
+      // uploaded (wq[3] not on the device yet) or enqueued: one product, the
+      // second of a group, x
+      ops := gpu.Cuda.Ops;
+      try
+        gpu.EnqueueLinear(xb, ROWS, NIN, InferWeight(pointer(wq[3]), KINDS[0]),
+          OUTS[0], yb[1]);
+        Check(false, 'a small y refused');
+      except
+        on EInferCuda do
+          Check(gpu.Cuda.Ops = ops, 'a small y refused');
+      end;
+      bad[0] := sides[1];
+      bad[1] := InferCuSide(InferWeight(pointer(wq[3]), KINDS[0]), OUTS[0], yb[2]);
+      try
+        gpu.EnqueueLinears(xb, ROWS, NIN, bad, 2);
+        Check(false, 'a small second y refused');
+      except
+        on EInferCuda do
+          Check(gpu.Cuda.Ops = ops, 'a small second y refused');
+      end;
+      try
+        gpu.EnqueueLinears(yb[1], ROWS, NIN, sides, 1);
+        Check(false, 'a small x refused');
+      except
+        on EInferCuda do
+          Check(gpu.Cuda.Ops = ops, 'a small x refused');
+      end;
+      // a buffer of the weight cache as y refused before anything is
+      // uploaded (wq[4] and wq[5] not on the device yet) or enqueued: the
+      // bias of the other product of a group (16 rows x 64 floats, the 1024
+      // floats of the bias), the weights of a single product
+      x16 := TInferCuBuffer.Create(gpu.Cuda, 16 * NIN * 4);
+      yBig := TInferCuBuffer.Create(gpu.Cuda, 16 * 1024 * 4);
+      x16.Upload(0, pointer(x), 16 * NIN * 4);
+      bb := gpu.DeviceWeight(pointer(biasB), idtF32, 1024 * 4);
+      bad[0] := InferCuSide(InferWeight(pointer(wq[4]), idtQ8_0), 64, bb);
+      bad[1] := InferCuSide(InferWeight(pointer(wq[5]), idtQ8_0), 1024, yBig,
+        pointer(biasB));
+      gpu.MmaSplitBlocks := 0;
+      ops := gpu.Cuda.Ops;
+      try
+        gpu.EnqueueLinears(x16, 16, NIN, bad, 2);
+        Check(false, 'a bias of the cache as y refused');
+      except
+        on EInferCuda do
+          Check(gpu.Cuda.Ops = ops, 'a bias of the cache as y refused');
+      end;
+      wb := gpu.DeviceWeight(pointer(wq[4]), idtQ8_0, length(wq[4]));
+      ops := gpu.Cuda.Ops;
+      try
+        gpu.EnqueueLinear(x16, 16, NIN, InferWeight(pointer(wq[4]), idtQ8_0), 64, wb);
+        Check(false, 'its weights of the cache as y refused');
+      except
+        on EInferCuda do
+          Check(gpu.Cuda.Ops = ops, 'its weights of the cache as y refused');
+      end;
+      // the same through EnqueueLinearIds: one slot of expert 0 (wq[4])
+      // into the buffer of its weights
+      ids := TInferCuBuffer.Create(gpu.Cuda, SizeOf(zeroIds));
+      FillChar(zeroIds, SizeOf(zeroIds), 0);
+      ids.Upload(0, @zeroIds, SizeOf(zeroIds));
+      ops := gpu.Cuda.Ops;
+      try
+        gpu.EnqueueLinearIds(x16, NIN, idtQ8_0, wb.Ptr, length(wq[4]), 64, ids.Ptr,
+          1, false, wb);
+        Check(false, 'its weights of the cache as y of linear8ids refused');
+      except
+        on EInferCuda do
+          Check(gpu.Cuda.Ops = ops,
+            'its weights of the cache as y of linear8ids refused');
+      end;
+      // its sizes for both layouts of x: one row shared by three slots is
+      // enough, as three rows of x one per slot, and y needs three rows
+      x1 := TInferCuBuffer.Create(gpu.Cuda, NIN * 4);
+      x1.Upload(0, pointer(x), NIN * 4);
+      ops := gpu.Cuda.Ops;
+      gpu.EnqueueLinearIds(x1, NIN, idtQ8_0, wb.Ptr, length(wq[4]), 64, ids.Ptr,
+        3, false, yBig);
+      gpu.Cuda.Synchronize;
+      Check(gpu.Cuda.Ops <> ops, 'one row of x for three slots of linear8ids');
+      ops := gpu.Cuda.Ops;
+      try
+        gpu.EnqueueLinearIds(x1, NIN, idtQ8_0, wb.Ptr, length(wq[4]), 64, ids.Ptr,
+          2, true, yBig);
+        Check(false, 'one row of x for two slots of their own refused');
+      except
+        on EInferCuda do
+          Check(gpu.Cuda.Ops = ops, 'one row of x for two slots of their own refused');
+      end;
+      ys := TInferCuBuffer.Create(gpu.Cuda, 3 * 64 * 4 - 4);
+      ops := gpu.Cuda.Ops;
+      try
+        gpu.EnqueueLinearIds(x1, NIN, idtQ8_0, wb.Ptr, length(wq[4]), 64, ids.Ptr,
+          3, false, ys);
+        Check(false, 'y short of three slots of linear8ids refused');
+      except
+        on EInferCuda do
+          Check(gpu.Cuda.Ops = ops, 'y short of three slots of linear8ids refused');
+      end;
+      try
+        gpu.EnqueueLinearIds(yBig, NIN, idtQ8_0, wb.Ptr, length(wq[4]), 64, ids.Ptr,
+          3, false, yBig);
+        Check(false, 'y over x of linear8ids refused');
+      except
+        on EInferCuda do
+          Check(gpu.Cuda.Ops = ops, 'y over x of linear8ids refused');
+      end;
+      // the weights in a buffer of the caller's (EnqueueLinearAt) that is
+      // also y: refused before anything is enqueued (RunLinear)
+      raw := TInferCuBuffer.Create(gpu.Cuda, length(wq[4]));
+      raw.Upload(0, pointer(wq[4]), length(wq[4]));
+      mma := gpu.MmaLinears;
+      ops := gpu.Cuda.Ops;
+      try
+        gpu.EnqueueLinearAt(x16, 16, NIN, idtQ8_0, raw.Ptr, 64, raw);
+        Check(false, 'y over its weights refused');
+      except
+        on EInferCuda do
+          Check((gpu.MmaLinears = mma) and (gpu.Cuda.Ops = ops),
+            'y over its weights refused');
+      end;
+    finally
+      gpu.Cuda.GraphFree(exec);
+      ys.Free;
+      x1.Free;
+      ids.Free;
+      raw.Free;
+      yBig.Free;
+      x16.Free;
+      for i := 0 to 2 do
+        yb[i].Free;
+      xb.Free;
+      gpu.GpuUnLock;
+    end;
+  finally
+    gpu.Free;
+  end;
+end;
+
 procedure TTestInferCuda.TinyQwen3MatchesCpu;
 const
   PROMPT = 300; // more than one chunk of the device forward pass (256)
@@ -2631,8 +2977,10 @@ var
   out1, out2: TIntegerDynArray;
   c3: TQwen3CuContext;
   l3: TSingleDynArray;
-  chunk: PtrInt;
+  chunk, j, budget: PtrInt;
   runs, before: Int64;
+  l4: TSingleDynArray;
+  sideRuns: array[0..1] of Int64;
 begin
   if not HasDevice then
     exit;
@@ -2699,6 +3047,40 @@ begin
       else
         CheckUtf8(e <= TOL[vk.KvF16] / 10, 'one chunk of % rows as two: ' +
           'relative error %', [PROMPT, e]);
+      // the projections side by side (Q, K and V; gate and up:
+      // EnqueueLinears) against each alone (UseMmaSide false, j = 0), both
+      // unsplit: the same bits
+      if odd(k) and gpu.UseMma then
+      begin
+        SetLength(l4, PROMPT * v);
+        budget := gpu.MmaSplitBlocks;
+        gpu.MmaSplitBlocks := 0;
+        try
+          for j := 0 to 1 do
+          begin
+            gpu.UseMmaSide := j = 1;
+            before := gpu.MmaSideLaunches;
+            c3 := vk.NewContext;
+            try
+              if j = 0 then
+                vk.Forward(c3, pointer(ids), PROMPT, pointer(l3), true)
+              else
+                vk.Forward(c3, pointer(ids), PROMPT, pointer(l4), true);
+            finally
+              c3.Free;
+            end;
+            sideRuns[j] := gpu.MmaSideLaunches - before;
+          end;
+        finally
+          gpu.MmaSplitBlocks := budget;
+          gpu.UseMmaSide := true;
+        end;
+        // two chunks (256 and 44 rows) of two launches per layer
+        CheckUtf8((sideRuns[0] = 0) and (sideRuns[1] = 4 * model.Config.Layers) and
+          SameBits(pointer(l3), pointer(l4), PROMPT * v),
+          'side by side: % and % launches, the same logits',
+          [sideRuns[0], sideRuns[1]]);
+      end;
       Check(c2.KvF16 = vk.KvF16, 'the cache format of KvF16');
       if k and 1 = 0 then
       begin
@@ -5411,6 +5793,9 @@ var
   quant: boolean;
   qcos: double;
   before: Int64;
+  sideL: array[0..1] of TSingleDynArray;
+  sideN: array[0..1] of Int64;
+  j, budget, groups: PtrInt;
 begin
   if not HasDevice then
     exit;
@@ -5510,6 +5895,46 @@ begin
           AddConsole(FormatString('Qwen3.5 % prompt: %', [k, InferCompareText(cmp)]));
           CheckUtf8((cmp.NonFinite = 0) and (cmp.Cosine >= qcos),
             'Qwen3.5 % prompt logits: %', [k, InferCompareText(cmp)]);
+          // the projections side by side (the gated query twice as wide, K
+          // and V; gate and up) against each alone, both unsplit: the same
+          // bits
+          if k = 2 then
+          begin
+            budget := gpu.MmaSplitBlocks;
+            gpu.MmaSplitBlocks := 0;
+            try
+              for j := 0 to 1 do
+              begin
+                gpu.UseMmaSide := j = 1;
+                SetLength(sideL[j], PROMPT * v);
+                before := gpu.MmaSideLaunches;
+                c3 := dev.NewContext;
+                try
+                  dev.Forward(c3, pointer(ids), PROMPT, pointer(sideL[j]), true);
+                finally
+                  FreeAndNil(c3);
+                end;
+                sideN[j] := gpu.MmaSideLaunches - before;
+              end;
+            finally
+              gpu.MmaSplitBlocks := budget;
+              gpu.UseMmaSide := true;
+            end;
+            // per chunk (two) one launch for Q, K and V of each attention
+            // layer and one for gate and up of each dense block
+            groups := 0;
+            for i := 0 to model.Config.Layers - 1 do
+            begin
+              if model.Config.Spec[i].Mixer = dmAttention then
+                inc(groups);
+              if model.Config.Spec[i].Ffn in [dfDense, dfDenseMoe] then
+                inc(groups);
+            end;
+            CheckUtf8((sideN[0] = 0) and (sideN[1] = 2 * groups) and (groups > 1) and
+              SameBits(pointer(sideL[0]), pointer(sideL[1]), PROMPT * v),
+              'Qwen3.5 % side by side: % and % launches of %, the same logits',
+              [k, sideN[0], sideN[1], 2 * groups]);
+          end;
         end
         else
         begin
