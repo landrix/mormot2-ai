@@ -1,6 +1,6 @@
 # Native speech recognition (ASR) — plan
 
-Status: 2026-12-07, branch `feat/asr`. Plan reviewed by Codex (findings worked in below).
+Status: 2026-12-16. Plan reviewed by Codex (findings worked in below).
 A1 done in code (`mormot.ai.infer.audio`: WAV, gain, resampler, both log-mel front ends,
 checked against `asr-frontend`, `asr-audio` and the speech clips of `asr-qwen3`). A2 done:
 the Qwen3-ASR-0.6B decoder, fed with the reference's prompt and projector rows, gives
@@ -10,7 +10,10 @@ reference's tokens on both clips. A4 done (`mormot.ai.asr`, `mormot.ai.asr.nativ
 `mormot.ai.infer.asr.qwen3`, demo `demos/asr/transcribe`): prompt and text handling checked
 against `asr-qwen3-text`, `TranscribeWav` gives the processor's parsed text on all four
 cases, long audio is cut at quiet moments by our rule, the input gain is bit for bit that
-of the `qwen-asr` package (`asr-qwen-asr`). Next: A5 (GPU), A6 (1.7B).
+of the `qwen-asr` package (`asr-qwen-asr`). A5 step 1 done (2026-12-16, branch
+`feat/asr-a5`): the decoder runs on Vulkan or CUDA (`TNativeAsrQwen3.Device`) with the
+same texts as on the CPU, and in Q8_0 on the CPU; the encoder stays on the CPU. Next: A6
+(1.7B); a GPU encoder only if measurements ask for it (see A5).
 The speech clips of A0 are the author's own recordings under CC0 1.0 (NOTICE).
 
 ## Goal
@@ -144,7 +147,7 @@ shows them (the research notes on them are kept locally).
 | safetensors parser F32/BF16/F16, Q8_0 on load for decoder matrices | yes | encoder weights: a shape-checked conversion path incl. F16 from safetensors (Parakeet Ultra mixes F16 and F32) |
 | BPE tokenizer (`tokenizer.json`) | yes; added tokens are deliberately not matched by `Encode` | the prompt is assembled from structural ids (`TokenId`) + encoded text; `<asr_text>`/`<non_speech>` kept when decoding |
 | Qwen3 decoder CPU/Vulkan/CUDA, `CreateStack`, `ForwardEmbeds` | yes: single-head `CreateStack` with config path `text_config`, prefix `model.language_model.`, embedding and head both `embed_tokens.weight` (tied) | — |
-| LayerNorm, GELU (erf), bidirectional attention (XLM-R) | yes; on the generic Vulkan/CUDA backends only `Linear` is offloaded | windows: one attention call per 104-token window, no mask kernel; device kernels budgeted in A5 |
+| LayerNorm, GELU (erf), bidirectional attention (XLM-R) | yes; on the generic Vulkan/CUDA backends only `Linear` is offloaded | windows: one attention call per 104-token window, no mask kernel; the encoder stays on the CPU (A5), device kernels only if needed |
 | WAV reader, resampler, DFT, mel filterbank, log-mel variants | yes (A1, `mormot.ai.infer.audio`) | — |
 | Conv2d 3×3 s2 (im2col + matmul), depthwise Conv1d/Conv2d, GLU, BatchNorm fold | no | A3, B2 |
 | Relative-position attention + rel_shift | no | B2 |
@@ -159,7 +162,10 @@ the existing worker pool, scratch per call).
 
 Platforms: Delphi 7 / Win32 builds everything and runs the small fixtures; real
 checkpoints run on 64-bit only: the weights widened to floats (about 3.1 GB for the
-0.6B model, whose BF16 file has 1.56 GB) do not fit a 32-bit address space.
+0.6B model, whose BF16 file has 1.56 GB) do not fit a 32-bit address space. The decoder
+runs on Vulkan and CUDA through the existing
+`TQwen3Vulkan` / `TQwen3Cuda` devices; front end and encoder run on the CPU everywhere. Checked with the real model on Windows
+(Vulkan, CUDA) and macOS (Vulkan via MoltenVK).
 
 ## Public API (A4)
 
@@ -282,8 +288,33 @@ this file, backlog, UPSTREAM_BASE/NOTICE with pinned revisions) before the commi
   without it), overflow bounds in the
   text helpers, `AsrSplit` refuses windows that are no multiple of 5 or do not fit its
   search range.
-- **A5 GPU encoder**: measure CPU first; the encoder is ~13 tokens/s of audio, so it may
-  stay on CPU for dictation. If needed: Vulkan and CUDA via the XLM-R kernels + conv.
+- **A5 GPU** — step 1 done (2026-12-16): the decoder on the GPU, the encoder measured.
+  `TNativeAsrQwen3.Device` takes a `TQwen3Vulkan` or `TQwen3Cuda` of `Decoder` (owned,
+  swapped under the transcription lock, a device of another model refused); the demo
+  takes `--vulkan` / `--cuda`. A new constructor argument loads the decoder weights in
+  Q8_0 (`--q8`): a quarter of the memory of F32, tokens may differ from the reference.
+  Checks (`Qwen3AsrTranscribeDevice`, `Qwen3AsrTranscribeQ8`): on Vulkan, CUDA and back
+  on the CPU every case gives the parsed text and token count of the reference, the
+  device is the decoder's and its operation counter moves; Q8_0 within one word error
+  per case (measured: none).
+
+  Decode time of `de_long` (17.75 s of audio, 77 tokens, forced German; the time
+  includes the prefill of the ~250-row prompt):
+
+  | Machine, compiler | CPU F32 | CPU Q8_0 | Vulkan | CUDA | encoder (CPU) |
+  |---|---|---|---|---|---|
+  | i9-14900K + RTX 5090, Delphi 13 | 5.94 s | 3.18 s | 0.48 s | 0.33 s | 1.06 s |
+  | same machine, FPC 3.2.2 Win64 | 7.81 s | — | 0.37 s | 0.28 s | — |
+  | M5 Pro, FPC 3.2.4 | 1.69 s | 0.82 s | 0.89 s (MoltenVK) | — | 0.64 s |
+
+  Findings: with the decoder on the GPU the encoder is the larger part on the RTX
+  machine, but at 1.06 s for 17.75 s of audio it is still far below real time, so it
+  stays on the CPU for now. The slow decoding with Delphi 13 seen in A4 was the
+  machine, not the compiler: on the same i9, FPC decodes slower than Delphi 13; the
+  CPU path reads about 2.4 GB of F32 weights per token, and Q8_0 nearly halves the
+  time. On the M5 Pro the CPU in Q8_0 is as fast as Vulkan.
+  Still open (step 2, only if needed): the encoder on Vulkan and CUDA via the XLM-R
+  kernels + conv.
 - **A6 1.7B**: same code, oracle on RTX/Mac (not the laptop WSL), Q8_0/Q4 weights, speed
   measurement. Optional: GGUF (`ggml-org/Qwen3-ASR-*-GGUF` with `mmproj`).
 

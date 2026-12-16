@@ -34,7 +34,7 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 
 Lokal transkribieren mit der eigenen Engine. Plan, Fakten und Scheiben:
 [`native-asr.md`](native-asr.md) (Recherche mit Fable, Plan von Codex geprüft). Arbeit im
-Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr`.
+Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-a5` (A0-A4 seit 2026-12-07 in main).
 
 - **Phase A, Qwen3-ASR** (0.6B, dann 1.7B; Apache-2.0): Audio-Encoder + Qwen3-Decoder über
   `CreateStack`/`ForwardEmbeds`. Scheiben A0 Testaudio, A1 Audio-Vorstufe, A2 Decoder mit
@@ -58,8 +58,14 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr`.
   F32: 32-44 Token/s, Echtzeitfaktor 0,14-0,17.
   Delphi 13 mit echtem Modell auf der RTX grün (gleiche Texte, 12-14 Token/s), Delphi 7
   ohne Modelltests grün.
-- **Nächster Schritt:** A5 (GPU), A6 (1.7B); dabei prüfen, warum Delphi 13 beim Dekodieren
-  deutlich langsamer ist als FPC. Orakel auf dem Mac
+  A5 Schritt 1 fertig (2026-12-16): Decoder auf Vulkan/CUDA (`TNativeAsrQwen3.Device`,
+  Demo `--vulkan`/`--cuda`), Texte gleich der CPU; Decoder-Gewichte wahlweise Q8_0 (`--q8`).
+  `de_long` dekodiert auf der RTX in 0,33 s (CUDA) statt 5,94 s (CPU F32); der Encoder
+  bleibt auf der CPU (1,06 s für 17,75 s Audio). Das langsame Dekodieren unter Delphi 13
+  lag an der Maschine, nicht am Compiler: FPC ist auf demselben i9 langsamer. Messwerte:
+  `native-asr.md`, A5.
+- **Nächster Schritt:** A6 (1.7B); GPU-Encoder (A5 Schritt 2) nur, wenn Messungen es
+  verlangen. Orakel auf dem Mac
   (`~/remote-toolchains/asr/venv`, Pakete wie `tools/infer-ref/requirements.txt`;
   `qwen-asr` 0.0.6 getrennt in `~/remote-toolchains/asr/venv-qwenasr`,
   `tools/infer-ref/requirements-qwen-asr.txt`). Pegel bitgleich mit `qwen-asr`

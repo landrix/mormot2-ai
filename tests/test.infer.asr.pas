@@ -26,8 +26,16 @@ uses
   mormot.core.test,
   mormot.crypt.secure,
   mormot.ai.infer.tensor,
+  mormot.ai.infer.backend,
+  mormot.ai.infer.backend.cpu,
+  mormot.ai.infer.backend.vulkan,
+  mormot.ai.infer.backend.cuda,
+  mormot.ai.infer.vulkan,
+  mormot.ai.infer.cuda,
   mormot.ai.infer.decoder,
   mormot.ai.infer.model.qwen3,
+  mormot.ai.infer.model.qwen3.vulkan,
+  mormot.ai.infer.model.qwen3.cuda,
   mormot.ai.infer.model.qwen3asr,
   mormot.ai.infer.sampler,
   mormot.ai.infer.audio,
@@ -73,6 +81,9 @@ type
     function CheckCase(aModel: TQwen3Model; aCase: PDocVariantData;
       aRows: PSingleArray; aCount: PtrInt; const aLabel: RawUtf8;
       aLogits: boolean; aAtol: double): boolean;
+    /// every case of the reference through aAsr: the processor's parsed text
+    // and the greedy tokens without the stop token
+    procedure CheckCases(aAsr: TNativeAsrQwen3; const aWhere: RawUtf8);
   public
     destructor Destroy; override;
   published
@@ -93,6 +104,12 @@ type
     /// slice A4: IAsrTranscriber (TNativeAsrQwen3) on the WAV files: the text
     // the processor parsed, and the long clip in pieces
     procedure Qwen3AsrTranscribe;
+    /// slice A5: the decoder on a GPU (Vulkan and CUDA where present) gives
+    // the same texts; devices replaced and refused
+    procedure Qwen3AsrTranscribeDevice;
+    /// slice A5: the decoder's matrices in Q8_0 on the CPU - the texts within
+    // one word of the processor's
+    procedure Qwen3AsrTranscribeQ8;
   end;
 
   /// the engine-independent rules of mormot.ai.asr (our own: no reference)
@@ -1177,6 +1194,172 @@ begin
     prev := copy(cur);
   end;
   result := prev[length(b)];
+end;
+
+procedure TTestInferAsr.CheckCases(aAsr: TNativeAsrQwen3; const aWhere: RawUtf8);
+var
+  cases, c: PDocVariantData;
+  opt: TAsrOptions;
+  res: TAsrResult;
+  i: PtrInt;
+begin
+  cases := fRef.Manifest^.A['cases'];
+  for i := 0 to cases^.Count - 1 do
+  begin
+    c := _Safe(cases^.Values[i]);
+    AsrOptionsInit(opt);
+    if not VarIsEmptyOrNull(c^.Value['language']) then
+      opt.Language := 'de';
+    aAsr.TranscribeWav(StringFromFile(ClipFolder + Utf8ToString(c^.U['clip'])),
+      opt, res);
+    CheckUtf8((length(res.Pieces) = 1) and res.Pieces[0].Complete and
+      (res.Text = c^.O['parsed']^.U['transcription']) and
+      (res.Language = 'German') and (res.Tokens = c^.I['greedy_tokens'] - 1),
+      '% %: "%" in % (% tokens)', [aWhere, c^.U['name'], res.Text, res.Language,
+      res.Tokens]);
+    AddConsole('% %: % tokens, decode % s', [aWhere, c^.U['name'], res.Tokens,
+      FormatFloat('0.000', res.DecodeSeconds)]);
+  end;
+end;
+
+procedure TTestInferAsr.Qwen3AsrTranscribeDevice;
+var
+  dir, tiny: TFileName;
+  native: TNativeAsrQwen3;
+  asr: IAsrTranscriber;
+  vk: TInferVulkanBackend;
+  cu: TInferCudaBackend;
+  cpu: TInferCpuBackend;
+  other: TQwen3Model;
+  dev: TDecoderDevice;
+  refused: boolean;
+  ran: integer;
+  vkops: Int64;
+  cuops: PtrUInt;
+begin
+  dir := ModelFolder('Qwen3-ASR on a GPU');
+  if dir = '' then
+    exit;
+  vk := nil;
+  cu := nil;
+  ran := 0;
+  try
+    native := TNativeAsrQwen3.Create(dir);
+    asr := native; // reference counted from here
+    if TInferVulkan.Available then
+    begin
+      vk := TInferVulkanBackend.Create;
+      // a device of another model is refused and not taken over
+      tiny := FindInferRefDir('tiny-qwen3');
+      if CheckUtf8(tiny <> '', 'tiny-qwen3 found', []) then
+      begin
+        cpu := TInferCpuBackend.Create;
+        other := nil;
+        dev := nil;
+        try
+          other := TQwen3Model.Create(tiny, cpu);
+          dev := TQwen3Vulkan.Create(other, vk);
+          refused := false;
+          try
+            native.Device := dev;
+          except
+            on EAsrError do
+              refused := true;
+          end;
+          Check(refused and (native.Device = nil), 'device of another model');
+        finally
+          if (dev <> nil) and (native.Device = dev) then
+            native.Device := nil // taken over by mistake: freed there
+          else
+            dev.Free;
+          other.Free;
+          cpu.Free;
+        end;
+      end;
+      native.Device := TQwen3Vulkan.Create(native.Decoder, vk);
+      // the decoder really computes on the device, not on the CPU
+      Check((native.Device is TQwen3Vulkan) and
+        (native.Decoder.Device = native.Device), 'decoder on Vulkan');
+      vkops := vk.Vulkan.BatchOps;
+      CheckCases(native, 'Vulkan');
+      Check(vk.Vulkan.BatchOps > vkops, 'Vulkan computed');
+      inc(ran);
+    end
+    else
+    begin
+      CheckUtf8(GetEnvironmentVariable('LAI_REQUIRE_VULKAN') <> '1',
+        'LAI_REQUIRE_VULKAN=1 but no Vulkan device', []);
+      AddConsole('SKIP Qwen3-ASR on Vulkan: no device');
+    end;
+    if TInferCuda.Available then
+    begin
+      cu := TInferCudaBackend.Create;
+      // replaces (and frees) a Vulkan device
+      native.Device := TQwen3Cuda.Create(native.Decoder, cu);
+      Check((native.Device is TQwen3Cuda) and
+        (native.Decoder.Device = native.Device), 'decoder on CUDA');
+      cuops := cu.Cuda.Ops;
+      CheckCases(native, 'CUDA');
+      Check(cu.Cuda.Ops <> cuops, 'CUDA computed');
+      inc(ran);
+    end
+    else
+    begin
+      CheckUtf8(GetEnvironmentVariable('LAI_REQUIRE_CUDA') <> '1',
+        'LAI_REQUIRE_CUDA=1 but no CUDA device', []);
+      AddConsole('SKIP Qwen3-ASR on CUDA: no device');
+    end;
+    if ran > 0 then
+    begin
+      // back on the CPU: the same texts again
+      native.Device := nil;
+      Check(native.Decoder.Device = nil, 'decoder back on the CPU');
+      CheckCases(native, 'CPU');
+    end;
+  finally
+    asr := nil; // the transcriber and its device before their backends
+    cu.Free;
+    vk.Free;
+  end;
+end;
+
+procedure TTestInferAsr.Qwen3AsrTranscribeQ8;
+var
+  dir: TFileName;
+  asr: TNativeAsrQwen3;
+  cases, c: PDocVariantData;
+  opt: TAsrOptions;
+  res: TAsrResult;
+  i, errors: PtrInt;
+  want: RawUtf8;
+begin
+  dir := ModelFolder('Qwen3-ASR in Q8_0');
+  if dir = '' then
+    exit;
+  asr := TNativeAsrQwen3.Create(dir, '', 0, idtQ8_0);
+  try
+    Check(asr.Decoder.Weights = idtQ8_0, 'decoder in Q8_0');
+    cases := fRef.Manifest^.A['cases'];
+    for i := 0 to cases^.Count - 1 do
+    begin
+      c := _Safe(cases^.Values[i]);
+      AsrOptionsInit(opt);
+      if not VarIsEmptyOrNull(c^.Value['language']) then
+        opt.Language := 'de';
+      asr.TranscribeWav(StringFromFile(ClipFolder + Utf8ToString(c^.U['clip'])),
+        opt, res);
+      want := c^.O['parsed']^.U['transcription'];
+      errors := WordErrors(res.Text, want);
+      CheckUtf8((length(res.Pieces) = 1) and res.Pieces[0].Complete and
+        (res.Language = 'German') and (errors <= 1),
+        'Q8_0 %: "%" (% word errors against the processor)', [c^.U['name'],
+        res.Text, errors]);
+      AddConsole('Q8_0 %: % tokens, decode % s, % word errors', [c^.U['name'],
+        res.Tokens, FormatFloat('0.000', res.DecodeSeconds), errors]);
+    end;
+  finally
+    asr.Free;
+  end;
 end;
 
 procedure TTestInferAsr.Qwen3AsrTranscribe;

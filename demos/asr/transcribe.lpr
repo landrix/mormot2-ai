@@ -2,7 +2,12 @@
 // - runs Qwen3-ASR on the native engine through IAsrTranscriber
 //   (TNativeAsrQwen3): no foreign library, no network
 //
-//   usage: transcribe <model folder> <file.wav> [language] [context] [piece seconds]
+//   usage: transcribe [--vulkan | --cuda] [--q8] <model folder> <file.wav>
+//          [language] [context] [piece seconds]
+//   - --vulkan, --cuda: the decoder on the GPU (front end and encoder on the
+//     CPU); without either everything runs on the CPU
+//   - --q8: the decoder's matrices in Q8_0 (a quarter of the memory, faster
+//     decoding on most CPUs; the text may differ a little)
 //   - model folder: the Hugging Face checkpoint Qwen/Qwen3-ASR-0.6B-hf
 //     (config.json, model.safetensors, tokenizer.json, tokenizer_config.json)
 //   - language: a code or name ('de', 'German'); '' or 'auto' lets the model
@@ -10,6 +15,7 @@
 //   - context: words and names to expect, given to the model as its context
 //   - piece seconds: the longest piece of long audio (default 30)
 //   e.g.   transcribe vendor/models/Qwen3-ASR-0.6B-hf tests/data/asr/de_long.wav de
+//          transcribe --cuda vendor/models/Qwen3-ASR-0.6B-hf tests/data/asr/de_long.wav
 program transcribe;
 
 {$I mormot.defines.inc}
@@ -26,6 +32,12 @@ uses
   mormot.core.unicode,
   mormot.core.text,
   mormot.core.perf,
+  mormot.ai.infer.tensor,
+  mormot.ai.infer.backend,
+  mormot.ai.infer.backend.vulkan,
+  mormot.ai.infer.backend.cuda,
+  mormot.ai.infer.model.qwen3.vulkan,
+  mormot.ai.infer.model.qwen3.cuda,
   mormot.ai.asr,
   mormot.ai.asr.native;
 
@@ -35,9 +47,42 @@ begin
   result := StringToUtf8(FormatFloat('0.00', aValue));
 end;
 
+var
+  // the arguments after the leading options
+  Args: array of string;
+  Device: RawUtf8;
+  Weights: TInferDType = idtF32;
+  BadOption: RawUtf8;
+
+// the leading options taken out of the arguments
+procedure ReadArgs;
+var
+  i, first: integer;
+  opt: RawUtf8;
+begin
+  first := 1;
+  while (first <= ParamCount) and (copy(ParamStr(first), 1, 2) = '--') do
+  begin
+    opt := LowerCaseU(StringToUtf8(copy(ParamStr(first), 3, MaxInt)));
+    if ((opt = 'vulkan') or (opt = 'cuda')) and (Device = '') then
+      Device := opt
+    else if opt = 'q8' then
+      Weights := idtQ8_0
+    else if BadOption = '' then
+      // also a bare --, an unknown option and a second device
+      BadOption := StringToUtf8(ParamStr(first));
+    inc(first);
+  end;
+  SetLength(Args, ParamCount - first + 1);
+  for i := first to ParamCount do
+    Args[i - first] := ParamStr(i);
+end;
+
 procedure Run;
 var
   asr: IAsrTranscriber;
+  native: TNativeAsrQwen3;
+  backend: TInferBackend;
   opt: TAsrOptions;
   res: TAsrResult;
   timer: TPrecisionTimer;
@@ -46,21 +91,24 @@ var
   i: PtrInt;
   err, dots: integer;
 begin
-  if ParamCount < 2 then
+  ReadArgs;
+  if (length(Args) < 2) or (BadOption <> '') then
   begin
-    ConsoleWrite('usage: transcribe <model folder> <file.wav> [language] ' +
-      '[context] [piece seconds]');
+    if BadOption <> '' then
+      ConsoleWrite('unexpected option %', [BadOption]);
+    ConsoleWrite('usage: transcribe [--vulkan | --cuda] [--q8] <model folder> ' +
+      '<file.wav> [language] [context] [piece seconds]');
     ExitCode := 2;
     exit;
   end;
   AsrOptionsInit(opt);
-  if (ParamCount >= 3) and not SameText(ParamStr(3), 'auto') then
-    opt.Language := StringToUtf8(ParamStr(3));
-  if ParamCount >= 4 then
-    opt.Context := StringToUtf8(ParamStr(4));
-  if ParamCount >= 5 then
+  if (length(Args) >= 3) and not SameText(Args[2], 'auto') then
+    opt.Language := StringToUtf8(Args[2]);
+  if length(Args) >= 4 then
+    opt.Context := StringToUtf8(Args[3]);
+  if length(Args) >= 5 then
   begin
-    arg := StringToUtf8(ParamStr(5));
+    arg := StringToUtf8(Args[4]);
     // digits with at most one dot: checked here, the same on every compiler
     dots := 0;
     for i := 1 to length(arg) do
@@ -78,17 +126,42 @@ begin
       exit;
     end;
   end;
-  wav := StringFromFile(ParamStr(2));
+  wav := StringFromFile(Args[1]);
   if wav = '' then
   begin
-    ConsoleWrite('cannot read %', [ParamStr(2)], ccLightRed);
+    ConsoleWrite('cannot read %', [Args[1]], ccLightRed);
     ExitCode := 1;
     exit;
   end;
-  timer.Start;
-  asr := TNativeAsrQwen3.Create(ParamStr(1));
-  ConsoleWrite('model % loaded in %', [asr.Model, timer.Stop]);
-  asr.TranscribeWav(wav, opt, res);
+  // a GPU backend is freed after the transcriber, which owns the device
+  backend := nil;
+  try
+    timer.Start;
+    native := TNativeAsrQwen3.Create(Args[0], '', 0, Weights);
+    asr := native; // reference counted from here
+    if Device = 'vulkan' then
+    begin
+      backend := TInferVulkanBackend.Create;
+      native.Device := TQwen3Vulkan.Create(native.Decoder,
+        TInferVulkanBackend(backend));
+    end
+    else if Device = 'cuda' then
+    begin
+      backend := TInferCudaBackend.Create;
+      native.Device := TQwen3Cuda.Create(native.Decoder,
+        TInferCudaBackend(backend));
+    end;
+    if Device = '' then
+      ConsoleWrite('model % loaded in % (CPU, decoder in %)', [asr.Model,
+        timer.Stop, INFER_DTYPE_NAME[Weights]])
+    else
+      ConsoleWrite('model % loaded in % (decoder in % on %)', [asr.Model,
+        timer.Stop, INFER_DTYPE_NAME[Weights], Device]);
+    asr.TranscribeWav(wav, opt, res);
+  finally
+    asr := nil; // the transcriber and its device before their backend
+    backend.Free;
+  end;
   for i := 0 to high(res.Pieces) do
     ConsoleWrite('[% - % s] %', [Sec(res.Pieces[i].StartSeconds),
       Sec(res.Pieces[i].EndSeconds), res.Pieces[i].Text]);
