@@ -28,9 +28,9 @@ where `compute` is everything an update does: resampler delay (2 ms), the last f
 window of a row (40 samples past its end, 2.5 ms), front end, encoder, the committed and
 the tentative search, and the wait for the model lock. With the starting values of the
 API (`HopSeconds` 0.5 s and `RightSeconds` 1.5 s, rounded to 0.48 s and 1.52 s) and the
-encoder alone on the M5 Pro (0.35 s, an estimate) that is at least 0.83 s and 2.35 s. Targets to confirm or change
-(open decision 1): tentative about 1 s, committed about 2.5 s; L0 measures what the
-machines give.
+encoder alone on the M5 Pro (0.35 s, an estimate) that is at least 0.83 s and 2.35 s.
+Targets (decided 2026-12-16): tentative about 1 s, committed about 2.5 s; L0 measures
+what the machines give.
 
 Quality: the committed text of a dictation has no more word errors against the spoken
 text than the offline transcription of the same audio, plus at most one per started
@@ -444,7 +444,8 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
   silences, and fed faster than processed until `Feed` refuses) with bounded memory and
   lag.
 - New test audio: a dictation of 2 to 3 minutes with pauses, numbers and measurements,
-  recorded by the author under CC0 like the existing clips (open decision 5).
+  recorded by the author under CC0 like the existing clips (agreed, details later; needed
+  by L3 at the latest).
 - No oracle for the streaming rules themselves: they are our rules, checked against our
   own offline result. Whether a framework's streaming mode would decide the same is not
   claimed.
@@ -464,13 +465,18 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
 
 L0a to L3 run on the CPU; L4 is the first that needs the GPUs (RTX, Mac).
 
-## Open decisions (user)
+## Decisions (user, 2026-12-16)
 
-1. The targets (about 1 s tentative, 2.5 s committed, the word-error bound) - confirm or
-   set.
-2. Where the engine runs: on a server (assumed here; phones send audio) or also on the
-   device (desktop clients with the native library; phones would need their own build of
-   the engine - not planned).
-3. How many simultaneous dictations one server must carry (decides L4/L5).
-4. Second pass with Qwen3-ASR (L6): only after measurements.
-5. A new test recording (2 to 3 min dictation, CC0) by the author.
+1. The targets (about 1 s tentative, 2.5 s committed, the word-error bound above):
+   confirmed.
+2. Where the engine runs: on the device or on a server, depending on the deployment. The
+   library does not decide it: the same `IAsrStream` serves a desktop client with the
+   native library and a server behind a transport. Phones would need their own build
+   of the engine (not planned). L0a therefore measures client machines too (the
+   Snapdragon laptop).
+3. Simultaneous dictations per machine: one or two for now. L5 checks two streams on one
+   transcriber; batching windows of several streams is not pursued until more are
+   needed.
+4. Second pass with Qwen3-ASR (L6): yes, after the measurements of L0 and L2.
+5. A new test recording (2 to 3 min dictation, CC0) by the author: agreed; what it should
+   contain is worked out before L3.

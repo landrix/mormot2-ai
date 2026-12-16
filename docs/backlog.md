@@ -91,9 +91,10 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   Live-Diktat kommt (Nutzer 2026-12-16): Konzept und Scheiben L0-L6 in
   [`native-asr-live.md`](native-asr-live.md) - Parakeet mit Fenstern und fortgesetztem
   Decoder-Zustand; L0 misst zuerst Fensterkosten und Abweichung zur Offline-Erkennung.
-  Offene Nutzerentscheidungen dort (Ziele, Server vs. Gerät, Zahl gleichzeitiger
-  Diktate, zweiter Durchgang, neue Testaufnahme). GPU-Encoder (A5 Schritt 2) wird
-  voraussichtlich mit L4 nötig; Q4/GGUF für Qwen3-ASR nur, wenn Speicher es verlangt. Orakel auf dem Mac
+  Nutzerentscheidungen (2026-12-16): Ziele ~1 s / ~2,5 s bestätigt; Gerät oder Server je
+  nach Einsatz; erst 1-2 gleichzeitige Diktate; L6 ja, nach Messungen; neue Testaufnahme
+  ja, Inhalt vor L3 klären. GPU-Encoder (A5 Schritt 2) wird voraussichtlich mit L4 nötig;
+  Q4/GGUF für Qwen3-ASR nur, wenn Speicher es verlangt. Orakel auf dem Mac
   (`~/remote-toolchains/asr/venv`, Pakete wie `tools/infer-ref/requirements.txt`;
   `qwen-asr` 0.0.6 getrennt in `~/remote-toolchains/asr/venv-qwenasr`,
   `tools/infer-ref/requirements-qwen-asr.txt`). Pegel bitgleich mit `qwen-asr`
