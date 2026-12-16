@@ -692,7 +692,9 @@ Done:
   the CPU, Vulkan or CUDA, WAV to text identical to `transformers`, demo
   `demos/asr/transcribe`; Parakeet TDT 0.6B v3 on the CPU in `mormot.ai.infer.model.parakeet`
   (steps and text identical to `transformers` on the three test cases), behind
-  `IAsrTranscriber` as `TNativeAsrParakeet`, Parakeet Ultra too.
+  `IAsrTranscriber` as `TNativeAsrParakeet`, Parakeet Ultra too; live dictation planned
+  ([docs/native-asr-live.md](docs/native-asr-live.md), window measurements with
+  `demos/asr/window-bench`).
 - ✓ **Telemetry and load governor** - energy and tokens per joule per phase from NVML,
   CPU load on every OS, a GPU temperature threshold in the governor.
 

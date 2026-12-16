@@ -1,7 +1,8 @@
 # Live dictation (streaming ASR) — concept
 
-Status: 2026-12-16, concept, reviewed in five rounds (Claude, Codex; findings worked in); nothing
-built yet. Decided by the user: live dictation comes. Builds on
+Status: 2026-12-16, concept, reviewed in five rounds (Claude, Codex; findings worked in);
+L0a measured (see Measurements), no stream code yet. Decided by the user: live dictation
+comes. Builds on
 [native-asr.md](native-asr.md) (Qwen3-ASR and Parakeet TDT behind `IAsrTranscriber`,
 both checked against transformers, Parakeet v3 also against NeMo).
 
@@ -28,7 +29,8 @@ where `compute` is everything an update does: resampler delay (2 ms), the last f
 window of a row (40 samples past its end, 2.5 ms), front end, encoder, the committed and
 the tentative search, and the wait for the model lock. With the starting values of the
 API (`HopSeconds` 0.5 s and `RightSeconds` 1.5 s, rounded to 0.48 s and 1.52 s) and the
-encoder alone on the M5 Pro (0.35 s, an estimate) that is at least 0.83 s and 2.35 s.
+encoder alone on the M5 Pro (0.35 s for a 6 s window, measured in L0a) that is at least
+0.83 s and 2.35 s.
 Targets (decided 2026-12-16): tentative about 1 s, committed about 2.5 s; L0 measures
 what the machines give.
 
@@ -286,19 +288,85 @@ pass. The waiting revisions come before `aseFinished`.)
 
 ### Cost
 
-Linear estimates from the whole-clip encoder times (front end and search not included,
-windows not measured yet):
+Encoder time of one window, measured in L0a (`demos/asr/window-bench --time`, best of
+three after a warm-up, `de_long`, CPU, default threads; on Windows with power throttling
+switched off):
 
-| Machine | encoder 17.75 s | window 6 s | per second of audio, `Hop` 0.48 s | `Hop` 1.04 s (window 6.5 s) |
-|---|---|---|---|---|
-| M5 Pro, FPC | 1.05 s | 0.35 s | 0.74 | 0.37 |
-| i9, FPC | 1.86 s | 0.63 s | 1.31 | 0.65 |
-| i9, Delphi 13 | 2.06 s | 0.70 s | 1.45 | 0.73 |
+| Machine | window 2 s | 4 s | 6 s | 8 s | 17 s |
+|---|---|---|---|---|---|
+| M5 Pro, FPC | 0.12 s | 0.24 s | 0.35 s | 0.47 s | 1.08 s |
+| i9, FPC | 0.13 s | 0.22 s | 0.32 s | 0.44 s | 1.11 s |
+| i9, Delphi 13 | 0.13 s | 0.24 s | 0.38 s | 0.51 s | 1.21 s |
 
-With `Hop` 0.48 s one session does not keep up on the i9's CPU. Levers, in the order to
-try: a longer `Hop` (tentative lag grows), a shorter `Left` (L0), Q8_0 encoder weights,
-and the encoder on the GPU (L4). Throughput (sessions per machine) and lag are measured
-apart in L0 and L5; the GPU numbers are a hypothesis until L4 measures them.
+About 0.055 to 0.06 s per second of window on both machines (the M5 Pro gave 0.055 in
+an earlier run of the same build); the front end adds about 0.012 s per second (and is
+computed once per frame in a stream). An update costs `(Left + Hop + Right) * 0.06 s`,
+per second of audio that divided by `Hop`: with the starting values below (window 6 s,
+`Hop` 0.48 s) about 0.75 s per second of audio: one session per machine on the CPU,
+since the encoder calls of all sessions are serialised. The simulation measures 0.64 s
+per second for these values on `de_long` (column `enc/s`, every update encoded; the
+windows near the start are shorter). Two sessions (decision 3) need about 1.5 s per
+second and do not keep up; levers: a longer `Hop` (with `Hop` 1.04 s and a window of
+6.5 s about 0.38 s per second, but a tentative lag of about 1.4 s), Q8_0 encoder
+weights, or the encoder on the GPU (L4). (An earlier estimate of 1.86 s for the whole
+clip on the i9 came from a run slowed by Windows power throttling over SSH.)
+
+## Measurements (L0a, 2026-12-16)
+
+`demos/asr/window-bench` simulates the windows over the existing offline code: the
+unnormalised frames of a whole clip (one stretch) in double, windows
+`[CommitEnd - Left, e)` cut out of them every `Hop`, normalised by option a, b or c,
+encoded; the committed rows of all windows put together and searched once - the
+committed search of a stream that carries its state from window to window (it reads
+every row from the window that committed it; `CommitEnd` comes from the search over the
+rows committed so far). A stretch that ends on the end token is followed by a new
+search from `CutFloor`, as above (the windows and the normalisation stay those of the
+clip; the final search ends on it); no measured setting met an end token (column
+`ends` 0 everywhere). Every update is encoded, also those with nothing to commit yet (column
+`windows`). The bench differs from a stream where no measured case reaches: the step
+bound is the offline one, there is no token limit, and the audio peak is limited over
+the whole clip. A window over the whole clip (`--left 30 --right 30`) gives the offline
+features, rows and text exactly with options a and b; option c (the last 10 s) changes
+the features and rows of `de_long` but not its text. Measured on the M5 Pro (FPC) on
+the two clips (4.95 s and 17.75 s; the offline text of both equals what was spoken),
+`Left` 1.04 to 8 s, `Right` 0.48 to 3.04 s (rounded to rows), `Hop` 0.48 and 1.04 s on
+`de_long`, `Hop` 0.48 s on `de_short` (raw output kept with the run, not in the
+repository):
+
+- **`Right` of 0.48 s does not work**: 16 to 37 of the 39 words of `de_long` differ from
+  the offline text at `Hop` 0.48 s (4 to 15 at `Hop` 1.04 s); the rows near a window's
+  end are far off. From about 1 s on, the text is close: `de_short` equals the offline
+  text with every `Left` and every `Right` of 1 s or more; `de_long` differs in 1 to 10
+  words.
+- **Many differences are how numbers are written** (at `Right` of 1 s or more about a
+  third to a half of the word differences): the windows give "15 mm", "6" and
+  "7.30 Uhr" where the offline pass writes "fünfzehn Millimetern", "sechs" and "sieben
+  Uhr dreißig" (the model decides the form from the context it sees). With option a,
+  `Hop` 0.48 s, `Left` 2, 4 or 8 s and `Right` 1.52 or 2 s, every other word is right
+  (one lower-case "arbeiten" aside); with `Hop` 1.04 s one of these settings writes
+  "dreißig Uhr" with a second "Uhr" and two write "arbeiten". Options b and c do not
+  hold this: at `Hop` 0.48 s in the same settings both write "Durchschmesser" at
+  `Left` 2 s, and with b at `Left` 4 s the text stops after "ab sieben." Such a stop
+  also comes with option a outside these settings (`Left` 1.04 s; `Left` 4 s with
+  `Right` 1.04 s; `Hop` 1.04 s with `Left` 8 s and `Right` 3.04 s). It is not the end
+  token: the search that carries its state gives no text on the last rows (in the two
+  cases of b the windows searched alone have fewer word differences).
+- **The normalisation option decides little and not for b or c**: on `de_long` at
+  `Hop` 0.48 s and `Right` 1.52 s, b brings the features closest (rms 0.20 against 0.23
+  for c and 0.23 to 0.30 for a) but not the text (above); on `de_short` with `Left` 4
+  or 8 s the three are equal (rms 0.197).
+- **Encoder rows of a window stay far from the offline rows** even with long context
+  (relative difference about 0.42 at `Left` 8 s, `Right` 2 s): the full attention over
+  the whole clip shapes every row; the search is robust to it.
+- **Searching every window alone from the start token is mostly worse** than carrying
+  the state: on `de_long` at `Hop` 0.48 s and `Right` of 1 s or more, 3 to 24 word
+  differences against 2 to 10; on `de_short` 0 to 2 against none.
+
+Starting defaults: `Hop` 0.48 s, `Left` 4 s, `Right` 1.52 s, option a (the offline
+statistic, no state; b and c are kept for L0b). Lag: at least about 0.83 s tentative
+and 2.35 s committed on the M5 Pro (window 6 s: 0.35 s encoder). Two clips are too few
+to tune more finely; the new recording (decision 5) is needed for L0b and L3. Not
+measured yet: the Snapdragon laptop (the model is not on it).
 
 ## API
 
@@ -310,8 +378,8 @@ type
   TAsrStreamOptions = record
     Options: TAsrOptions;              // Language, Context, MaxNewTokens (per stretch);
                                        // PieceSeconds is not used by a stream
-    HopSeconds: double;                // default 0.5
-    LeftSeconds, RightSeconds: double; // defaults from L0
+    HopSeconds: double;                // default 0.5 (0.48 after rounding)
+    LeftSeconds, RightSeconds: double; // defaults 4 and 1.5 (L0a)
     PauseSeconds, MinSpeechSeconds, PreRollSeconds: double;
     MaxStretchSeconds: double;         // default 30
     MaxBacklogSeconds: double;         // audio fed but not processed; default 10

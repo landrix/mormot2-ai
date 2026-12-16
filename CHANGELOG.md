@@ -12,6 +12,12 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Window measurements for live dictation** (backlog B30, slice L0a):
+  `demos/asr/window-bench` runs Parakeet on windows of a clip as a stream would see them
+  and compares features, encoder rows, tokens and words with the offline pass and with
+  what was spoken, and times the encoder per window length. Results and the starting
+  defaults (`Hop` 0.48 s, `Left` 4 s, `Right` 1.52 s) in
+  [docs/native-asr-live.md](docs/native-asr-live.md).
 - **Parakeet behind `IAsrTranscriber`** (backlog B30, slice B4): `TNativeAsrParakeet` in
   `mormot.ai.asr.native` with the input rules of Qwen3-ASR (resampling, peak limit, long
   audio cut at quiet moments). The model is not told the language: a language of the

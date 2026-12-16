@@ -90,7 +90,13 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   Fällen nicht vor, Blank der Dauer 0 und Gleichstände belegt der Vergleich nicht.
   Live-Diktat kommt (Nutzer 2026-12-16): Konzept und Scheiben L0-L6 in
   [`native-asr-live.md`](native-asr-live.md) - Parakeet mit Fenstern und fortgesetztem
-  Decoder-Zustand; L0 misst zuerst Fensterkosten und Abweichung zur Offline-Erkennung.
+  Decoder-Zustand. L0a erledigt (2026-12-16, `demos/asr/window-bench`, Ergebnisse im
+  Konzept): Encoder ~0,055–0,06 s je Fenstersekunde auf M5 Pro und i9 (die alte i9-Zahl
+  war gedrosselt gemessen), `Right` 0,48 s unbrauchbar, ab ~1 s nah am Offline-Text,
+  Abweichungen meist Zahlenschreibweise (Normierung b/c mit echten Fehlern); Startwerte
+  Hop 0,48 s, Left 4 s, Right 1,52 s, Normierung a.
+  Offen aus L0a: Snapdragon-Laptop (Modell fehlt dort), mehr Testaudio (neue Aufnahme).
+  Nächster Schritt: L1 (fortsetzbare Suche), dann L0b.
   Nutzerentscheidungen (2026-12-16): Ziele ~1 s / ~2,5 s bestätigt; Gerät oder Server je
   nach Einsatz; erst 1-2 gleichzeitige Diktate; L6 ja, nach Messungen; neue Testaufnahme
   ja, Inhalt vor L3 klären. GPU-Encoder (A5 Schritt 2) wird voraussichtlich mit L4 nötig;
