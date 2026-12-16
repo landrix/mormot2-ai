@@ -1,0 +1,521 @@
+{
+ "dataset": "asr-parakeet",
+ "environment": {
+  "created_utc": "2026-12-16T12:52:11Z",
+  "platform": "Darwin arm64",
+  "python": "3.12.16",
+  "torch": "2.14.1",
+  "transformers": "5.19.0",
+  "tokenizers": "0.23.3",
+  "safetensors": "0.8.0",
+  "sentencepiece": "0.2.2",
+  "numpy": "2.5.4",
+  "device": "cpu",
+  "dtype": "float32",
+  "threads": 1,
+  "deterministic_algorithms": true,
+  "attn_implementation": "eager",
+  "mode": "eval (dropout off)",
+  "generator": "tools/infer-ref/make_reference_asr.py"
+ },
+ "model": {
+  "id": "nvidia/parakeet-tdt-0.6b-v3",
+  "revision": "541d1f99c6b0c3cd0b11a95167540bb8edefd82b",
+  "files": {
+   "config.json": "e747b85e1bdfd300c8b8ac63bac8dd5221f8fe9bc275b48d06c735fcd6971b6e",
+   "generation_config.json": "b141de6ec6d7f982ece13f98f604e3fe1807ea9c0e839185d0ab7064604209d0",
+   "model.safetensors": "3a2026366188c8c68598edbbff92f8d11590a08e0ae2e6775544e7b07d6a5e11",
+   "processor_config.json": "8346a93a3b987fa1dec57a78f045cd0817d21786589a5a096b41a57a446fd1d7",
+   "tokenizer.json": "bd321b096832a3f270bd3b2a88823957920f1a5c5ada71114a26ea729d0cbe91",
+   "tokenizer_config.json": "0b2fe0037599ee335f0b972fa682bf0ece74e4ccfec755cb7daa3405d3d3e874"
+  }
+ },
+ "clips": {
+  "de_short.wav": "dbf6e4a61ce5e3f1e2056193b386c5ce59364ab86fb31df5d2b2916e2a300e0a",
+  "de_long.wav": "9ce08dc3535b705a7b157f357e86defe229440b235c52bc46c0e28aece8359d0"
+ },
+ "config": {
+  "encoder": {
+   "hidden": 1024,
+   "layers": 24,
+   "heads": 8,
+   "intermediate": 4096,
+   "conv_kernel": 9,
+   "subsampling_channels": 256,
+   "subsampling_factor": 8,
+   "scale_input": false
+  },
+  "decoder": {
+   "hidden": 640,
+   "layers": 2,
+   "vocab": 8193,
+   "blank": 8192,
+   "durations": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "start": 8192,
+   "eos": 3
+  }
+ },
+ "dump_layers": [
+  0,
+  11,
+  23
+ ],
+ "cases": [
+  {
+   "name": "de_short",
+   "clip": "de_short.wav",
+   "samples": 79189,
+   "cut_samples": null,
+   "frames": 495,
+   "valid_frames": 494,
+   "encoder_frames": 62,
+   "encoder_valid": 62,
+   "steps": 28,
+   "tokens": [
+    2445,
+    426,
+    731,
+    7888,
+    348,
+    763,
+    1575,
+    7870,
+    842,
+    409,
+    7873,
+    283,
+    4020,
+    310,
+    770,
+    725,
+    274,
+    1849,
+    321,
+    1226,
+    2525,
+    7883
+   ],
+   "text": "Im Badezimmer muss ein neues Waschbecken montiert werden.",
+   "spoken": "Im Badezimmer muss ein neues Waschbecken montiert werden."
+  },
+  {
+   "name": "de_long",
+   "clip": "de_long.wav",
+   "samples": 283989,
+   "cut_samples": null,
+   "frames": 1775,
+   "valid_frames": 1774,
+   "encoder_frames": 222,
+   "encoder_valid": 222,
+   "steps": 124,
+   "tokens": [
+    2445,
+    1853,
+    7874,
+    7881,
+    2900,
+    2971,
+    7840,
+    3805,
+    4305,
+    7894,
+    356,
+    4424,
+    430,
+    1325,
+    1611,
+    320,
+    863,
+    1027,
+    4170,
+    7580,
+    310,
+    7875,
+    561,
+    277,
+    1473,
+    309,
+    1727,
+    7894,
+    537,
+    1443,
+    7703,
+    1557,
+    291,
+    1522,
+    334,
+    623,
+    499,
+    424,
+    614,
+    337,
+    2320,
+    2525,
+    7883,
+    681,
+    323,
+    784,
+    7888,
+    1476,
+    2761,
+    7940,
+    321,
+    646,
+    1203,
+    276,
+    3050,
+    3498,
+    7870,
+    847,
+    7871,
+    3222,
+    787,
+    7877,
+    347,
+    310,
+    7870,
+    2050,
+    561,
+    7894,
+    1190,
+    2399,
+    657,
+    6099,
+    7866,
+    409,
+    1803,
+    362,
+    725,
+    3222,
+    787,
+    7883,
+    2106,
+    1492,
+    770,
+    2014,
+    5257,
+    274,
+    692,
+    360,
+    2853,
+    496,
+    4561,
+    641,
+    1301,
+    830,
+    517,
+    863,
+    276,
+    3050,
+    8054,
+    378,
+    5375,
+    559,
+    5362,
+    863,
+    7868,
+    2525,
+    7883
+   ],
+   "text": "Im Erdgeschoss m\u00fcssen zw\u00f6lf Meter Kupferrohr mit einem Durchmesser von f\u00fcnfzehn Millimetern in der Wand verlegt werden. Zus\u00e4tzlich ben\u00f6tigen wir drei Absperrventile, sechs Pressfittings und zwei neue Eckventile. Die Arbeiten sollen am Donnerstag ab sieben Uhr drei\u00dfig durchgef\u00fchrt werden.",
+   "spoken": "Im Erdgeschoss m\u00fcssen zw\u00f6lf Meter Kupferrohr mit einem Durchmesser von f\u00fcnfzehn Millimetern in der Wand verlegt werden. Zus\u00e4tzlich ben\u00f6tigen wir drei Absperrventile, sechs Pressfittings und zwei neue Eckventile. Die Arbeiten sollen am Donnerstag ab sieben Uhr drei\u00dfig durchgef\u00fchrt werden."
+  },
+  {
+   "name": "de_cut",
+   "clip": "de_short.wav",
+   "samples": 61440,
+   "cut_samples": 61440,
+   "frames": 385,
+   "valid_frames": 384,
+   "encoder_frames": 49,
+   "encoder_valid": 48,
+   "steps": 29,
+   "tokens": [
+    2445,
+    426,
+    731,
+    7888,
+    348,
+    763,
+    1575,
+    7870,
+    842,
+    409,
+    7873,
+    283,
+    4020,
+    310,
+    770,
+    725,
+    274,
+    1849,
+    441,
+    2525,
+    7883
+   ],
+   "text": "Im Badezimmer muss ein neues Waschbecken monter werden.",
+   "spoken": null
+  }
+ ],
+ "format": 1,
+ "blob": {
+  "file": "tensors.bin",
+  "bytes": 5481920,
+  "sha256": "cf70dee321a6e96130872914309e22a2e3feb23744a57eae7e0661da5e20f8c6",
+  "byte_order": "little",
+  "layout": "row-major (C order)"
+ },
+ "tensors": [
+  {
+   "name": "de_short/features",
+   "dtype": "f32",
+   "shape": [
+    495,
+    128
+   ],
+   "offset": 0,
+   "bytes": 253440,
+   "sha256": "4f53b8c92d935c3e5fa82f23b0a8fac4aa29053d2c82c91d91169c2ada712f81",
+   "note": "[T, 128]: the processor's normalised log-mel features"
+  },
+  {
+   "name": "de_short/encoder/subsampling",
+   "dtype": "f32",
+   "shape": [
+    62,
+    1024
+   ],
+   "offset": 253440,
+   "bytes": 253952,
+   "sha256": "4c4826cbd0355c847565a8d5c1d6025e06107a768dcbcbb8eb2ef66505a9a234",
+   "note": "[N, 1024]: the subsampled rows entering layer 0"
+  },
+  {
+   "name": "de_short/encoder/layer00",
+   "dtype": "f32",
+   "shape": [
+    62,
+    1024
+   ],
+   "offset": 507392,
+   "bytes": 253952,
+   "sha256": "70fdab3f400b54afda9e28d763369b27b244762e8704dd3448f923f58bb9c7c4",
+   "note": "[N, 1024]: the output of encoder layer 0"
+  },
+  {
+   "name": "de_short/encoder/layer11",
+   "dtype": "f32",
+   "shape": [
+    62,
+    1024
+   ],
+   "offset": 761344,
+   "bytes": 253952,
+   "sha256": "f12d4cbae369428316e45cd6cd8bcc390230fff4ed005426a8004b2f04403928",
+   "note": "[N, 1024]: the output of encoder layer 11"
+  },
+  {
+   "name": "de_short/encoder/layer23",
+   "dtype": "f32",
+   "shape": [
+    62,
+    1024
+   ],
+   "offset": 1015296,
+   "bytes": 253952,
+   "sha256": "7577f91ebfe1da34b68ad430227595795660d597cde53e97667712c61f9b5ab0",
+   "note": "[N, 1024]: the output of encoder layer 23"
+  },
+  {
+   "name": "de_short/projected",
+   "dtype": "f32",
+   "shape": [
+    62,
+    640
+   ],
+   "offset": 1269248,
+   "bytes": 158720,
+   "sha256": "903faaddc824611b22f0f11acda3cb0643e6cd46a758eabe44fe26922a7942dc",
+   "note": "[N, 640]: the encoder rows projected for the joint"
+  },
+  {
+   "name": "de_short/logits_first",
+   "dtype": "f32",
+   "shape": [
+    8198
+   ],
+   "offset": 1427968,
+   "bytes": 32792,
+   "sha256": "0d1968f388f2a1883ceb94c7062257a96348e5e36e17606bdc0bbbfe328f4a57",
+   "note": "[8193 + durations]: the joint logits of the start token on frame 0"
+  },
+  {
+   "name": "de_short/steps",
+   "dtype": "i32",
+   "shape": [
+    28
+   ],
+   "offset": 1460760,
+   "bytes": 112,
+   "sha256": "4be31bcefad0ce762c718c028f5ed214be4121cc6caca414409a8b756bb36780",
+   "note": "the token of each step of generate, blanks included, the start token first"
+  },
+  {
+   "name": "de_short/durations",
+   "dtype": "i32",
+   "shape": [
+    28
+   ],
+   "offset": 1460872,
+   "bytes": 112,
+   "sha256": "619ef942d2dfff3ad6d8676d305ca75b18a65de8a552e7b3a835d1dcab8e67bf",
+   "note": "the duration of each step in encoder frames (0 for the start token)"
+  },
+  {
+   "name": "de_long/features",
+   "dtype": "f32",
+   "shape": [
+    1775,
+    128
+   ],
+   "offset": 1460984,
+   "bytes": 908800,
+   "sha256": "5d1aae23d27721b60be30c177ac5cc5cc55cdef068984aad6e3e4ba5646fcf27",
+   "note": "[T, 128]: the processor's normalised log-mel features"
+  },
+  {
+   "name": "de_long/encoder/subsampling",
+   "dtype": "f32",
+   "shape": [
+    222,
+    1024
+   ],
+   "offset": 2369784,
+   "bytes": 909312,
+   "sha256": "6bc125b1624eae794a15dfd5f184fa0d4932528f7bac352306f561eb3b10f895",
+   "note": "[N, 1024]: the subsampled rows entering layer 0"
+  },
+  {
+   "name": "de_long/encoder/layer23",
+   "dtype": "f32",
+   "shape": [
+    222,
+    1024
+   ],
+   "offset": 3279096,
+   "bytes": 909312,
+   "sha256": "c03e6fe99c35f5db5354e8b8c530838fadac921b1de38a19d24662cb70452b86",
+   "note": "[N, 1024]: the output of encoder layer 23"
+  },
+  {
+   "name": "de_long/projected",
+   "dtype": "f32",
+   "shape": [
+    222,
+    640
+   ],
+   "offset": 4188408,
+   "bytes": 568320,
+   "sha256": "8effec6d0f384b94fe2dc233ecb171633db66ef6b00c4936da53d0b100cf3142",
+   "note": "[N, 640]: the encoder rows projected for the joint"
+  },
+  {
+   "name": "de_long/steps",
+   "dtype": "i32",
+   "shape": [
+    124
+   ],
+   "offset": 4756728,
+   "bytes": 496,
+   "sha256": "51799ff43c35c00673fd7525c14ff4b43c3755ed8a15e3fbb8bd8a68faa906d6",
+   "note": "the token of each step of generate, blanks included, the start token first"
+  },
+  {
+   "name": "de_long/durations",
+   "dtype": "i32",
+   "shape": [
+    124
+   ],
+   "offset": 4757224,
+   "bytes": 496,
+   "sha256": "7b287ec320559119c8334da78bef0dae1476bcda9b956c35cbe8babd38b4bf17",
+   "note": "the duration of each step in encoder frames (0 for the start token)"
+  },
+  {
+   "name": "de_cut/features",
+   "dtype": "f32",
+   "shape": [
+    385,
+    128
+   ],
+   "offset": 4757720,
+   "bytes": 197120,
+   "sha256": "679c2417e4130e7550612b9988e034fcbcf0a531af5ca1f8c7e132a7d4cda66c",
+   "note": "[T, 128]: the processor's normalised log-mel features"
+  },
+  {
+   "name": "de_cut/encoder/subsampling",
+   "dtype": "f32",
+   "shape": [
+    49,
+    1024
+   ],
+   "offset": 4954840,
+   "bytes": 200704,
+   "sha256": "baab646c5962b1f8647ef4ac73e80664f52b3a94cc9e7c820fdcf8cb8a9deae3",
+   "note": "[N, 1024]: the subsampled rows entering layer 0"
+  },
+  {
+   "name": "de_cut/encoder/layer23",
+   "dtype": "f32",
+   "shape": [
+    49,
+    1024
+   ],
+   "offset": 5155544,
+   "bytes": 200704,
+   "sha256": "4181440ee2742378aa22de2be67bd96af3d15780da8ec0123fef3674ae327cac",
+   "note": "[N, 1024]: the output of encoder layer 23"
+  },
+  {
+   "name": "de_cut/projected",
+   "dtype": "f32",
+   "shape": [
+    49,
+    640
+   ],
+   "offset": 5356248,
+   "bytes": 125440,
+   "sha256": "80c420fedbcf3a19a1226db09f07fccfb33448bcbaaf9e7c1c73f44c7f1b5962",
+   "note": "[N, 640]: the encoder rows projected for the joint"
+  },
+  {
+   "name": "de_cut/steps",
+   "dtype": "i32",
+   "shape": [
+    29
+   ],
+   "offset": 5481688,
+   "bytes": 116,
+   "sha256": "aa6e335ea1b24b62696444a72aecede59d8d5c9ff713c097f63a909a59734045",
+   "note": "the token of each step of generate, blanks included, the start token first"
+  },
+  {
+   "name": "de_cut/durations",
+   "dtype": "i32",
+   "shape": [
+    29
+   ],
+   "offset": 5481804,
+   "bytes": 116,
+   "sha256": "6fcb401cd888c4f5fe5da1c78c304a136d06e5bc24e23de387ab270f48f00670",
+   "note": "the duration of each step in encoder frames (0 for the start token)"
+  }
+ ]
+}

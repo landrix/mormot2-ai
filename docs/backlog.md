@@ -34,7 +34,7 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 
 Lokal transkribieren mit der eigenen Engine. Plan, Fakten und Scheiben:
 [`native-asr.md`](native-asr.md) (Recherche mit Fable, Plan von Codex geprüft). Arbeit im
-Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-a6` (A0-A4 seit 2026-12-07, A5 Schritt 1 seit 2026-12-16 in main).
+Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07, A5 Schritt 1 und A6 seit 2026-12-16 in main).
 
 - **Phase A, Qwen3-ASR** (0.6B, dann 1.7B; Apache-2.0): Audio-Encoder + Qwen3-Decoder über
   `CreateStack`/`ForwardEmbeds`. Scheiben A0 Testaudio, A1 Audio-Vorstufe, A2 Decoder mit
@@ -69,8 +69,22 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-a6` (A0-A4 seit 2026-12-0
   Logits, Greedy-Tokens, Texte, GPU, Q8_0) und besteht sie. `de_long` dekodiert auf der RTX
   in 0,51 s (CUDA) statt 21,2 s (CPU F32); auf dem M5 Pro ist Q8_0 auf der CPU (1,65 s)
   schneller als Vulkan (2,20 s).
-- **Nächster Schritt:** Phase B (Parakeet); GPU-Encoder (A5 Schritt 2) und Q4/GGUF für
-  Qwen3-ASR nur, wenn Messungen oder Speicher es verlangen. Orakel auf dem Mac
+  B1-B3 fertig (2026-12-16, `mormot.ai.infer.model.parakeet`): Parakeet TDT 0.6B v3 auf
+  der CPU - Front end, FastConformer-Encoder, TDT-Decoder und Text liefern auf beiden
+  Aufnahmen und einem gekürzten Fall mit gepolsterter letzter Encoder-Zeile jeden
+  Schritt, jede Dauer und den Text von transformers (Referenzsatz
+  `asr-parakeet`, Mac); `de_long` Wort für Wort richtig. Encoder für 17,75 s Audio: 1,05 s
+  (M5 Pro), 1,86 s (i9, FPC). Greedy-Eckregeln als eigene Regeln (keine Grenze
+  für Tokens der Dauer 0 pro Frame), nur Dauern 0, 1, 2 ... angenommen; Ende-Token,
+  Längengrenze und Blank der Dauer 0 sind in den Daten nicht nachweisbar und nur mit
+  gescripteten Netzen getestet; die Regel für Gleichstände im Argmax ist ungetestet.
+- **Offen aus B3:** Gegenprobe der Greedy-Regeln mit NeMo (auf dem Mac nicht installiert;
+  NeMo könnte Ketten der Dauer 0 anders behandeln). Nächster Schritt: Paket NeMo in
+  eigenem venv unter `~/remote-toolchains/asr` installieren (Freigabe des Nutzers), ein
+  Lauf auf beiden Aufnahmen plus einem Fall mit Dauer-0-Kette.
+- **Nächster Schritt:** B4 (Parakeet hinter `IAsrTranscriber`, Demo, Parakeet Ultra);
+  GPU-Encoder (A5 Schritt 2) und Q4/GGUF für Qwen3-ASR nur, wenn Messungen oder Speicher
+  es verlangen. Orakel auf dem Mac
   (`~/remote-toolchains/asr/venv`, Pakete wie `tools/infer-ref/requirements.txt`;
   `qwen-asr` 0.0.6 getrennt in `~/remote-toolchains/asr/venv-qwenasr`,
   `tools/infer-ref/requirements-qwen-asr.txt`). Pegel bitgleich mit `qwen-asr`

@@ -1,0 +1,860 @@
+/// tests for the native Parakeet TDT speech recognition (docs/native-asr.md)
+// - part of the mormot.ai.* extension (LandrixAI)
+// - licensed under a MPL/GPL/LGPL three license - see LICENSE
+// - against tests/data/infer-ref/asr-parakeet (transformers 5.19.0, CPU
+// float32): our NeMo-style front end on the German clips of tests/data/asr
+// (slice B1), the encoder of Parakeet TDT 0.6B v3, stage by stage (B2), and
+// its decoder, greedy search and text (B3); the corners of the search on
+// scripted networks of our own
+// - the model tests need vendor/models/parakeet-tdt-0.6b-v3 (the files of the
+// revision in the manifest) and a 64-bit process; they say SKIP otherwise,
+// LAI_REQUIRE_MODEL=1 makes a missing model a failure
+unit test.infer.parakeet;
+
+interface
+
+{$I mormot.defines.inc}
+
+uses
+  sysutils,
+  mormot.core.base,
+  mormot.core.os,
+  mormot.core.unicode,
+  mormot.core.text,
+  mormot.core.datetime,
+  mormot.core.variants,
+  mormot.core.perf,
+  mormot.core.test,
+  mormot.crypt.secure,
+  mormot.ai.infer.tensor,
+  mormot.ai.infer.backend,
+  mormot.ai.infer.backend.cpu,
+  mormot.ai.infer.audio,
+  mormot.ai.infer.model.parakeet,
+  test.infer.ref,
+  test.infer.bpe,
+  test.infer.qwen3;
+
+type
+  /// Parakeet TDT against its reference
+  TTestInferParakeet = class(TTestInferDecoder)
+  protected
+    fRef: TInferRefSet;
+    fFilesChecked, fFilesMatch: boolean;
+    fExpectRows: PtrInt;
+    fBadShapes: RawUtf8;
+    /// load asr-parakeet once; false (and a failure) when it is missing
+    function Ready: boolean;
+    /// the folder of the German clips, with a trailing delimiter
+    function ClipFolder: TFileName;
+    /// a value of the model configuration the manifest keeps, e.g.
+    // ConfigValue('encoder', 'hidden'); -1 when it is missing
+    function ConfigValue(const aPart, aName: RawUtf8): PtrInt;
+    /// the folder of the checkpoint with the files of the reference, '' (a
+    // SKIP line, or a failure under LAI_REQUIRE_MODEL=1) when absent
+    function ModelFolder(const aWhat: RawUtf8): TFileName;
+    /// true when the reference tensor aName is [aRows, aCols]
+    function ShapeIs(const aName: RawUtf8; aRows, aCols: PtrInt): boolean;
+    /// the cases of the manifest: each of de_short, de_long and de_cut exactly
+    // once, else a failure and false
+    function KnownCases(out aCases: PDocVariantData): boolean;
+    /// TOnParakeetState: KeepState for a state of fExpectRows rows and the
+    // width of its stage, else its name in fBadShapes
+    procedure KeepShaped(const aName: RawUtf8; aValues: PSingleArray;
+      aRows, aCols: PtrInt);
+    /// our features of a case of the reference ([frames, mel bins]): its clip,
+    // cut to cut_samples when the case has them
+    function OurFeatures(aCase: PDocVariantData; out aFeatures: TSingleDynArray;
+      out aFrames, aValid: PtrInt): boolean;
+  public
+    destructor Destroy; override;
+  published
+    /// slice B1: our front end on the speech clips against the processor's
+    // features
+    procedure ParakeetFeatures;
+    /// slice B2: the encoder on the reference's features, stage by stage, and
+    // on our own features
+    procedure ParakeetEncoder;
+    /// slice B2: the relative attention on its own (no model): query i and
+    // key j meet position i - j, on three frames and across the blocks of 64
+    // query rows
+    procedure ParakeetRelativeAttention;
+    /// slice B3: the rules of the greedy search on scripted networks (no
+    // model): start, blanks, chains of duration 0, the bounds
+    procedure ParakeetGreedyCorners;
+    /// slice B3: the decoder on the reference's projected rows and on our
+    // own: the joint logits of the start, every step and duration, the text
+    procedure ParakeetDecoder;
+  end;
+
+
+implementation
+
+const
+  PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3';
+  PARAKEET_REF = 'asr-parakeet';
+
+type
+  /// networks that answer from a script: Joint gives the next pair of
+  // Script (token, duration index), then the blank of duration index 1
+  TScriptedGreedy = class(TParakeetGreedy)
+  protected
+    procedure Predict(aToken: integer); override;
+    procedure Joint(aFrame: PtrInt; out aToken, aDuration: integer); override;
+  public
+    Script: TIntegerDynArray;
+    Next: PtrInt;
+    /// the tokens Predict saw, in order
+    Predicted: TIntegerDynArray;
+    /// the frames Joint saw, in order
+    Frames: TIntegerDynArray;
+    procedure Run(const aScript: array of integer; aValid, aMaxLength: PtrInt;
+      out aSteps: TParakeetSteps);
+  end;
+
+const
+  // the tokens of the scripts: the blank is also the start, as in Parakeet
+  S_BLANK = 9;
+  S_EOS = 3;
+  S_WORD = 7;
+
+procedure TScriptedGreedy.Predict(aToken: integer);
+begin
+  SetLength(Predicted, length(Predicted) + 1);
+  Predicted[high(Predicted)] := aToken;
+end;
+
+procedure TScriptedGreedy.Joint(aFrame: PtrInt; out aToken, aDuration: integer);
+begin
+  SetLength(Frames, length(Frames) + 1);
+  Frames[high(Frames)] := aFrame;
+  if Next + 1 < length(Script) then
+  begin
+    aToken := Script[Next];
+    aDuration := Script[Next + 1];
+    inc(Next, 2);
+  end
+  else
+  begin
+    aToken := S_BLANK;
+    aDuration := 1;
+  end;
+end;
+
+procedure TScriptedGreedy.Run(const aScript: array of integer;
+  aValid, aMaxLength: PtrInt; out aSteps: TParakeetSteps);
+var
+  i: PtrInt;
+  durations: TIntegerDynArray;
+begin
+  SetLength(Script, length(aScript));
+  for i := 0 to high(aScript) do
+    Script[i] := aScript[i];
+  Next := 0;
+  Predicted := nil;
+  Frames := nil;
+  SetLength(durations, 5);
+  for i := 0 to 4 do
+    durations[i] := i;
+  Search(aValid, aMaxLength, durations, S_BLANK, S_BLANK, S_EOS, aSteps);
+end;
+
+function IntsText(const aValues: array of integer; aCount: PtrInt = -1): RawUtf8;
+var
+  i: PtrInt;
+begin
+  if (aCount < 0) or (aCount > length(aValues)) then
+    aCount := length(aValues);
+  result := '';
+  for i := 0 to aCount - 1 do
+    result := FormatUtf8('%%%', [result, ',', aValues[i]]);
+  if result <> '' then
+    delete(result, 1, 1);
+end;
+
+
+{ TTestInferParakeet }
+
+destructor TTestInferParakeet.Destroy;
+begin
+  fRef.Free;
+  inherited Destroy;
+end;
+
+function TTestInferParakeet.Ready: boolean;
+var
+  dir: TFileName;
+begin
+  if fRef = nil then
+  begin
+    dir := FindInferRefDir(PARAKEET_REF);
+    if dir <> '' then
+      fRef := TInferRefSet.CreateFromFolder(dir);
+  end;
+  result := fRef <> nil;
+  CheckUtf8(result, 'tests/data/infer-ref/% found', [PARAKEET_REF]);
+end;
+
+function TTestInferParakeet.ClipFolder: TFileName;
+begin
+  // tests/data/infer-ref/asr-parakeet/ -> tests/data/asr/
+  result := ExtractFilePath(ExcludeTrailingPathDelimiter(ExtractFilePath(
+    ExcludeTrailingPathDelimiter(FindInferRefDir(PARAKEET_REF))))) +
+    'asr' + PathDelim;
+end;
+
+function TTestInferParakeet.ConfigValue(const aPart, aName: RawUtf8): PtrInt;
+var
+  part: PDocVariantData;
+  v: integer;
+begin
+  result := -1;
+  if (fRef <> nil) and
+     fRef.Manifest^.O['config']^.GetAsDocVariant(aPart, part) and
+     part^.GetAsInteger(aName, v) then
+    result := v;
+end;
+
+function TTestInferParakeet.ModelFolder(const aWhat: RawUtf8): TFileName;
+var
+  why: RawUtf8;
+begin
+  result := '';
+  {$ifdef CPU32}
+  AddConsole(FormatString('SKIP %: the widened weights need a 64-bit process',
+    [aWhat]));
+  exit;
+  {$endif CPU32}
+  if not Ready then
+    exit;
+  result := FindVendorModel(PARAKEET_MODEL + PathDelim + 'model.safetensors');
+  if result = '' then
+  begin
+    CheckUtf8(GetEnvironmentVariable('LAI_REQUIRE_MODEL') <> '1',
+      'LAI_REQUIRE_MODEL=1 but no vendor/models/%', [PARAKEET_MODEL]);
+    AddConsole(FormatString('SKIP %: no vendor/models/% (Hugging Face nvidia/%, ' +
+      'revision in tests/data/infer-ref/%)', [aWhat, PARAKEET_MODEL,
+      PARAKEET_MODEL, PARAKEET_REF]));
+    exit;
+  end;
+  result := ExtractFilePath(result);
+  // the files of the reference, by hash - once per run
+  if not fFilesChecked then
+  begin
+    fFilesChecked := true;
+    fFilesMatch := TtsFilesMatch(result, fRef, why);
+    CheckUtf8(fFilesMatch, 'the model of the reference: %', [why]);
+  end;
+  if not fFilesMatch then
+    result := '';
+end;
+
+function TTestInferParakeet.ShapeIs(const aName: RawUtf8;
+  aRows, aCols: PtrInt): boolean;
+var
+  t: PInferRefTensor;
+begin
+  t := fRef.Tensor(aName);
+  result := (t <> nil) and (length(t^.Shape) = 2) and (t^.Shape[0] = aRows) and
+    (t^.Shape[1] = aCols);
+end;
+
+procedure TTestInferParakeet.KeepShaped(const aName: RawUtf8;
+  aValues: PSingleArray; aRows, aCols: PtrInt);
+var
+  cols: PtrInt;
+begin
+  cols := ConfigValue('encoder', 'hidden');
+  if aName = 'projected' then
+    cols := ConfigValue('decoder', 'hidden');
+  if (aRows = fExpectRows) and (aCols = cols) then
+    KeepState(aName, aValues, aRows, aCols)
+  else
+    fBadShapes := FormatUtf8('% %=%x%', [fBadShapes, aName, aRows, aCols]);
+end;
+
+function TTestInferParakeet.KnownCases(out aCases: PDocVariantData): boolean;
+const
+  NAMES: array[0..2] of RawUtf8 = ('de_short', 'de_long', 'de_cut');
+var
+  i, j, seen: PtrInt;
+begin
+  aCases := fRef.Manifest^.A['cases'];
+  result := CheckUtf8(aCases^.Count = length(NAMES), 'cases: %', [aCases^.Count]);
+  if not result then
+    exit;
+  for i := 0 to high(NAMES) do
+  begin
+    seen := 0;
+    for j := 0 to aCases^.Count - 1 do
+      if _Safe(aCases^.Values[j])^.U['name'] = NAMES[i] then
+        inc(seen);
+    if not CheckUtf8(seen = 1, 'case %: % times', [NAMES[i], seen]) then
+      result := false;
+  end;
+end;
+
+function TTestInferParakeet.OurFeatures(aCase: PDocVariantData;
+  out aFeatures: TSingleDynArray; out aFrames, aValid: PtrInt): boolean;
+var
+  cfg: TInferMelConfig;
+  fe: TInferMelFrontEnd;
+  samples: TSingleDynArray;
+  rate, channels: integer;
+  aClip, want: RawUtf8;
+  cut: PtrInt;
+begin
+  result := false;
+  aFrames := 0;
+  aValid := 0;
+  aClip := aCase^.U['clip'];
+  cut := aCase^.I['cut_samples']; // null: the whole clip
+  want := fRef.Manifest^.O['clips']^.U[aClip];
+  // the very file of the reference
+  if not CheckUtf8(IdemPropNameU(HashFileSha256(ClipFolder +
+     Utf8ToString(aClip)), want), '% is the clip of the reference', [aClip]) then
+    exit;
+  InferWavLoad(ClipFolder + Utf8ToString(aClip), samples, rate, channels);
+  if not CheckUtf8((rate = 16000) and (channels = 1) and (cut >= 0) and
+     (cut <= length(samples)), '% at % Hz, % channel(s), cut to %',
+     [aClip, rate, channels, cut]) then
+    exit;
+  if cut > 0 then
+    SetLength(samples, cut);
+  InferMelConfigParakeet(cfg);
+  fe := TInferMelFrontEnd.Create(cfg);
+  try
+    fe.Compute(pointer(samples), length(samples), aFeatures, aFrames, aValid);
+  finally
+    fe.Free;
+  end;
+  result := true;
+end;
+
+procedure TTestInferParakeet.ParakeetFeatures;
+var
+  cases, c: PDocVariantData;
+  i, frames, valid, n: PtrInt;
+  name: RawUtf8;
+  feat: TSingleDynArray;
+  ref: PSingleArray;
+  cmp: TInferCompare;
+begin
+  if not Ready or not KnownCases(cases) then
+    exit;
+  for i := 0 to cases^.Count - 1 do
+  begin
+    c := _Safe(cases^.Values[i]);
+    name := c^.U['name'];
+    if not OurFeatures(c, feat, frames, valid) then
+      continue;
+    // the frame counts of the processor: every frame of the centred STFT,
+    // the last one padding
+    CheckUtf8((valid = c^.I['valid_frames']) and (frames = c^.I['frames']) and
+      (c^.I['samples'] div 160 = valid), '% frames: % valid of %',
+      [name, valid, frames]);
+    if not CheckUtf8(ShapeIs(name + '/features', frames, 128) and
+       (length(feat) = frames * 128), '% features: % values', [name,
+       length(feat)]) then
+      continue;
+    ref := fRef.F32(name + '/features', n);
+    cmp := InferCompare(pointer(feat), ref, n, 1e-4, 1e-4);
+    CheckUtf8(InferCompareOk(cmp), '% features: %', [name, InferCompareText(cmp)]);
+    AddConsole(FormatString('Parakeet features of %: %', [name,
+      InferCompareText(cmp)]));
+  end;
+end;
+
+procedure TTestInferParakeet.ParakeetEncoder;
+var
+  dir: TFileName;
+  enc: TParakeetEncoder;
+  cases, c, dumped: PDocVariantData;
+  name, stage: RawUtf8;
+  feats: PSingleArray;
+  i, s, n, l, frames, valid, rows, total, compared, cols: PtrInt;
+  atol: double;
+  required, projOk: boolean;
+  ref: PSingleArray;
+  projected, ours, feat: TSingleDynArray;
+  cmp: TInferCompare;
+  stages: array[0..4] of RawUtf8;
+  timer: TPrecisionTimer;
+begin
+  dir := ModelFolder('Parakeet encoder');
+  if dir = '' then
+    exit;
+  enc := TParakeetEncoder.Create(dir, fFast);
+  try
+    CheckUtf8((enc.Config.Hidden = ConfigValue('encoder', 'hidden')) and
+      (enc.Config.Layers = ConfigValue('encoder', 'layers')) and
+      (enc.Config.Heads = ConfigValue('encoder', 'heads')) and
+      (enc.Config.Ffn = ConfigValue('encoder', 'intermediate')) and
+      (enc.Config.ConvKernel = ConfigValue('encoder', 'conv_kernel')) and
+      (enc.Config.SubChannels = ConfigValue('encoder', 'subsampling_channels')) and
+      (1 shl enc.Config.SubStages = ConfigValue('encoder', 'subsampling_factor')) and
+      (enc.Config.SubFreq = 16) and
+      (enc.Config.DecoderHidden = ConfigValue('decoder', 'hidden')) and
+      (enc.Config.Vocab = ConfigValue('decoder', 'vocab')) and
+      (enc.Config.Blank = ConfigValue('decoder', 'blank')),
+      'encoder config: hidden %, layers %', [enc.Config.Hidden, enc.Config.Layers]);
+    // the stages the reference keeps: the subsampled rows, three layers (named
+    // as Encode names them) and the projected rows
+    dumped := fRef.Manifest^.A['dump_layers'];
+    if not CheckUtf8(dumped^.Count = 3, 'dump_layers: %', [dumped^.Count]) then
+      exit;
+    stages[0] := 'subsampling';
+    for i := 0 to 2 do
+    begin
+      n := VariantToIntegerDef(dumped^.Values[i], -1);
+      // first, middle and last layer, as the generator picks them
+      case i of
+        0:
+          l := 0;
+        1:
+          l := enc.Config.Layers div 2 - 1;
+      else
+        l := enc.Config.Layers - 1;
+      end;
+      CheckUtf8(n = l, 'dump_layers[%] = %, % expected', [i, n, l]);
+      if n < 10 then
+        stages[i + 1] := FormatUtf8('layer0%', [n])
+      else
+        stages[i + 1] := FormatUtf8('layer%', [n]);
+    end;
+    stages[4] := 'projected';
+    if not KnownCases(cases) then
+      exit;
+    for i := 0 to cases^.Count - 1 do
+    begin
+      c := _Safe(cases^.Values[i]);
+      name := c^.U['name'];
+      feats := fRef.F32(name + '/features', n);
+      frames := c^.I['frames'];
+      valid := c^.I['valid_frames'];
+      rows := c^.I['encoder_valid'];
+      // the reference keeps every encoder row, the padded ones past rows
+      // included; Encode gives the valid ones, so only they are compared
+      total := c^.I['encoder_frames'];
+      // the shapes first: everything below indexes by them
+      if not CheckUtf8(ShapeIs(name + '/features', frames, enc.Config.MelBins) and
+         (n = enc.Config.MelBins * frames) and (valid > 0) and
+         (valid <= frames) and (enc.RowCount(valid) = rows) and
+         (enc.RowCount(frames) = total) and (rows <= total),
+         '% features: % values, % valid of % frames, % of % rows',
+         [name, n, valid, frames, rows, total]) then
+        continue;
+      // the cut case is the one with a padded row
+      CheckUtf8((name = 'de_cut') = (rows < total), '% padded rows: % of %',
+        [name, rows, total]);
+      fNames := nil;
+      fStates := nil;
+      fExpectRows := rows;
+      fBadShapes := '';
+      timer.Start;
+      enc.Encode(feats, frames, valid, projected, KeepShaped);
+      CheckUtf8(fBadShapes = '', '% states of another shape:%', [name, fBadShapes]);
+      AddConsole(FormatString('Parakeet encoder of %: % rows in %', [name, rows,
+        timer.Stop]));
+      if not CheckUtf8(length(projected) = rows * enc.Config.DecoderHidden,
+         '% rows: %', [name, length(projected)]) then
+        continue;
+      compared := 0;
+      projOk := false;
+      for s := 0 to high(stages) do
+      begin
+        if s = high(stages) then
+        begin
+          stage := name + '/projected';
+          cols := enc.Config.DecoderHidden;
+        end
+        else
+        begin
+          stage := name + '/encoder/' + stages[s];
+          cols := enc.Config.Hidden;
+        end;
+        // the short clip keeps every stage, the others the subsampled rows,
+        // the last layer and the projected rows
+        required := (name = 'de_short') or (s = 0) or (s >= high(stages) - 1);
+        if fRef.IndexOf(stage) < 0 then
+        begin
+          CheckUtf8(not required, '% missing', [stage]);
+          continue;
+        end;
+        ref := fRef.F32(stage, n);
+        if not CheckUtf8(ShapeIs(stage, total, cols) and (State(stages[s]) <> nil),
+           '% %: % values', [name, stages[s], n]) then
+          continue;
+        if s = high(stages) then
+          projOk := true;
+        inc(compared);
+        // the subsampled rows reach about 7300 (rms 370): a value near 0 there is
+        // the difference of large terms in a float sum of 4096 products, 0.01 off
+        // (measured: 0.0103 on de_long) - the layers norm them back to about 1
+        atol := 1e-3;
+        if s = 0 then
+          atol := 5e-2;
+        cmp := InferCompare(State(stages[s]), ref, rows * cols, atol, 1e-3);
+        CheckUtf8(InferCompareOk(cmp), '% %: %', [name, stages[s],
+          InferCompareText(cmp)]);
+        AddConsole(FormatString('Parakeet encoder % %: %', [name, stages[s],
+          InferCompareText(cmp)]));
+      end;
+      CheckUtf8(compared >= 2, '% stages compared', [compared]);
+      // the projected rows of the reference are the shape checked above
+      if not projOk then
+        continue;
+      // the whole way from the WAV file: our features, the same rows
+      if not OurFeatures(c, feat, frames, valid) or
+         not CheckUtf8((frames = c^.I['frames']) and (valid = c^.I['valid_frames']),
+           '% our frames', [name]) then
+        continue;
+      enc.Encode(pointer(feat), frames, valid, ours);
+      if not CheckUtf8(length(ours) = length(projected), '% our rows', [name]) then
+        continue;
+      ref := fRef.F32(name + '/projected', n);
+      cmp := InferCompare(pointer(ours), ref, rows * enc.Config.DecoderHidden,
+        1e-3, 1e-3);
+      CheckUtf8(InferCompareOk(cmp), '% from the WAV: %', [name,
+        InferCompareText(cmp)]);
+      AddConsole(FormatString('Parakeet encoder % from the WAV: %', [name,
+        InferCompareText(cmp)]));
+    end;
+  finally
+    enc.Free;
+  end;
+end;
+
+
+// the relative attention in double, straight from its definition
+procedure NaiveAttention(q, k, v, p: PSingleArray; n, heads, d: PtrInt;
+  u, bv: PSingleArray; out aOut: TDoubleDynArray);
+var
+  hd, i, j, e, w: PtrInt;
+  sc: TDoubleDynArray;
+  m, sum, a: double;
+begin
+  w := heads * d;
+  aOut := nil;
+  SetLength(aOut, n * w);
+  SetLength(sc, n);
+  for hd := 0 to heads - 1 do
+    for i := 0 to n - 1 do
+    begin
+      m := -1e300;
+      for j := 0 to n - 1 do
+      begin
+        a := 0;
+        for e := 0 to d - 1 do
+          // row n - 1 - (i - j) of the table holds position i - j
+          a := a + (q^[i * w + hd * d + e] + u^[hd * d + e]) * k^[j * w + hd * d + e] +
+            (q^[i * w + hd * d + e] + bv^[hd * d + e]) *
+            p^[(n - 1 - (i - j)) * w + hd * d + e];
+        sc[j] := a / Sqrt(d);
+        if sc[j] > m then
+          m := sc[j];
+      end;
+      sum := 0;
+      for j := 0 to n - 1 do
+      begin
+        sc[j] := Exp(sc[j] - m);
+        sum := sum + sc[j];
+      end;
+      for e := 0 to d - 1 do
+      begin
+        a := 0;
+        for j := 0 to n - 1 do
+          a := a + sc[j] / sum * v^[j * w + hd * d + e];
+        aOut[i * w + hd * d + e] := a;
+      end;
+    end;
+end;
+
+procedure TTestInferParakeet.ParakeetRelativeAttention;
+var
+  q, k, v, p, u, bv, y: TSingleDynArray;
+  want: TDoubleDynArray;
+  n, w, i, j, e: PtrInt;
+  seed: cardinal;
+  worst, d: double;
+
+  function Next: single;
+  begin
+    seed := seed * 1664525 + 1013904223;
+    result := (integer(seed shr 8) and $ffff) / 32768 - 1;
+  end;
+
+begin
+  // three frames, one head of 4: no content (q = k = 0), the position term
+  // alone - the table row of position x holds 10 x in its first value, the
+  // position bias picks it, value j is the unit vector j: query i weighs key
+  // j by softmax over j of 10 (i - j) / 2
+  n := 3;
+  w := 4;
+  SetLength(q, n * w);
+  SetLength(k, n * w);
+  SetLength(v, n * w);
+  SetLength(p, (2 * n - 1) * w);
+  SetLength(u, w);
+  SetLength(bv, w);
+  SetLength(y, n * w);
+  for j := 0 to n - 1 do
+    v[j * w + j] := 1;
+  for i := 0 to 2 * n - 2 do
+    p[i * w] := 10 * (n - 1 - i); // row i: position n - 1 - i
+  bv[0] := 1;
+  ParakeetAttention(fFast, pointer(q), pointer(k), pointer(v), pointer(p), n, 1, w,
+    pointer(u), pointer(bv), pointer(y));
+  NaiveAttention(pointer(q), pointer(k), pointer(v), pointer(p), n, 1, w,
+    pointer(u), pointer(bv), want);
+  worst := 0;
+  for i := 0 to n * w - 1 do
+  begin
+    // a NaN never compares greater: count it as the worst
+    if IsNonFiniteSingle(y[i]) then
+      d := 1e30
+    else
+      d := Abs(y[i] - want[i]);
+    if d > worst then
+      worst := d;
+  end;
+  CheckUtf8(worst < 1e-6, 'three frames: %', [worst]);
+  // key 0 weighs most for the first and the last query: 5 (i - j) falls
+  // with j; the reverse shift (j - i) would favour key 2
+  Check((y[2 * w + 0] > 0.99) and (y[0 * w + 0] > 0.99), 'i - j, not j - i');
+  // 70 frames (a block of 64 query rows and one of 6), two heads of 8, values
+  // of a fixed sequence
+  n := 70;
+  w := 16;
+  seed := 12345;
+  SetLength(q, n * w);
+  SetLength(k, n * w);
+  SetLength(v, n * w);
+  SetLength(p, (2 * n - 1) * w);
+  SetLength(u, w);
+  SetLength(bv, w);
+  SetLength(y, n * w);
+  for i := 0 to n * w - 1 do
+  begin
+    q[i] := Next;
+    k[i] := Next;
+    v[i] := Next;
+  end;
+  for i := 0 to (2 * n - 1) * w - 1 do
+    p[i] := Next;
+  for e := 0 to w - 1 do
+  begin
+    u[e] := Next;
+    bv[e] := Next;
+  end;
+  ParakeetAttention(fFast, pointer(q), pointer(k), pointer(v), pointer(p), n, 2, 8,
+    pointer(u), pointer(bv), pointer(y));
+  NaiveAttention(pointer(q), pointer(k), pointer(v), pointer(p), n, 2, 8,
+    pointer(u), pointer(bv), want);
+  worst := 0;
+  for i := 0 to n * w - 1 do
+  begin
+    // a NaN never compares greater: count it as the worst
+    if IsNonFiniteSingle(y[i]) then
+      d := 1e30
+    else
+      d := Abs(y[i] - want[i]);
+    if d > worst then
+      worst := d;
+  end;
+  CheckUtf8(worst < 1e-5, '70 frames: %', [worst]);
+end;
+
+procedure TTestInferParakeet.ParakeetGreedyCorners;
+var
+  g: TScriptedGreedy;
+  st: TParakeetSteps;
+  script: TIntegerDynArray;
+  i: PtrInt;
+begin
+  g := TScriptedGreedy.Create;
+  try
+    // nothing to read: no step, the decoder never runs
+    g.Run([S_WORD, 1], 0, 100, st);
+    Check((st.Count = 0) and (g.Predicted = nil) and (g.Frames = nil), 'no rows');
+    // the start from the zero state; blanks keep the decoder's output, a word
+    // runs it again; a blank of duration 0 advances one row
+    g.Run([S_BLANK, 0, S_BLANK, 2, S_WORD, 1, S_BLANK, 1], 5, 100, st);
+    CheckUtf8(IntsText(g.Predicted) = '9,7', 'predicted %', [IntsText(g.Predicted)]);
+    CheckUtf8((IntsText(st.Tokens) = '9,9,7,9') and
+      (IntsText(st.Durations) = '1,2,1,1') and (IntsText(st.Frames) = '0,1,3,4'),
+      'blanks: % / % / %', [IntsText(st.Tokens), IntsText(st.Durations),
+      IntsText(st.Frames)]);
+    // ten words of duration 0 stay on row 0: no limit of tokens per row
+    SetLength(script, 22);
+    for i := 0 to 9 do
+    begin
+      script[2 * i] := S_WORD;
+      script[2 * i + 1] := 0;
+    end;
+    script[20] := S_BLANK;
+    script[21] := 1;
+    g.Run(script, 2, 100, st);
+    CheckUtf8((st.Count = 12) and (IntsText(st.Frames) = '0,0,0,0,0,0,0,0,0,0,0,1') and
+      (length(g.Predicted) = 11), 'chain of 0: % steps, frames %, % predicted',
+      [st.Count, IntsText(st.Frames), length(g.Predicted)]);
+    // the steps and the start token stop at the maximum length
+    g.Run(script, 2, 8, st);
+    CheckUtf8((st.Count = 7) and (IntsText(st.Frames) = '0,0,0,0,0,0,0'),
+      'max length: % steps', [st.Count]);
+    // a last duration past the valid rows ends the search, the decoder does
+    // not run for its word
+    g.Run([S_WORD, 4], 2, 100, st);
+    CheckUtf8((st.Count = 1) and (IntsText(st.Durations) = '4') and
+      (IntsText(g.Predicted) = '9'), 'past the end: % steps, predicted %',
+      [st.Count, IntsText(g.Predicted)]);
+    // the end token ends the search on its step
+    g.Run([S_WORD, 1, S_EOS, 1], 10, 100, st);
+    CheckUtf8((IntsText(st.Tokens) = '7,3') and (IntsText(g.Frames) = '0,1'),
+      'end token: %', [IntsText(st.Tokens)]);
+    // a word of duration 0 at the last row: the decoder runs, the search goes on
+    g.Run([S_WORD, 0, S_BLANK, 1], 1, 100, st);
+    CheckUtf8((IntsText(st.Tokens) = '7,9') and (IntsText(st.Frames) = '0,0') and
+      (IntsText(g.Predicted) = '9,7'), 'last row: % / %', [IntsText(st.Tokens),
+      IntsText(g.Predicted)]);
+  finally
+    g.Free;
+  end;
+end;
+
+procedure TTestInferParakeet.ParakeetDecoder;
+var
+  dir: TFileName;
+  enc: TParakeetEncoder;
+  dec: TParakeetDecoder;
+  text: TParakeetText;
+  cases, c, toks: PDocVariantData;
+  name, got: RawUtf8;
+  i, j, n, rows, total, frames, valid, bad, f, sum: PtrInt;
+  projected, ref: PSingleArray;
+  refSteps, refDurs: PIntegerArray;
+  logits, ours, feat: TSingleDynArray;
+  st: TParakeetSteps;
+  ids: TIntegerDynArray;
+  cmp: TInferCompare;
+  timer: TPrecisionTimer;
+  ok: boolean;
+begin
+  dir := ModelFolder('Parakeet decoder');
+  if dir = '' then
+    exit;
+  enc := nil;
+  text := nil;
+  dec := TParakeetDecoder.Create(dir, fFast);
+  try
+    enc := TParakeetEncoder.Create(dir, fFast);
+    text := TParakeetText.Create(dir + 'tokenizer.json');
+    CheckUtf8((dec.Config.Start = ConfigValue('decoder', 'start')) and
+      (dec.Config.Eos = ConfigValue('decoder', 'eos')) and
+      (dec.Config.DecoderLayers = ConfigValue('decoder', 'layers')) and
+      (IntsText(dec.Config.Durations) = '0,1,2,3,4') and
+      (text.Count = dec.Config.Blank), 'decoder config: start %, eos %, % pieces',
+      [dec.Config.Start, dec.Config.Eos, text.Count]);
+    if not KnownCases(cases) then
+      exit;
+    for i := 0 to cases^.Count - 1 do
+    begin
+      c := _Safe(cases^.Values[i]);
+      name := c^.U['name'];
+      rows := c^.I['encoder_valid'];
+      total := c^.I['encoder_frames'];
+      frames := c^.I['frames'];
+      // every row of the encoder, the padded ones last: Decode reads the
+      // valid ones and bounds the steps by all of them
+      projected := fRef.F32(name + '/projected', n);
+      if not CheckUtf8(ShapeIs(name + '/projected', total, dec.Config.DecoderHidden)
+         and (rows > 0) and (rows <= total) and (dec.RowCount(frames) = total),
+         '% projected: % values, % of % rows', [name, n, rows, total]) then
+        continue;
+      // the joint logits of the start token on row 0
+      if name = 'de_short' then
+      begin
+        logits := dec.StartLogits(projected);
+        ref := fRef.F32(name + '/logits_first', n);
+        if CheckUtf8(n = length(logits), 'logits_first: % values', [n]) then
+        begin
+          cmp := InferCompare(pointer(logits), ref, n, 1e-3, 1e-3);
+          CheckUtf8(InferCompareOk(cmp), 'logits_first: %', [InferCompareText(cmp)]);
+          AddConsole(FormatString('Parakeet start logits: %', [InferCompareText(cmp)]));
+        end;
+      end;
+      // every step on the reference's rows: the start token first, duration 0
+      timer.Start;
+      dec.Decode(projected, rows, frames, st);
+      AddConsole(FormatString('Parakeet decoder of %: % steps in %', [name,
+        st.Count, timer.Stop]));
+      refSteps := fRef.I32(name + '/steps', n);
+      refDurs := fRef.I32(name + '/durations', j);
+      if not CheckUtf8((n = j) and (n = c^.I['steps']) and (n = st.Count + 1) and
+         (refSteps^[0] = dec.Config.Start) and (refDurs^[0] = 0), '% steps: ' +
+         '% of the reference, % ours', [name, n, st.Count]) then
+        continue;
+      bad := 0;
+      for j := 0 to st.Count - 1 do
+        if (st.Tokens[j] <> refSteps^[j + 1]) or
+           (st.Durations[j] <> refDurs^[j + 1]) then
+          inc(bad);
+      CheckUtf8(bad = 0, '% steps: % differ', [name, bad]);
+      // the timestamps: the row of each step is the sum of the durations
+      // before it, the last one inside the valid rows
+      bad := 0;
+      sum := 0;
+      for f := 0 to st.Count - 1 do
+      begin
+        if st.Frames[f] <> sum then
+          inc(bad);
+        inc(sum, st.Durations[f]);
+      end;
+      CheckUtf8((bad = 0) and (st.Count > 0) and (st.Frames[st.Count - 1] < rows)
+        and (sum >= rows),
+        '% frames: % differ, end at %', [name, bad, sum]);
+      // the tokens and the text of the processor
+      toks := c^.A['tokens'];
+      ids := nil;
+      for j := 0 to st.Count - 1 do
+        if st.Tokens[j] <> dec.Config.Blank then
+        begin
+          SetLength(ids, length(ids) + 1);
+          ids[high(ids)] := st.Tokens[j];
+        end;
+      ok := length(ids) = toks^.Count;
+      if ok then
+        for j := 0 to high(ids) do
+          if ids[j] <> VariantToIntegerDef(toks^.Values[j], -1) then
+            ok := false;
+      CheckUtf8(ok, '% tokens: % of %', [name, length(ids), toks^.Count]);
+      got := text.Decode(ids);
+      CheckUtf8(got = c^.U['text'], '% text: "%" <> "%"', [name, got, c^.U['text']]);
+      AddConsole(FormatString('Parakeet text of %: %', [name, got]));
+      // the whole way from the WAV file: the same steps
+      if not OurFeatures(c, feat, frames, valid) or
+         not CheckUtf8((frames = c^.I['frames']) and (valid = c^.I['valid_frames']),
+           '% our frames', [name]) then
+        continue;
+      enc.Encode(pointer(feat), frames, valid, ours);
+      if not CheckUtf8(length(ours) = rows * dec.Config.DecoderHidden,
+         '% our rows', [name]) then
+        continue;
+      dec.Decode(pointer(ours), rows, frames, st);
+      bad := 0;
+      if st.Count + 1 = n then
+        for j := 0 to st.Count - 1 do
+          if (st.Tokens[j] <> refSteps^[j + 1]) or
+             (st.Durations[j] <> refDurs^[j + 1]) then
+            inc(bad);
+      CheckUtf8((st.Count + 1 = n) and (bad = 0), '% from the WAV: % steps, % ' +
+        'differ', [name, st.Count, bad]);
+    end;
+  finally
+    text.Free;
+    enc.Free;
+    dec.Free;
+  end;
+end;
+
+end.

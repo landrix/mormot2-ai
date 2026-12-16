@@ -120,11 +120,22 @@ Qwen3-ASR  (Alibaba Cloud, Qwen team)  (MODEL INTERFACE, NOT CODE)
   https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf
   https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf
 
+Parakeet TDT  (NVIDIA)  (MODEL INTERFACE, NOT CODE)
+  The encoder, decoder and greedy search of mormot.ai.infer.model.parakeet are
+  written anew after the modeling and generation code of transformers 5.19.0
+  (modeling_parakeet.py, generation_parakeet.py, Apache-2.0; read, not
+  copied). The checkpoint nvidia/parakeet-tdt-0.6b-v3 (revision
+  541d1f99c6b0c3cd0b11a95167540bb8edefd82b, CC-BY-4.0) is read at runtime and
+  not part of this repository (vendor/models/, gitignored).
+  tests/data/infer-ref/asr-parakeet holds features, encoder states, logits and
+  the token, duration and text outputs computed with it; no weights.
+  https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+
 Speech clips  (Sven Harazim)  (OWN RECORDINGS)
   tests/data/asr/de_short.wav and de_long.wav (the author's own voice) and their
   transcripts in tests/data/asr/transcripts.json are dedicated to the public
   domain under CC0 1.0 Universal; so are the values derived from them in
-  tests/data/infer-ref/asr-qwen3.
+  tests/data/infer-ref/asr-qwen3, asr-qwen3-1.7b and asr-parakeet.
   https://creativecommons.org/publicdomain/zero/1.0/
 
 Qwen3-TTS reference data  (flydev-fr; model by Alibaba Cloud, Qwen team)  (ADOPTED TEST DATA)

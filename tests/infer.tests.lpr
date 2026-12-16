@@ -32,7 +32,8 @@ uses
   test.infer.vulkan,
   test.infer.cuda,
   test.infer.audio,
-  test.infer.asr;
+  test.infer.asr,
+  test.infer.parakeet;
 
 type
   TInferTests = class(TSynTestsLogged)
@@ -63,6 +64,7 @@ begin
     TTestInferAudio,
     TTestInferAsr,
     TTestInferAsr17,
+    TTestInferParakeet,
     TTestInferAsrText,
     TTestAsrApi
   ]);

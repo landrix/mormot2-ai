@@ -454,6 +454,17 @@ for Qwen3-ASR-1.7B (4.08 GB in BF16, about 8 GB in float32) and writes
 `tests/data/infer-ref/asr-qwen3-1.7b`; both manifests keep the model configuration
 (encoder and decoder sizes) that the tests compare the engine with.
 
+`asr-parakeet` loads the whole Parakeet TDT 0.6B v3 checkpoint (2.5 GB in float32) in
+the same Mac venv and writes `tests/data/infer-ref/asr-parakeet`: features, the subsampled
+rows, layers 0, 11 and 23 (the other cases only the last), the projected rows, the joint
+logits of the start token, and every step of `generate` (blanks included) with its
+duration and the decoded text, for both clips and for `de_cut`, the short clip cut to
+61,440 samples so that its last encoder row is padding; copy that folder back.
+
+```bash
+HF_HOME=~/remote-toolchains/asr/hf ~/remote-toolchains/asr/venv/bin/python tools/infer-ref/make_reference_asr.py asr-parakeet
+```
+
 `asr-qwen3-text` needs only the tokenizer and processor files of the 0.6B revision
 (no weights, no clips) and was made in the same Mac venv:
 
