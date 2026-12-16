@@ -16,6 +16,11 @@ Targets (all of them when called without arguments):
                   the logits of the first generated token, the greedy tokens; and
                   the projector rows of the long clip cut to 799, 800 and 801 frames
   asr-qwen3-1.7b  tests/data/infer-ref/asr-qwen3-1.7b: the same for Qwen3-ASR-1.7B
+  asr-parakeet    tests/data/infer-ref/asr-parakeet: Parakeet TDT 0.6B v3 on the same
+                  clips: the processor's features, the encoder stages (subsampling,
+                  three layers, the last one, the projection to the joint), the joint
+                  logits of the first step and the greedy steps of transformers'
+                  generate (tokens with blanks, durations) and their text
   asr-qwen3-text  tests/data/infer-ref/asr-qwen3-text: the text side of the Qwen3-ASR
                   processor (tokenizer files only): prompt ids for contexts, languages
                   and audio lengths, the resolution of a language argument,
@@ -612,13 +617,145 @@ def bytes_to_unicode():
     return dict(zip(bs, (chr(c) for c in cs)))
 
 
+# 48 encoder rows of 8 frames of 160 samples: the processor adds one frame, the
+# encoder one row, which is padding
+PARAKEET_CUT = 48 * 8 * 160
+
+PARAKEET_MODEL_FILES = ["config.json", "generation_config.json", "model.safetensors",
+                        "processor_config.json", "tokenizer.json", "tokenizer_config.json"]
+
+
+def asr_parakeet():
+    """Parakeet TDT 0.6B v3 on the German clips of tests/data/asr (transformers, CPU,
+    float32, eager attention): the processor's features and valid frames, the
+    subsampled rows, the outputs of the first, a middle and the last encoder layer
+    (short clip; the last layer for both), the encoder rows projected for the joint,
+    the joint logits of the first step (the start token on frame 0) and the steps of
+    generate: the token of each step (blanks included, the start token first) and
+    its duration, with the processor's text; a third case cuts the short clip to
+    PARAKEET_CUT samples, a multiple of 8 frames, so that its last encoder row is
+    padding (the rows past encoder_valid are stored but are not compared)"""
+    import soundfile as sf
+    from huggingface_hub import snapshot_download
+    from transformers import AutoProcessor, ParakeetForTDT
+    snap = snapshot_download(PARAKEET_ID, revision=PARAKEET_REVISION,
+                             allow_patterns=PARAKEET_MODEL_FILES)
+    proc = AutoProcessor.from_pretrained(snap)
+    model = ParakeetForTDT.from_pretrained(snap, dtype=torch.float32,
+                                           attn_implementation="eager")
+    model.eval()
+    enc = model.encoder
+    ecfg = model.config.encoder_config
+    layers = ecfg.num_hidden_layers
+    dump_layers = (0, layers // 2 - 1, layers - 1)
+    hid = ecfg.hidden_size
+    dec = model.config.decoder_hidden_size
+    vocab = model.config.vocab_size
+    with open(os.path.join(CLIPS, "transcripts.json"), encoding="utf-8") as f:
+        transcripts = json.load(f)
+    blob = mr.Blob()
+    cases = []
+    runs = [(os.path.splitext(c["file"])[0], c, None) for c in transcripts["clips"]]
+    runs.append(("de_cut", next(c for c in transcripts["clips"]
+                                if c["file"] == "de_short.wav"), PARAKEET_CUT))
+    for name, clip, cut in runs:
+        wav, sr = sf.read(os.path.join(CLIPS, clip["file"]), dtype="float32")
+        if sr != SAMPLE_RATE or wav.ndim != 1:
+            raise ValueError(f"{name}: {sr} Hz, shape {wav.shape}")
+        if cut is not None:
+            if cut > len(wav):
+                raise ValueError(f"{name}: {cut} samples of {len(wav)}")
+            wav = wav[:cut]
+        inputs = proc(wav, sampling_rate=SAMPLE_RATE, return_tensors="pt")
+        feats = inputs["input_features"]
+        mask = inputs["attention_mask"]
+        stages = {}
+        hooks = [enc.subsampling.register_forward_hook(
+            lambda m, a, o: stages.__setitem__("subsampling", o[0].clone()))]
+        for l in dump_layers:
+            hooks.append(enc.layers[l].register_forward_hook(
+                lambda m, a, o, l=l: stages.__setitem__(
+                    f"layer{l:02d}", (o[0] if isinstance(o, tuple) else o)[0].clone())))
+        try:
+            audio = model.get_audio_features(input_features=feats, attention_mask=mask,
+                                             output_attention_mask=True)
+        finally:
+            for h in hooks:
+                h.remove()
+        rows = audio.last_hidden_state[0]
+        frames = int(audio.attention_mask.sum())
+        if cut is not None and frames >= rows.shape[0]:
+            raise ValueError(f"{name}: no padded encoder row ({frames} of {rows.shape[0]})")
+        blob.add(f"{name}/features", feats[0].numpy(),
+                 "[T, 128]: the processor's normalised log-mel features")
+        blob.add(f"{name}/encoder/subsampling", stages["subsampling"].numpy(),
+                 f"[N, {hid}]: the subsampled rows entering layer 0")
+        for l in dump_layers:
+            if name == "de_short" or l == dump_layers[-1]:
+                blob.add(f"{name}/encoder/layer{l:02d}", stages[f"layer{l:02d}"].numpy(),
+                         f"[N, {hid}]: the output of encoder layer {l}")
+        blob.add(f"{name}/projected", audio.pooler_output[0].numpy(),
+                 f"[N, {dec}]: the encoder rows projected for the joint")
+        # the joint on frame 0 with the start token: one step of the decoder
+        start = model.generation_config.decoder_start_token_id
+        if name == "de_short":
+            out = model(encoder_outputs=audio, decoder_input_ids=torch.tensor([[start]]))
+            blob.add(f"{name}/logits_first", out.logits[0, 0].numpy(),
+                     f"[{vocab} + durations]: the joint logits of the start token on frame 0")
+        gen = model.generate(input_features=feats, attention_mask=mask,
+                             return_dict_in_generate=True)
+        seq = gen.sequences[0]
+        durs = gen.durations[0]
+        blob.add(f"{name}/steps", seq.numpy().astype(np.int32),
+                 "the token of each step of generate, blanks included, the start token first")
+        blob.add(f"{name}/durations", durs.numpy().astype(np.int32),
+                 "the duration of each step in encoder frames (0 for the start token)")
+        text = proc.decode(seq, skip_special_tokens=True)
+        tokens = [int(t) for t in seq[1:] if int(t) != model.config.blank_token_id]
+        cases.append({
+            "name": name, "clip": clip["file"], "samples": int(len(wav)),
+            "cut_samples": cut,
+            "frames": int(feats.shape[1]), "valid_frames": int(mask.sum()),
+            "encoder_frames": int(rows.shape[0]), "encoder_valid": frames,
+            "steps": int(seq.shape[0]), "tokens": tokens,
+            "text": text, "spoken": clip["text"] if cut is None else None})
+        print(f"  {name}: {feats.shape[1]} frames, {rows.shape[0]} encoder rows, "
+              f"{seq.shape[0]} steps, {len(tokens)} tokens: {text!r}")
+    manifest = {
+        "dataset": "asr-parakeet",
+        "environment": environment(),
+        "model": {"id": PARAKEET_ID, "revision": PARAKEET_REVISION,
+                  "files": {n: mr.sha256_file(os.path.join(snap, n))
+                            for n in PARAKEET_MODEL_FILES}},
+        "clips": {c["file"]: mr.sha256_file(os.path.join(CLIPS, c["file"]))
+                  for c in transcripts["clips"]},
+        "config": {
+            "encoder": {"hidden": hid, "layers": layers,
+                        "heads": ecfg.num_attention_heads,
+                        "intermediate": ecfg.intermediate_size,
+                        "conv_kernel": ecfg.conv_kernel_size,
+                        "subsampling_channels": ecfg.subsampling_conv_channels,
+                        "subsampling_factor": ecfg.subsampling_factor,
+                        "scale_input": bool(ecfg.scale_input)},
+            "decoder": {"hidden": dec, "layers": model.config.num_decoder_layers,
+                        "vocab": vocab, "blank": model.config.blank_token_id,
+                        "durations": list(model.config.durations),
+                        "start": int(model.generation_config.decoder_start_token_id),
+                        "eos": model.generation_config.eos_token_id}},
+        "dump_layers": list(dump_layers),
+        "cases": cases,
+    }
+    blob.write(os.path.join(mr.OUT, "asr-parakeet"), manifest)
+
+
 def asr_qwen3_17():
     """asr-qwen3 for Qwen3-ASR-1.7B"""
     asr_qwen3(QWEN_17_ID, QWEN_17_REVISION, "asr-qwen3-1.7b")
 
 
 TARGETS = {"asr-frontend": asr_frontend, "asr-audio": asr_audio, "asr-qwen3": asr_qwen3,
-           "asr-qwen3-1.7b": asr_qwen3_17, "asr-qwen3-text": asr_qwen3_text}
+           "asr-qwen3-1.7b": asr_qwen3_17, "asr-qwen3-text": asr_qwen3_text,
+           "asr-parakeet": asr_parakeet}
 
 if __name__ == "__main__":
     torch.set_grad_enabled(False)

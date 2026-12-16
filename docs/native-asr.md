@@ -14,8 +14,13 @@ of the `qwen-asr` package (`asr-qwen-asr`). A5 step 1 done (2026-12-16, branch
 `feat/asr-a5`): the decoder runs on Vulkan or CUDA (`TNativeAsrQwen3.Device`) with the
 same texts as on the CPU, and in Q8_0 on the CPU; the encoder stays on the CPU. A6 done
 (2026-12-16, branch `feat/asr-a6`): Qwen3-ASR-1.7B runs with the same code and passes
-every check of the 0.6B model against its own reference (`asr-qwen3-1.7b`). Next: phase B
-(Parakeet); a GPU encoder only if measurements ask for it (see A5).
+every check of the 0.6B model against its own reference (`asr-qwen3-1.7b`). B1 to B3
+done (2026-12-16, branch `feat/asr-b`, `mormot.ai.infer.model.parakeet`): Parakeet TDT
+0.6B v3 on the CPU - our front end, the FastConformer encoder, the TDT decoder and the
+text give every step, duration and text of transformers on both clips and on a cut
+of the short one with a padded encoder row (`asr-parakeet`).
+Next: B4 (Parakeet behind `IAsrTranscriber`, Parakeet Ultra); a GPU encoder only if
+measurements ask for it (see A5).
 The speech clips of A0 are the author's own recordings under CC0 1.0 (NOTICE).
 
 ## Goal
@@ -130,17 +135,39 @@ shows them (the research notes on them are kept locally).
   very long audio).
 - TDT decoder: embedding 8193×640 (blank row zero), 2-layer LSTM 640, joint
   `head(ReLU(enc_proj(f) + pred_proj(g)))` → 8193 token/blank logits + 5 duration logits
-  (durations 0..4). Greedy: blank does not advance the LSTM; `t += duration`. The corner
-  cases (chains of duration 0, a limit of symbols per frame, blank with duration 0) are
-  decided in B3 from oracle runs of transformers and of NeMo, with unit tests of their
-  own. One encoder frame = 80 ms (timestamps come free; the frame is recorded before
-  advancing).
+  (durations 0..4). Greedy: blank does not advance the LSTM; `t += duration`. One encoder
+  frame = 80 ms (timestamps come free; the frame is recorded before advancing).
+  Corner cases, our rules since B3: the search starts with the blank from the zero LSTM
+  state; a blank of duration 0 advances 1 frame; any other token of duration 0 stays on
+  its frame, with no limit of tokens per frame (`max_symbols_per_step` only bounds the
+  length: 10 steps per encoder row of the whole input, the start token counted);
+  `<|endoftext|>` (id 3) ends the search; the argmax takes the first of equal values.
+  Only the list of durations 0, 1, 2 ... is accepted (the duration logit's index is the
+  number of frames; another list is refused when the model loads).
+  What the reference data back: every step and duration of the three cases in
+  `asr-parakeet` - among them chains of up to two words of duration 0 on one row. None
+  of the cases ends on the end token or on the length bound, and the data cannot show a
+  blank of duration 0 (a blank that advances one frame is stored with duration 1 by both
+  sides, whatever the joint predicted); those rules are tested only on scripted networks (`ParakeetGreedyCorners`),
+  which check our code, not transformers. The rule for ties is not tested at all (the
+  scripted networks hand over the chosen indices; whether the reference steps met a
+  tie is not known, the data keep the logits of the first step only).
+  Not done: the cross-check with NeMo (not installed on the Mac; it may decide the
+  duration-0 chains differently).
 - Tokenizer: `tokenizer.json` with a `Metaspace` decoder; the existing SentencePiece-BPE
-  class (built for Gemma) refuses that pipeline. Parakeet only needs id → text.
+  class (built for Gemma) refuses that pipeline. Parakeet only needs id → text:
+  `TParakeetText` joins the pieces, U+2581 becomes a space, the space the first piece
+  starts with is dropped; a vocabulary with U+2581 inside a piece is refused, so the
+  space falls exactly where a piece begins with it. Our rule: the added tokens (`<unk>`,
+  `<pad>`, `<|endoftext|>` and the other control tokens) give no text.
 - Memory: full attention over 20 min = 15,000 frames is a 7.2 GB score tensor for eight
   heads in F32 (the relative scores before the shift almost twice that). The model card
-  names local attention [256, 256] for long audio. Plan: cap a call at a length that fits
-  a working-memory budget and split longer audio (A4); local attention only if needed.
+  names local attention [256, 256] for long audio. B2 never holds the whole tensor: each
+  head computes its scores in blocks of 64 query rows, the subsampling runs in pieces of
+  32 output rows, so the working memory of `Encode` grows with the length at about
+  90 KB per encoder row (11 KB per input frame; 1.3 GB for 20 minutes; counted from its
+  buffers, not measured) besides the 2.5 GB of weights. Long audio is still split (A4) for the transcriber; local attention
+  only if needed.
 
 ## Engine pieces
 
@@ -151,10 +178,10 @@ shows them (the research notes on them are kept locally).
 | Qwen3 decoder CPU/Vulkan/CUDA, `CreateStack`, `ForwardEmbeds` | yes: single-head `CreateStack` with config path `text_config`, prefix `model.language_model.`, embedding and head both `embed_tokens.weight` (tied) | — |
 | LayerNorm, GELU (erf), bidirectional attention (XLM-R) | yes; on the generic Vulkan/CUDA backends only `Linear` is offloaded | windows: one attention call per 104-token window, no mask kernel; the encoder stays on the CPU (A5), device kernels only if needed |
 | WAV reader, resampler, DFT, mel filterbank, log-mel variants | yes (A1, `mormot.ai.infer.audio`) | — |
-| Conv2d 3×3 s2 (im2col + matmul), depthwise Conv1d/Conv2d, GLU, BatchNorm fold | no | A3, B2 |
-| Relative-position attention + rel_shift | no | B2 |
-| LSTM cell, joint net, TDT greedy loop | no | B3 |
-| SentencePiece BPE detokenizer for Parakeet | probably (`tokenizer.spbpe`) | check in B3 |
+| Conv2d 3×3 s2 (im2col + matmul), depthwise Conv1d/Conv2d, GLU, BatchNorm fold | yes (A3, B2) | — |
+| Relative-position attention + rel_shift | yes (B2, `ParakeetAttention`) | — |
+| LSTM cell, joint net, TDT greedy loop | yes (B3, `TParakeetDecoder`, `TParakeetGreedy`) | — |
+| SentencePiece BPE detokenizer for Parakeet | yes (B3, `TParakeetText`: id → text only; `tokenizer.spbpe` refuses the Metaspace pipeline) | — |
 
 DFT instead of FFT: 400-point (Qwen) and 512-point (Parakeet) frames at 100 frames/s cost
 16 to 26 M multiply-adds per second of audio as a plain DFT; the second and third
@@ -210,7 +237,7 @@ this file, backlog, UPSTREAM_BASE/NOTICE with pinned revisions) before the commi
   (compared as mel power with a tolerance relative to the frame); the normalisation of transformers' `ParakeetFeatureExtractor`
   of a constant bin (silence) divides float32 noise by 1e-5 in the reference (-0.16
   everywhere) where the exact answer is 0 — ours gives 0; its effect on the encoder and
-  on blank emission is checked in B2/B3. With fewer than two valid frames the std counts
+  on blank emission is not checked (the cases of B2/B3 are speech). With fewer than two valid frames the std counts
   as 0 (our decision; what the reference does there is not checked). On the speech clips (`asr-qwen3`) the
   Whisper-style features match the processor's within 4.3e-5.
 - **A2 Decoder splice first** (needs no encoder of ours), done: `CreateStack(folder,
@@ -348,16 +375,57 @@ this file, backlog, UPSTREAM_BASE/NOTICE with pinned revisions) before the commi
 ### Phase B — Parakeet TDT v3 / Ultra
 
 - **B1 Front end** variant (pre-emphasis, symmetric window in 512, zero padding,
-  natural log with additive guard, per-feature normalisation).
+  natural log with additive guard, per-feature normalisation). Done: on the speech clips
+  our features are the processor's within 3.7e-5 (`ParakeetFeatures`; the frame counts
+  too: n div 160 valid, one padding frame).
 - **B2 FastConformer encoder on CPU**: dw_striding subsampling, rel-pos attention with
   rel_shift, conv module (GLU, depthwise, folded BatchNorm), macaron FF. Oracle per layer;
   a three-frame case checks that query i, key j selects relative position i - j. Working
   memory budget for the attention scores.
-- **B3 TDT decoder**: LSTM, joint, greedy TDT with the NeMo rules, Metaspace id → text,
-  token timestamps. Oracle: token, frame and duration sequences from transformers on the
+  Done (2026-12-16, `TParakeetEncoder` in `mormot.ai.infer.model.parakeet`): the
+  subsampling zeroes a step past the valid length of a stage and only the valid rows
+  enter the layers (our design); the CPU backend only, because the
+  attention hands per-call matrices to `Linear`. Against `asr-parakeet` (both clips and
+  `de_cut`, the short clip cut to 61,440 samples: 48 valid encoder rows of 49, the last
+  one padding, of which only the valid rows are compared): the layers the reference
+  keeps (0, 11 and 23 of the short clip, 23 of the others) within 2.4e-4, layer 23
+  within 5.7e-6, the projected rows within 2e-4, the same from our own features (FPC
+  3.2.4 and 3.2.2, Delphi 13); the subsampled rows within 0.0103 (they reach 7,300,
+  a value near 0 there is the difference of large float sums; the test allows 0.05 for
+  that stage only, 1e-3 elsewhere). `ParakeetRelativeAttention` checks position i - j on
+  three frames (key 0 wins for the first and the last query; the reverse shift fails the
+  test, counter-checked) and across the blocks of 64 rows against a plain double
+  computation. Memory: see the facts above.
+- **B3 TDT decoder**: LSTM, joint, greedy TDT, Metaspace id → text,
+  token timestamps. Oracle: token and duration sequences from transformers on the
   ordinary path; unit tests for the corners (initial predictor state, repeated blanks,
   ten consecutive duration-0 emissions, a last duration past the valid frames); one
   cross-check with NeMo.
+  Done (2026-12-16) except the NeMo cross-check: `TParakeetDecoder` (embedding, LSTM,
+  projector, joint), `TParakeetGreedy` (our rules, see the facts above),
+  `TParakeetText`. The joint logits of the start token within 1e-4; on all three cases
+  every step and duration equals the reference (27, 123 and 28 steps; `de_cut` bounds
+  the search by all 49 rows and reads the 48 valid ones), from the reference's rows
+  and from our own WAV -> features -> encoder; the frame of each step is the sum of the
+  durations before it; the text is the processor's - on `de_long` the spoken text word
+  for word (Qwen3-ASR: 2 word errors with 0.6B, 4 with 1.7B, in one piece). Corner cases
+  on scripted networks: no rows, the start state, blanks, ten words of duration 0 on one
+  row, the maximum length, a last duration past the valid rows, the end token, a word of
+  duration 0 on the last row.
+
+  Time for `de_long` (17.75 s of audio, CPU F32; the encoder includes the subsampling,
+  the front end is not counted):
+
+  | Machine, compiler | encoder | decoder (123 steps) |
+  |---|---|---|
+  | i9-14900K, FPC 3.2.2 Win64 | 1.86 s | 0.18 s |
+  | same machine, Delphi 13 | 2.06 s | 0.19 s |
+  | M5 Pro, FPC 3.2.4 | 1.05 s | 0.03 s |
+
+  The steps of the decoder are single rows, so on the 24 threads of the i9 they cost
+  more than on the M5 Pro; the whole clip is still 9x faster than real time there.
+  The reference set `asr-parakeet` (Mac, transformers 5.19.0) is deterministic: a second
+  run gives the same tensors.bin.
 - **B4 Parakeet Ultra**: mixed F16/F32 checkpoint, same code; the VAD head stays unused
   unless its wiring can be reproduced against an oracle (energy-based splitting from A4
   otherwise). Published Ultra numbers were measured with Moondream's runtime; our check is

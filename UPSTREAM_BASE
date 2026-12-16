@@ -533,6 +533,27 @@ never a build input.
     1.0.1, soundfile 0.14.0; full list tools/infer-ref/requirements-qwen-asr.txt).
     tensors.bin f324dae6a81fd097bd8de256ccba81ee1bca27a6d261d06dded3c3712e08146f;
     deterministic: two runs give the same file.
+  Dataset asr-parakeet (same generator, target asr-parakeet; slices B1 to B3) needs
+    the whole checkpoint of nvidia/parakeet-tdt-0.6b-v3 at the revision above; files
+    (sha256):
+    config.json                       e747b85e1bdfd300c8b8ac63bac8dd5221f8fe9bc275b48d06c735fcd6971b6e
+    generation_config.json            b141de6ec6d7f982ece13f98f604e3fe1807ea9c0e839185d0ab7064604209d0
+    model.safetensors                 3a2026366188c8c68598edbbff92f8d11590a08e0ae2e6775544e7b07d6a5e11
+    processor_config.json             8346a93a3b987fa1dec57a78f045cd0817d21786589a5a096b41a57a446fd1d7
+    tokenizer.json                    bd321b096832a3f270bd3b2a88823957920f1a5c5ada71114a26ea729d0cbe91
+    tokenizer_config.json             0b2fe0037599ee335f0b972fa682bf0ece74e4ccfec755cb7daa3405d3d3e874
+    Made on the Mac in the environment of asr-qwen3 (ParakeetForTDT, CPU float32,
+    eager attention, one thread), from the same clips and de_cut, the first 61,440
+    samples of de_short (48 valid encoder rows of 49) (2026-12-16): the processor's
+    features, the subsampled rows, encoder layers 0, 11 and 23, the projected rows,
+    the joint logits of the start token, and the token and duration of every step of
+    generate with the decoded text.
+    tensors.bin cf70dee321a6e96130872914309e22a2e3feb23744a57eae7e0661da5e20f8c6;
+    deterministic: two runs give the same file. tests/test.infer.parakeet.pas reads
+    it; the model tests need the files above under vendor/models/parakeet-tdt-0.6b-v3.
+    src/infer/mormot.ai.infer.model.parakeet.pas is written anew from transformers
+    5.19.0 modeling_parakeet.py and generation_parakeet.py (Apache-2.0, looked up
+    only) and checked against asr-parakeet.
 
   Rule: a new revision, model or environment means regenerating every dataset and
         updating this section in the same commit.
