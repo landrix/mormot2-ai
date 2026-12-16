@@ -298,6 +298,17 @@ type
     function Decode(const aIds: array of integer): RawUtf8;
     /// the ids of the vocabulary
     function Count: integer;
+    /// true when aId gives text in Decode: an id of the vocabulary that is
+    // not an added token
+    function HasText(aId: integer): boolean;
+    /// the ids of aSteps that give text (HasText, aEos never), at most
+    // aMaxTokens of them - our rules for a piece of a transcription
+    // - returns false when a further id gave text past aMaxTokens (cut before
+    // it, maybe within a word), or when the search stopped before aRows
+    // without the end token (its length bound): no steps for aRows > 0, or
+    // the last step ending before row aRows
+    function TextIds(const aSteps: TParakeetSteps; aRows, aEos,
+      aMaxTokens: PtrInt; out aIds: TIntegerDynArray): boolean;
   end;
 
 
@@ -1455,6 +1466,45 @@ end;
 function TParakeetText.Count: integer;
 begin
   result := length(fPieces);
+end;
+
+function TParakeetText.HasText(aId: integer): boolean;
+begin
+  result := (aId >= 0) and (aId < length(fPieces)) and (fPieces[aId] <> '');
+end;
+
+function TParakeetText.TextIds(const aSteps: TParakeetSteps; aRows, aEos,
+  aMaxTokens: PtrInt; out aIds: TIntegerDynArray): boolean;
+var
+  i, n, last: PtrInt;
+begin
+  result := true;
+  // the search stopped at its length bound: rows left unread
+  if aSteps.Count > 0 then
+  begin
+    last := aSteps.Count - 1;
+    if (aSteps.Tokens[last] <> aEos) and
+       (aSteps.Frames[last] + aSteps.Durations[last] < aRows) then
+      result := false;
+  end
+  else if aRows > 0 then
+    result := false;
+  aIds := nil;
+  SetLength(aIds, aSteps.Count);
+  n := 0;
+  for i := 0 to aSteps.Count - 1 do
+  begin
+    if (aSteps.Tokens[i] = aEos) or not HasText(aSteps.Tokens[i]) then
+      continue; // the blank, the end token, the other added tokens
+    if n >= aMaxTokens then
+    begin
+      result := false; // a token past the limit: cut before it
+      break;
+    end;
+    aIds[n] := aSteps.Tokens[i];
+    inc(n);
+  end;
+  SetLength(aIds, n);
 end;
 
 function TParakeetText.Decode(const aIds: array of integer): RawUtf8;

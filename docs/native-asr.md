@@ -19,8 +19,8 @@ done (2026-12-16, branch `feat/asr-b`, `mormot.ai.infer.model.parakeet`): Parake
 0.6B v3 on the CPU - our front end, the FastConformer encoder, the TDT decoder and the
 text give every step, duration and text of transformers on both clips and on a cut
 of the short one with a padded encoder row (`asr-parakeet`).
-Next: B4 (Parakeet behind `IAsrTranscriber`, Parakeet Ultra); a GPU encoder only if
-measurements ask for it (see A5).
+B4 first part done (`TNativeAsrParakeet` behind `IAsrTranscriber`, demo). Next: Parakeet
+Ultra; a GPU encoder only if measurements ask for it (see A5).
 The speech clips of A0 are the author's own recordings under CC0 1.0 (NOTICE).
 
 ## Goal
@@ -205,9 +205,12 @@ runs on Vulkan and CUDA through the existing
   mono float samples at any rate (resampled to 16 kHz); `TranscribeWav` takes a RIFF/WAVE
   file in memory (channels averaged).
 - `TAsrOptions`: language (code or name, '' = detected), context text, `PieceSeconds`
-  (default 30), `MaxNewTokens` (default 512).
+  (default 30, 1 to 300), `MaxNewTokens` (default 512). Parakeet is not told the
+  language (it is reported as given, any text) and ignores the context; its
+  `MaxNewTokens` counts the tokens that give text.
 - `TAsrResult`: text, language, pieces (start/end, text, language, tokens, complete),
-  audio length, encoder and decoding time, tokens.
+  audio length, encoder and decoding time, tokens. A piece is not complete when it hit
+  `MaxNewTokens`, or (Parakeet) when the search stopped at its length bound.
 - Long audio is split inside `Transcribe` by `AsrSplit` and joined by `AsrJoin`.
 - Later, outside this plan: OpenAI-wire `/v1/audio/transcriptions` in the gateway / MCP
   tool; Parakeet word times as an extension of `TAsrPiece`.
@@ -426,6 +429,17 @@ this file, backlog, UPSTREAM_BASE/NOTICE with pinned revisions) before the commi
   more than on the M5 Pro; the whole clip is still 9x faster than real time there.
   The reference set `asr-parakeet` (Mac, transformers 5.19.0) is deterministic: a second
   run gives the same tensors.bin.
+- **B4 Parakeet behind `IAsrTranscriber`**: done (2026-12-16, `TNativeAsrParakeet` in
+  `mormot.ai.asr.native`): the input rules of `TNativeAsrQwen3` (now shared), the chain
+  front end -> encoder -> greedy search -> text per piece. Our rules for the options: the
+  model is not told the language, a language of the options is reported as given; the
+  context is ignored; `MaxNewTokens` counts the tokens that give text (a piece cut there,
+  maybe within a word, is not complete; so is a piece whose search stopped at its length
+  bound before the last row); less than one frame (160 samples) gives an empty piece;
+  a 32-bit process is refused. Tests (`ParakeetTranscribe`): the text and tokens of the
+  reference for both clips, a second of silence gives no text, refused input, the token
+  limit, language and context, `de_long` in pieces of 8 s without a word error. The demo
+  `demos/asr/transcribe` picks the class by the `model_type` of `config.json`.
 - **B4 Parakeet Ultra**: mixed F16/F32 checkpoint, same code; the VAD head stays unused
   unless its wiring can be reproduced against an oracle (energy-based splitting from A4
   otherwise). Published Ultra numbers were measured with Moondream's runtime; our check is

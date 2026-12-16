@@ -12,6 +12,13 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Parakeet behind `IAsrTranscriber`** (backlog B30, slice B4): `TNativeAsrParakeet` in
+  `mormot.ai.asr.native` with the input rules of Qwen3-ASR (resampling, peak limit, long
+  audio cut at quiet moments). The model is not told the language: a language of the
+  options is reported as given; the context is ignored; `MaxNewTokens` counts the tokens
+  that give text. Less than one frame of audio gives an empty piece. The demo
+  `demos/asr/transcribe` picks the class by the `model_type` of `config.json`. `de_long`
+  comes out word for word, in one piece and in pieces of 8 s.
 - **Parakeet TDT 0.6B v3 on the CPU** (backlog B30, slices B1 to B3):
   `mormot.ai.infer.model.parakeet` with the FastConformer encoder (`TParakeetEncoder`:
   subsampling in pieces, relative attention in blocks of 64 query rows, conv module with
@@ -22,8 +29,8 @@ the full reports of the inference engine are in
   text agree on both speech clips and on a cut of the short one whose last encoder row
   is padding; `de_long` comes out word for word. Most corner cases of the search are
   tested on scripted networks (the rule for ties is not tested). Encoding `de_long` (17.75 s of audio): M5 Pro 1.05 s,
-  i9-14900K 1.86 s (FPC) / 2.06 s (Delphi 13); decoding 0.03 to 0.19 s. Not yet behind
-  `IAsrTranscriber` (B4). Details: [docs/native-asr.md](docs/native-asr.md), B1 to B3.
+  i9-14900K 1.86 s (FPC) / 2.06 s (Delphi 13); decoding 0.03 to 0.19 s; behind `IAsrTranscriber`
+  since B4 (above). Details: [docs/native-asr.md](docs/native-asr.md), B1 to B3.
 - **Speech recognition with Qwen3-ASR-1.7B** (backlog B30, slice A6): the larger model
   runs with the same code; the new reference set `asr-qwen3-1.7b` and the test class
   `TTestInferAsr17`, which inherits every check of the 0.6B model (encoder stages, first

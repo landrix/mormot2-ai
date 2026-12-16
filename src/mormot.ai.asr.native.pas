@@ -1,7 +1,8 @@
 /// LandrixAI - local speech recognition on the native inference engine
 // - part of the mormot.ai.* extension (LandrixAI)
 // - licensed under a MPL/GPL/LGPL three license - see LICENSE
-// - implements IAsrTranscriber with Qwen3-ASR (docs/native-asr.md): a folder of
+// - implements IAsrTranscriber with Qwen3-ASR and with Parakeet TDT
+//   (TNativeAsrParakeet, see there) (docs/native-asr.md): a folder of
 //   the Hugging Face checkpoint (Qwen/Qwen3-ASR-0.6B-hf: config.json,
 //   model.safetensors, tokenizer.json, tokenizer_config.json), no foreign
 //   library
@@ -23,6 +24,7 @@ unit mormot.ai.asr.native;
   *****************************************************************************
 
     - TNativeAsrQwen3: IAsrTranscriber over a Qwen3-ASR checkpoint
+    - TNativeAsrParakeet: IAsrTranscriber over a Parakeet TDT checkpoint
 
   *****************************************************************************
 }
@@ -49,7 +51,8 @@ uses
   mormot.ai.infer.model.qwen3asr,
   mormot.ai.infer.asr.qwen3,
   mormot.ai.infer.sampler,
-  mormot.ai.infer.audio;
+  mormot.ai.infer.audio,
+  mormot.ai.infer.model.parakeet;
 
 type
   /// a local IAsrTranscriber running Qwen3-ASR on the native engine
@@ -106,6 +109,58 @@ type
       read fDevice write SetDevice;
   end;
 
+  /// a local IAsrTranscriber running Parakeet TDT on the native engine (CPU)
+  // - a folder of the Hugging Face checkpoint (nvidia/parakeet-tdt-0.6b-v3:
+  // config.json, generation_config.json, model.safetensors, tokenizer.json)
+  // - the chain per piece: the log-mel of Parakeet (mormot.ai.infer.audio), the
+  // FastConformer encoder, the greedy TDT search and the text
+  // (mormot.ai.infer.model.parakeet), each checked against transformers 5.19.0
+  // (tests/test.infer.parakeet.pas); the input rules of TNativeAsrQwen3
+  // - our rules for the options: the model is not told the language and gives
+  // none - a language of the options is reported as the pieces' language, as
+  // given; the context is ignored; MaxNewTokens bounds the tokens of a piece
+  // that give text (blanks, the end token and the other added tokens not
+  // counted): a piece with more is cut there - maybe within a word - and not
+  // complete; a piece is not complete either when the search stopped at its
+  // length bound before the last row; a piece of less than one frame (160
+  // samples) gives no text
+  // - needs a 64-bit process (the weights widened to F32 take 2.5 GB): Create
+  // raises EAsrError in a 32-bit one
+  // - one transcription at a time per instance (a lock)
+  TNativeAsrParakeet = class(TInterfacedObject, IAsrTranscriber)
+  protected
+    fBackend: TInferCpuFastBackend;
+    fEncoder: TParakeetEncoder;
+    fDecoder: TParakeetDecoder;
+    fText: TParakeetText;
+    fFrontEnd: TInferMelFrontEnd;
+    fModel: RawUtf8;
+    fLock: TOSLightLock;
+    /// one piece of 16 kHz samples
+    procedure Piece(aSamples: PSingleArray; aCount: PtrInt;
+      const aOptions: TAsrOptions; var aPiece: TAsrPiece;
+      var aEncode, aDecode: double);
+  public
+    /// load the checkpoint in aFolder under the name aModelName ('' = the name
+    // of the folder); aThreads as TInferCpuFastBackend.Create (0 = default)
+    // - raises EInferError on another layout
+    constructor Create(const aFolder: TFileName; const aModelName: RawUtf8 = '';
+      aThreads: integer = 0); reintroduce;
+    destructor Destroy; override;
+    procedure Transcribe(aSamples: PSingleArray; aCount: PtrInt;
+      aSampleRate: integer; const aOptions: TAsrOptions; out aResult: TAsrResult);
+    procedure TranscribeWav(const aWav: RawByteString;
+      const aOptions: TAsrOptions; out aResult: TAsrResult);
+    function Model: RawUtf8;
+    /// the encoder, decoder and text side, for tests and measurements
+    property Encoder: TParakeetEncoder
+      read fEncoder;
+    property Decoder: TParakeetDecoder
+      read fDecoder;
+    property Text: TParakeetText
+      read fText;
+  end;
+
 
 implementation
 
@@ -113,6 +168,52 @@ const
   ASR_RATE = 16000;
   // the quiet window AsrSplit looks for: 0.2 s
   ASR_SPLIT_WINDOW = ASR_RATE div 5;
+
+
+// the checks and the input rules shared by both transcribers: aAudio the
+// samples as mono 16 kHz with the peak limited, aCuts where the pieces start
+// (none without samples)
+procedure PrepareAudio(aOwner: TObject; aSamples: PSingleArray; aCount: PtrInt;
+  aSampleRate: integer; const aOptions: TAsrOptions;
+  out aAudio: TSingleDynArray; out aCuts: TInt64DynArray);
+var
+  i, maxSamples: PtrInt;
+  seconds: double;
+begin
+  aAudio := nil;
+  aCuts := nil;
+  seconds := aOptions.PieceSeconds;
+  if not AsrFinite(seconds) then // not formatted: no float load of a NaN
+    EAsrError.RaiseUtf8('%.Transcribe: piece length not finite', [aOwner]);
+  if seconds = 0 then
+    seconds := ASR_PIECE_SECONDS;
+  if (seconds < 1) or (seconds > 300) then
+    EAsrError.RaiseUtf8('%.Transcribe: pieces of % s', [aOwner, seconds]);
+  if aOptions.MaxNewTokens < 0 then
+    EAsrError.RaiseUtf8('%.Transcribe: % new tokens', [aOwner,
+      aOptions.MaxNewTokens]);
+  // only finite samples: NaN or infinity would run through every stage
+  for i := 0 to aCount - 1 do
+    if PCardinal(@aSamples^[i])^ and $7f800000 = $7f800000 then
+      EAsrError.RaiseUtf8('%.Transcribe: sample % is not finite', [aOwner, i]);
+  // mono 16 kHz, the peak limited: our copy, the caller's samples stay
+  if aCount > 0 then
+    InferResample(aSamples, aCount, aSampleRate, ASR_RATE, aAudio);
+  InferAudioLimitPeak(pointer(aAudio), length(aAudio));
+  if aAudio = nil then
+    exit; // no samples: no piece
+  maxSamples := Trunc(seconds * ASR_RATE);
+  aCuts := AsrSplit(pointer(aAudio), length(aAudio), maxSamples, ASR_SPLIT_WINDOW);
+end;
+
+// the length of piece aIndex of aCuts in aTotal samples
+function PieceLength(const aCuts: TInt64DynArray; aIndex, aTotal: PtrInt): PtrInt;
+begin
+  if aIndex < high(aCuts) then
+    result := aCuts[aIndex + 1] - aCuts[aIndex]
+  else
+    result := aTotal - aCuts[aIndex];
+end;
 
 
 { TNativeAsrQwen3 }
@@ -277,8 +378,7 @@ var
   audio: TSingleDynArray;
   cuts: TInt64DynArray;
   name: RawUtf8;
-  maxSamples, i, first, len: PtrInt;
-  seconds: double;
+  i, first, len: PtrInt;
 begin
   Finalize(aResult);
   FillCharFast(aResult, SizeOf(aResult), 0);
@@ -288,40 +388,18 @@ begin
   if (aOptions.Language <> '') and not Qwen3AsrLanguage(aOptions.Language, name) then
     EAsrError.RaiseUtf8('%.Transcribe: unknown language %', [self,
       aOptions.Language]);
-  seconds := aOptions.PieceSeconds;
-  if not AsrFinite(seconds) then // not formatted: no float load of a NaN
-    EAsrError.RaiseUtf8('%.Transcribe: piece length not finite', [self]);
-  if seconds = 0 then
-    seconds := ASR_PIECE_SECONDS;
-  if (seconds < 1) or (seconds > 300) then
-    EAsrError.RaiseUtf8('%.Transcribe: pieces of % s', [self, seconds]);
-  if aOptions.MaxNewTokens < 0 then
-    EAsrError.RaiseUtf8('%.Transcribe: % new tokens', [self,
-      aOptions.MaxNewTokens]);
-  // only finite samples: NaN or infinity would run through every stage
-  for i := 0 to aCount - 1 do
-    if PCardinal(@aSamples^[i])^ and $7f800000 = $7f800000 then
-      EAsrError.RaiseUtf8('%.Transcribe: sample % is not finite', [self, i]);
-  // mono 16 kHz, the peak limited: our copy, the caller's samples stay
-  if aCount > 0 then
-    InferResample(aSamples, aCount, aSampleRate, ASR_RATE, audio);
-  InferAudioLimitPeak(pointer(audio), length(audio));
+  PrepareAudio(self, aSamples, aCount, aSampleRate, aOptions, audio, cuts);
   aResult.AudioSeconds := length(audio) / ASR_RATE;
   aResult.Language := name;
   if audio = nil then
     exit; // no samples: no piece, no text
-  maxSamples := Trunc(seconds * ASR_RATE);
-  cuts := AsrSplit(pointer(audio), length(audio), maxSamples, ASR_SPLIT_WINDOW);
   SetLength(aResult.Pieces, length(cuts));
   fLock.Lock;
   try
     for i := 0 to high(cuts) do
     begin
       first := cuts[i];
-      if i < high(cuts) then
-        len := cuts[i + 1] - first
-      else
-        len := length(audio) - first;
+      len := PieceLength(cuts, i, length(audio));
       aResult.Pieces[i].StartSeconds := first / ASR_RATE;
       aResult.Pieces[i].EndSeconds := (first + len) / ASR_RATE;
       Piece(@audio[first], len, aOptions, aResult.Pieces[i],
@@ -337,6 +415,138 @@ begin
 end;
 
 procedure TNativeAsrQwen3.TranscribeWav(const aWav: RawByteString;
+  const aOptions: TAsrOptions; out aResult: TAsrResult);
+var
+  samples: TSingleDynArray;
+  rate, channels: integer;
+begin
+  InferWavDecode(pointer(aWav), length(aWav), samples, rate, channels);
+  Transcribe(pointer(samples), length(samples), rate, aOptions, aResult);
+end;
+
+
+{ TNativeAsrParakeet }
+
+constructor TNativeAsrParakeet.Create(const aFolder: TFileName;
+  const aModelName: RawUtf8; aThreads: integer);
+var
+  dir: TFileName;
+  cfg: TInferMelConfig;
+begin
+  inherited Create;
+  fLock.Init;
+  {$ifdef CPU32}
+  // the weights widened to F32 take 2.5 GB: refused before any is loaded
+  EAsrError.RaiseUtf8('%: Parakeet needs a 64-bit process', [self]);
+  {$endif CPU32}
+  dir := IncludeTrailingPathDelimiter(aFolder);
+  fModel := aModelName;
+  if fModel = '' then
+    fModel := StringToUtf8(ExtractFileName(ExcludeTrailingPathDelimiter(aFolder)));
+  fBackend := TInferCpuFastBackend.Create(aThreads);
+  fEncoder := TParakeetEncoder.Create(dir, fBackend);
+  fDecoder := TParakeetDecoder.Create(dir, fBackend);
+  fText := TParakeetText.Create(dir + 'tokenizer.json');
+  if fText.Count <> fDecoder.Config.Blank then
+    EInferError.RaiseUtf8('%: % pieces for the blank %', [self, fText.Count,
+      fDecoder.Config.Blank]);
+  InferMelConfigParakeet(cfg);
+  if cfg.MelBins <> fEncoder.Config.MelBins then
+    EInferError.RaiseUtf8('%: % mel bins for an encoder of %', [self,
+      cfg.MelBins, fEncoder.Config.MelBins]);
+  fFrontEnd := TInferMelFrontEnd.Create(cfg);
+end;
+
+destructor TNativeAsrParakeet.Destroy;
+begin
+  fFrontEnd.Free;
+  fText.Free;
+  fDecoder.Free; // before the backend: they forget their weights there
+  fEncoder.Free;
+  fBackend.Free;
+  fLock.Done;
+  inherited Destroy;
+end;
+
+function TNativeAsrParakeet.Model: RawUtf8;
+begin
+  result := fModel;
+end;
+
+procedure TNativeAsrParakeet.Piece(aSamples: PSingleArray; aCount: PtrInt;
+  const aOptions: TAsrOptions; var aPiece: TAsrPiece; var aEncode, aDecode: double);
+var
+  feat, rows: TSingleDynArray;
+  ids: TIntegerDynArray;
+  steps: TParakeetSteps;
+  frames, valid, maxNew, nrows: PtrInt;
+  timer: TPrecisionTimer;
+begin
+  aPiece.Tokens := 0;
+  aPiece.Complete := true;
+  aPiece.Text := '';
+  aPiece.Language := aOptions.Language; // the model gives none: as given
+  timer.Start;
+  fFrontEnd.Compute(aSamples, aCount, feat, frames, valid);
+  if valid < 1 then
+  begin
+    aEncode := aEncode + timer.StopInMicroSec / 1e6;
+    exit; // less than one frame: nothing to encode, no text (our rule)
+  end;
+  fEncoder.Encode(pointer(feat), frames, valid, rows);
+  feat := nil;
+  aEncode := aEncode + timer.StopInMicroSec / 1e6;
+  timer.Start;
+  nrows := length(rows) div fDecoder.Config.DecoderHidden;
+  fDecoder.Decode(pointer(rows), nrows, frames, steps);
+  rows := nil;
+  maxNew := aOptions.MaxNewTokens;
+  if maxNew = 0 then
+    maxNew := ASR_MAX_NEW_TOKENS;
+  // the tokens that give text, up to maxNew (TextIds: our rules)
+  aPiece.Complete := fText.TextIds(steps, nrows, fDecoder.Config.Eos, maxNew, ids);
+  aPiece.Tokens := length(ids);
+  aPiece.Text := fText.Decode(ids);
+  aDecode := aDecode + timer.StopInMicroSec / 1e6;
+end;
+
+procedure TNativeAsrParakeet.Transcribe(aSamples: PSingleArray; aCount: PtrInt;
+  aSampleRate: integer; const aOptions: TAsrOptions; out aResult: TAsrResult);
+var
+  audio: TSingleDynArray;
+  cuts: TInt64DynArray;
+  i, first, len: PtrInt;
+begin
+  Finalize(aResult);
+  FillCharFast(aResult, SizeOf(aResult), 0);
+  if (aCount < 0) or ((aCount > 0) and (aSamples = nil)) or (aSampleRate <= 0) then
+    EAsrError.RaiseUtf8('%.Transcribe: % samples at % Hz', [self, aCount,
+      aSampleRate]);
+  PrepareAudio(self, aSamples, aCount, aSampleRate, aOptions, audio, cuts);
+  aResult.AudioSeconds := length(audio) / ASR_RATE;
+  aResult.Language := aOptions.Language;
+  if audio = nil then
+    exit; // no samples: no piece, no text
+  SetLength(aResult.Pieces, length(cuts));
+  fLock.Lock;
+  try
+    for i := 0 to high(cuts) do
+    begin
+      first := cuts[i];
+      len := PieceLength(cuts, i, length(audio));
+      aResult.Pieces[i].StartSeconds := first / ASR_RATE;
+      aResult.Pieces[i].EndSeconds := (first + len) / ASR_RATE;
+      Piece(@audio[first], len, aOptions, aResult.Pieces[i],
+        aResult.EncodeSeconds, aResult.DecodeSeconds);
+      inc(aResult.Tokens, aResult.Pieces[i].Tokens);
+    end;
+  finally
+    fLock.UnLock;
+  end;
+  aResult.Text := AsrJoin(aResult.Pieces, aResult.Language);
+end;
+
+procedure TNativeAsrParakeet.TranscribeWav(const aWav: RawByteString;
   const aOptions: TAsrOptions; out aResult: TAsrResult);
 var
   samples: TSingleDynArray;

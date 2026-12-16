@@ -43,16 +43,18 @@ type
   /// what a transcription takes
   TAsrOptions = record
     /// the language spoken, as a code or name the engine knows ('de',
-    // 'German'); '' lets the model detect it
+    // 'German'); '' lets the model detect it - Parakeet is not told the
+    // language and reports this one as given
     Language: RawUtf8;
     /// a context for the model: words and names to expect (hot words) - the
-    // engine passes it as the model takes it, or ignores it
+    // engine passes it as the model takes it, or ignores it (Parakeet)
     Context: RawUtf8;
     /// the longest piece in seconds; 0 = ASR_PIECE_SECONDS - an engine
     // refuses lengths it cannot hold (TNativeAsrQwen3: 1 to 300 s)
     PieceSeconds: double;
     /// the most tokens a piece may generate; 0 = ASR_MAX_NEW_TOKENS, a
-    // negative value is refused, a large one capped by the model's positions
+    // negative value is refused; Qwen3-ASR caps a large one by the model's
+    // positions, Parakeet counts the tokens that give text
     MaxNewTokens: integer;
   end;
 
@@ -65,9 +67,10 @@ type
     /// the language the model wrote it in; when it gave none, the forced
     // language of the options ('' when none was forced either)
     Language: RawUtf8;
-    /// the tokens generated
+    /// the tokens generated (Parakeet: the tokens that give text)
     Tokens: integer;
-    /// false when the piece hit MaxNewTokens before it ended
+    /// false when the piece hit MaxNewTokens before it ended, or (Parakeet)
+    // when the search stopped at its length bound before the end of the audio
     Complete: boolean;
   end;
   TAsrPieceDynArray = array of TAsrPiece;
@@ -94,7 +97,8 @@ type
     ['{6A1B0D2E-3C4F-4E7A-9B58-2D41C7E9A613}']
     /// the text of aCount mono samples at aSampleRate (resampled as needed)
     // - raises EAsrError (or the engine's exception) on invalid input: samples
-    // that are not finite, an unknown language, options out of range
+    // that are not finite, an unknown language (an engine that checks it),
+    // options out of range
     procedure Transcribe(aSamples: PSingleArray; aCount: PtrInt;
       aSampleRate: integer; const aOptions: TAsrOptions; out aResult: TAsrResult);
     /// Transcribe of a RIFF/WAVE file in memory (its channels averaged)

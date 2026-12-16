@@ -31,7 +31,10 @@ uses
   mormot.ai.infer.backend.cpu,
   mormot.ai.infer.audio,
   mormot.ai.infer.model.parakeet,
+  mormot.ai.asr,
+  mormot.ai.asr.native,
   test.infer.ref,
+  test.infer.asr,
   test.infer.bpe,
   test.infer.qwen3;
 
@@ -85,6 +88,14 @@ type
     /// slice B3: the decoder on the reference's projected rows and on our
     // own: the joint logits of the start, every step and duration, the text
     procedure ParakeetDecoder;
+    /// slice B4: IAsrTranscriber (TNativeAsrParakeet) on the WAV files: the
+    // text and tokens of the reference, the input refused, the token limit,
+    // the long clip in pieces
+    procedure ParakeetTranscribe;
+    /// slice B4: the tokens of a piece (TParakeetText.TextIds) on scripted
+    // steps and a small tokenizer (no model): the end token and the added
+    // tokens give no text, the token limit, the length bound of the search
+    procedure ParakeetTextIds;
   end;
 
 
@@ -854,6 +865,232 @@ begin
     text.Free;
     enc.Free;
     dec.Free;
+  end;
+end;
+
+
+procedure TTestInferParakeet.ParakeetTranscribe;
+var
+  dir: TFileName;
+  asr: TNativeAsrParakeet;
+  intf: IAsrTranscriber;
+  cases, c: PDocVariantData;
+  opt: TAsrOptions;
+  res: TAsrResult;
+  one: TSingleDynArray;
+  nan: cardinal;
+  wav: RawByteString;
+  i, whole, pieces: PtrInt;
+  spoken, first, plain: RawUtf8;
+  ids: TIntegerDynArray;
+
+  // true when Transcribe refuses the call with EAsrError
+  function Refused(aSamples: PSingleArray; aCount: PtrInt; aRate: integer;
+    const aOptions: TAsrOptions): boolean;
+  var
+    r: TAsrResult;
+  begin
+    result := false;
+    try
+      asr.Transcribe(aSamples, aCount, aRate, aOptions, r);
+    except
+      on EAsrError do
+        result := true;
+    end;
+  end;
+
+begin
+  dir := ModelFolder('Parakeet transcription');
+  if (dir = '') or not KnownCases(cases) then
+    exit;
+  asr := TNativeAsrParakeet.Create(dir);
+  intf := asr; // reference counted from here
+  // input refused before any work: no samples, a rate, the options
+  SetLength(one, 16000);
+  AsrOptionsInit(opt);
+  Check(Refused(nil, 10, 16000, opt) and Refused(pointer(one), 10, 0, opt) and
+    Refused(pointer(one), -1, 16000, opt), 'samples and rate refused');
+  opt.PieceSeconds := 0.5;
+  Check(Refused(pointer(one), 10, 16000, opt), 'pieces of 0.5 s refused');
+  opt.PieceSeconds := 301;
+  Check(Refused(pointer(one), 10, 16000, opt), 'pieces of 301 s refused');
+  opt.PieceSeconds := NanDouble;
+  Check(Refused(pointer(one), 10, 16000, opt), 'pieces of NaN s refused');
+  AsrOptionsInit(opt);
+  opt.MaxNewTokens := -1;
+  Check(Refused(pointer(one), 10, 16000, opt), '-1 tokens refused');
+  AsrOptionsInit(opt);
+  nan := $7fc00000;
+  one[5] := PSingle(@nan)^;
+  Check(Refused(pointer(one), 10, 16000, opt), 'NaN refused');
+  one[5] := 0;
+  // no samples: no piece, no text
+  asr.Transcribe(pointer(one), 0, 16000, opt, res);
+  Check((res.Pieces = nil) and (res.Text = '') and (res.AudioSeconds = 0) and
+    (res.Tokens = 0), 'no samples');
+  // a second of silence: one piece, no text (as measured: the model gives
+  // only blanks there)
+  asr.Transcribe(pointer(one), length(one), 16000, opt, res);
+  CheckUtf8((length(res.Pieces) = 1) and res.Pieces[0].Complete and
+    (res.Text = '') and (res.Tokens = 0), 'silence: "%"', [res.Text]);
+  // less than one frame: one piece without text, no exception (our rule)
+  asr.Transcribe(pointer(one), 1, 16000, opt, res);
+  Check((length(res.Pieces) = 1) and res.Pieces[0].Complete and
+    (res.Text = '') and (res.Tokens = 0), '1 sample');
+  asr.Transcribe(pointer(one), 159, 16000, opt, res);
+  Check((length(res.Pieces) = 1) and res.Pieces[0].Complete and
+    (res.Text = '') and (res.Tokens = 0), '159 samples');
+  // the whole clips as the reference transcribed them: the text and the
+  // tokens that give it; a language of the options only reported
+  whole := -1;
+  for i := 0 to cases^.Count - 1 do
+  begin
+    c := _Safe(cases^.Values[i]);
+    if c^.I['cut_samples'] <> 0 then
+      continue; // de_cut: not a file of its own
+    wav := StringFromFile(ClipFolder + Utf8ToString(c^.U['clip']));
+    AsrOptionsInit(opt);
+    if c^.U['name'] = 'de_long' then
+      opt.Language := 'de';
+    intf.TranscribeWav(wav, opt, res);
+    CheckUtf8((length(res.Pieces) = 1) and res.Pieces[0].Complete and
+      (res.Text = c^.U['text']) and (res.Tokens = c^.A['tokens']^.Count) and
+      (res.Language = opt.Language) and (res.Pieces[0].Language = opt.Language),
+      '%: "%" (% tokens, language "%")', [c^.U['name'], res.Text, res.Tokens,
+      res.Language]);
+    AddConsole(FormatString('Parakeet % via TNativeAsrParakeet: % s of audio, ' +
+      'encode % s, decode % s (% tokens)', [c^.U['name'], res.AudioSeconds,
+      res.EncodeSeconds, res.DecodeSeconds, res.Tokens]));
+    if c^.U['name'] = 'de_long' then
+    begin
+      spoken := c^.U['spoken'];
+      whole := WordErrors(res.Text, spoken);
+      plain := res.Text;
+    end
+    else
+    begin
+      // the text of the first token alone, for the token limit below
+      SetLength(ids, 1);
+      ids[0] := VariantToIntegerDef(c^.A['tokens']^.Values[0], -1);
+      first := asr.Text.Decode(ids);
+    end;
+  end;
+  // the token limit: one token, the piece not complete, its text the start
+  // of the whole one
+  wav := StringFromFile(ClipFolder + 'de_short.wav');
+  AsrOptionsInit(opt);
+  opt.MaxNewTokens := 1;
+  asr.TranscribeWav(wav, opt, res);
+  CheckUtf8((length(res.Pieces) = 1) and (res.Tokens = 1) and
+    not res.Pieces[0].Complete and (first <> '') and (res.Text = first),
+    'one token: "%" for "%"', [res.Text, first]);
+  // any language is taken as given and reported, the context is ignored
+  wav := StringFromFile(ClipFolder + 'de_long.wav');
+  AsrOptionsInit(opt);
+  opt.Language := 'xx';
+  opt.Context := 'Kupferrohr, Absperrventil';
+  asr.TranscribeWav(wav, opt, res);
+  CheckUtf8((res.Text = plain) and (res.Language = 'xx') and
+    (res.Pieces[0].Language = 'xx'), 'language and context: %', [res.Language]);
+  // the long clip in pieces of 8 s: cut at quiet moments, the text joined
+  AsrOptionsInit(opt);
+  opt.PieceSeconds := 8;
+  asr.TranscribeWav(wav, opt, res);
+  Check(length(res.Pieces) >= 3, 'pieces');
+  Check((res.Pieces[0].StartSeconds = 0) and
+    (res.Pieces[high(res.Pieces)].EndSeconds = res.AudioSeconds), 'ends');
+  for i := 1 to high(res.Pieces) do
+    Check(res.Pieces[i].StartSeconds = res.Pieces[i - 1].EndSeconds, 'joined');
+  pieces := WordErrors(res.Text, spoken);
+  CheckUtf8((whole >= 0) and (pieces <= whole + 1), '% word errors in pieces, ' +
+    '% in one', [pieces, whole]);
+  AddConsole(FormatString('Parakeet de_long word errors against the spoken ' +
+    'text: % in one piece, % in pieces of 8 s', [whole, pieces]));
+  AddConsole(FormatString('Parakeet de_long in pieces of 8 s: %', [res.Text]));
+end;
+
+
+procedure TTestInferParakeet.ParakeetTextIds;
+const
+  MS_BYTES: array[0..2] of AnsiChar = (#$E2, #$96, #$81); // U+2581
+  // the ids of the small tokenizer below
+  T_UNK = 0;
+  T_EOS = 1;
+  T_IM = 2;
+  T_BAD = 3;
+  T_EZ = 4;
+  T_BLANK = 5;
+var
+  ms, json: RawUtf8;
+  fn: TFileName;
+  text: TParakeetText;
+  st: TParakeetSteps;
+  ids: TIntegerDynArray;
+  ok: boolean;
+
+  // steps of the given tokens, each of duration 1 from row 0
+  procedure Steps(const aTokens: array of integer);
+  var
+    i: PtrInt;
+  begin
+    st.Count := length(aTokens);
+    SetLength(st.Tokens, st.Count);
+    SetLength(st.Durations, st.Count);
+    SetLength(st.Frames, st.Count);
+    for i := 0 to st.Count - 1 do
+    begin
+      st.Tokens[i] := aTokens[i];
+      st.Durations[i] := 1;
+      st.Frames[i] := i;
+    end;
+  end;
+
+begin
+  FastSetString(ms, @MS_BYTES, 3);
+  json := FormatUtf8('{"model":{"type":"BPE","vocab":{"<unk>":0,' +
+    '"<|endoftext|>":1,"%Im":2,"%Bad":3,"ezimmer":4}},"decoder":' +
+    '{"type":"Metaspace","replacement":"%","prepend_scheme":"always"},' +
+    '"added_tokens":[{"id":0,"content":"<unk>"},{"id":1,"content":' +
+    '"<|endoftext|>"}]}', [ms, ms, ms]);
+  fn := TemporaryFileName;
+  FileFromString(json, fn);
+  text := TParakeetText.Create(fn);
+  try
+    Check((text.Count = T_BLANK) and not text.HasText(T_UNK) and
+      not text.HasText(T_EOS) and text.HasText(T_EZ) and
+      not text.HasText(T_BLANK), 'pieces');
+    // every row read, the end token last: complete, the end token no text
+    Steps([T_IM, T_BLANK, T_BAD, T_EZ, T_EOS]);
+    ok := text.TextIds(st, 5, T_EOS, 100, ids);
+    CheckUtf8(ok and (IntsText(ids) = '2,3,4') and
+      (text.Decode(ids) = 'Im Badezimmer'), 'end token: % "%"', [IntsText(ids),
+      text.Decode(ids)]);
+    // the limit equal to the tokens that give text: the end token is not one
+    Check(text.TextIds(st, 5, T_EOS, 3, ids) and (length(ids) = 3), 'limit 3');
+    // one token fewer: cut before the third, within the word
+    ok := text.TextIds(st, 5, T_EOS, 2, ids);
+    Check(not ok and (IntsText(ids) = '2,3') and (text.Decode(ids) = 'Im Bad'),
+      'limit 2');
+    // an added token in the middle gives no text and is not counted
+    Steps([T_IM, T_UNK, T_BAD, T_BLANK]);
+    ok := text.TextIds(st, 4, T_EOS, 2, ids);
+    Check(ok and (IntsText(ids) = '2,3'), 'added token');
+    // an end token that has a piece of text: never counted
+    Steps([T_IM, T_EZ]);
+    ok := text.TextIds(st, 2, T_EZ, 100, ids);
+    Check(ok and (IntsText(ids) = '2'), 'end token with text');
+    // the search stopped before the last row without the end token
+    Steps([T_IM, T_BLANK]);
+    Check(not text.TextIds(st, 3, T_EOS, 100, ids) and (length(ids) = 1),
+      'length bound');
+    Check(text.TextIds(st, 2, T_EOS, 100, ids), 'last row read');
+    // no steps: complete only without rows
+    st.Count := 0;
+    Check(text.TextIds(st, 0, T_EOS, 100, ids) and (ids = nil), 'no rows');
+    Check(not text.TextIds(st, 1, T_EOS, 100, ids), 'no steps for a row');
+  finally
+    text.Free;
+    DeleteFile(fn);
   end;
 end;
 

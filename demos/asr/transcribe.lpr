@@ -1,21 +1,26 @@
 // LandrixAI - local speech recognition from a WAV file (docs/native-asr.md)
-// - runs Qwen3-ASR on the native engine through IAsrTranscriber
-//   (TNativeAsrQwen3): no foreign library, no network
+// - runs Qwen3-ASR (TNativeAsrQwen3) or Parakeet TDT (TNativeAsrParakeet) on
+//   the native engine through IAsrTranscriber: no foreign library, no network;
+//   the model_type of the folder's config.json picks the class
 //
 //   usage: transcribe [--vulkan | --cuda] [--q8] <model folder> <file.wav>
 //          [language] [context] [piece seconds]
 //   - --vulkan, --cuda: the decoder on the GPU (front end and encoder on the
-//     CPU); without either everything runs on the CPU
+//     CPU); without either everything runs on the CPU - Qwen3-ASR only
 //   - --q8: the decoder's matrices in Q8_0 (a quarter of the memory, faster
-//     decoding on most CPUs; the text may differ a little)
+//     decoding on most CPUs; the text may differ a little) - Qwen3-ASR only
 //   - model folder: the Hugging Face checkpoint Qwen/Qwen3-ASR-0.6B-hf
 //     (config.json, model.safetensors, tokenizer.json, tokenizer_config.json)
+//     or nvidia/parakeet-tdt-0.6b-v3 (config.json, generation_config.json,
+//     model.safetensors, tokenizer.json)
 //   - language: a code or name ('de', 'German'); '' or 'auto' lets the model
-//     detect it
+//     detect it - Parakeet is not told the language, it only reports it
 //   - context: words and names to expect, given to the model as its context
+//     (Qwen3-ASR; Parakeet ignores it)
 //   - piece seconds: the longest piece of long audio (default 30)
 //   e.g.   transcribe vendor/models/Qwen3-ASR-0.6B-hf tests/data/asr/de_long.wav de
 //          transcribe --cuda vendor/models/Qwen3-ASR-0.6B-hf tests/data/asr/de_long.wav
+//          transcribe vendor/models/parakeet-tdt-0.6b-v3 tests/data/asr/de_long.wav
 program transcribe;
 
 {$I mormot.defines.inc}
@@ -32,6 +37,7 @@ uses
   mormot.core.unicode,
   mormot.core.text,
   mormot.core.perf,
+  mormot.core.variants,
   mormot.ai.infer.tensor,
   mormot.ai.infer.backend,
   mormot.ai.infer.backend.vulkan,
@@ -78,10 +84,22 @@ begin
     Args[i - first] := ParamStr(i);
 end;
 
+// the model_type of <aFolder>config.json ('' when there is none)
+function ModelType(const aFolder: TFileName): RawUtf8;
+var
+  doc: TDocVariantData;
+begin
+  result := '';
+  if doc.InitJsonFromFile(IncludeTrailingPathDelimiter(aFolder) + 'config.json',
+     JSON_FAST_FLOAT) then
+    result := doc.U['model_type'];
+end;
+
 procedure Run;
 var
   asr: IAsrTranscriber;
   native: TNativeAsrQwen3;
+  parakeet: boolean;
   backend: TInferBackend;
   opt: TAsrOptions;
   res: TAsrResult;
@@ -136,27 +154,44 @@ begin
   // a GPU backend is freed after the transcriber, which owns the device
   backend := nil;
   try
-    timer.Start;
-    native := TNativeAsrQwen3.Create(Args[0], '', 0, Weights);
-    asr := native; // reference counted from here
-    if Device = 'vulkan' then
+    // Parakeet: the CPU only, no options for the decoder
+    parakeet := ModelType(Args[0]) = 'parakeet_tdt';
+    if parakeet and ((Device <> '') or (Weights <> idtF32)) then
     begin
-      backend := TInferVulkanBackend.Create;
-      native.Device := TQwen3Vulkan.Create(native.Decoder,
-        TInferVulkanBackend(backend));
-    end
-    else if Device = 'cuda' then
-    begin
-      backend := TInferCudaBackend.Create;
-      native.Device := TQwen3Cuda.Create(native.Decoder,
-        TInferCudaBackend(backend));
+      ConsoleWrite('--vulkan, --cuda and --q8 are for Qwen3-ASR only',
+        ccLightRed);
+      ExitCode := 2;
+      exit;
     end;
-    if Device = '' then
-      ConsoleWrite('model % loaded in % (CPU, decoder in %)', [asr.Model,
-        timer.Stop, INFER_DTYPE_NAME[Weights]])
+    timer.Start;
+    if parakeet then
+    begin
+      asr := TNativeAsrParakeet.Create(Args[0]);
+      ConsoleWrite('model % loaded in % (CPU)', [asr.Model, timer.Stop]);
+    end
     else
-      ConsoleWrite('model % loaded in % (decoder in % on %)', [asr.Model,
-        timer.Stop, INFER_DTYPE_NAME[Weights], Device]);
+    begin
+      native := TNativeAsrQwen3.Create(Args[0], '', 0, Weights);
+      asr := native; // reference counted from here
+      if Device = 'vulkan' then
+      begin
+        backend := TInferVulkanBackend.Create;
+        native.Device := TQwen3Vulkan.Create(native.Decoder,
+          TInferVulkanBackend(backend));
+      end
+      else if Device = 'cuda' then
+      begin
+        backend := TInferCudaBackend.Create;
+        native.Device := TQwen3Cuda.Create(native.Decoder,
+          TInferCudaBackend(backend));
+      end;
+      if Device = '' then
+        ConsoleWrite('model % loaded in % (CPU, decoder in %)', [asr.Model,
+          timer.Stop, INFER_DTYPE_NAME[Weights]])
+      else
+        ConsoleWrite('model % loaded in % (decoder in % on %)', [asr.Model,
+          timer.Stop, INFER_DTYPE_NAME[Weights], Device]);
+    end;
     asr.TranscribeWav(wav, opt, res);
   finally
     asr := nil; // the transcriber and its device before their backend

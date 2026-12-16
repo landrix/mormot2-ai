@@ -82,7 +82,9 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   NeMo könnte Ketten der Dauer 0 anders behandeln). Nächster Schritt: Paket NeMo in
   eigenem venv unter `~/remote-toolchains/asr` installieren (Freigabe des Nutzers), ein
   Lauf auf beiden Aufnahmen plus einem Fall mit Dauer-0-Kette.
-- **Nächster Schritt:** B4 (Parakeet hinter `IAsrTranscriber`, Demo, Parakeet Ultra);
+  B4 erster Teil fertig (2026-12-16): `TNativeAsrParakeet` hinter `IAsrTranscriber`,
+  Demo wählt per `model_type`; `de_long` ohne Wortfehler, auch in 8-s-Stücken.
+- **Nächster Schritt:** Parakeet Ultra (Rest von B4);
   GPU-Encoder (A5 Schritt 2) und Q4/GGUF für Qwen3-ASR nur, wenn Messungen oder Speicher
   es verlangen. Orakel auf dem Mac
   (`~/remote-toolchains/asr/venv`, Pakete wie `tools/infer-ref/requirements.txt`;

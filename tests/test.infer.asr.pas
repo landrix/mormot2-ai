@@ -173,6 +173,14 @@ type
     procedure Qwen3AsrPromptAndDecode;
   end;
 
+/// the word errors of aGot against aWant (substitutions, insertions,
+// deletions), the words compared with ASCII letters in lower case and without
+// . , ! ? : ;
+function WordErrors(const aGot, aWant: RawUtf8): PtrInt;
+
+/// a quiet NaN of double
+function NanDouble: double;
+
 
 implementation
 
@@ -1265,7 +1273,6 @@ begin
     end;
 end;
 
-// the word errors of aGot against aWant (substitutions, insertions, deletions)
 function WordErrors(const aGot, aWant: RawUtf8): PtrInt;
 var
   a, b: TRawUtf8DynArray;
