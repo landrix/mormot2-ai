@@ -694,7 +694,7 @@ Done:
   (steps and text identical to `transformers` on the three test cases), behind
   `IAsrTranscriber` as `TNativeAsrParakeet`, Parakeet Ultra too; live dictation planned
   ([docs/native-asr-live.md](docs/native-asr-live.md), window measurements with
-  `demos/asr/window-bench`; the resumable search is built).
+  `demos/asr/window-bench`; the resumable search is built and measured on the windows).
 - ✓ **Telemetry and load governor** - energy and tokens per joule per phase from NVML,
   CPU load on every OS, a GPU temperature threshold in the governor.
 

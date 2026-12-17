@@ -100,7 +100,15 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   L1 erledigt (2026-12-17): fortsetzbare Suche (`TParakeetGreedy.Resume`,
   `TParakeetState`), die Offline-Suche läuft darüber; Prüfungen grün auf Mac FPC,
   RTX FPC + Delphi 13 + Delphi 7 (dort ohne die Modellprüfungen, die einen 64-Bit-Prozess brauchen).
-  Nächster Schritt: L0b (Fenster mit mitgeführtem Zustand), dann L2.
+  L0b erledigt (2026-12-17, `window-bench` mit der fortsetzbaren Suche, Ergebnisse im
+  Konzept): committeter Text gleich der L0a-Simulation in allen Einstellungen; Startwerte
+  beibehalten (Hop 0,48 s, Left 4 s, Right 1,52 s, a). Commit-Verzögerung ~2,0-2,1 s im
+  Mittel auf den längeren Clips (1,6 s auf `de_short`), max ~2,3 s; vorläufig ~0,4-1,0 s im Mittel, 90 % bis ~1,7 s; vorläufiger Text
+  flackert (etwa jedes zweite Update nimmt etwas zurück). Offen für L2/L3: Zahlen brechen
+  ("4 neunundachtz9,90" statt "489,90", vermutlich an Commit-Grenzen, noch nicht belegt);
+  Qualitätsgrenze bei den Startwerten noch nicht gezeigt (`de_long` 4 Wortfehler gegen 0
+  offline, meist Zahlschreibweise).
+  Nächster Schritt: L2 (Audio rein, Fenster, Commit/vorläufig, Text raus, `IAsrStream`).
   Nutzerentscheidungen (2026-12-16): Ziele ~1 s / ~2,5 s bestätigt; Gerät oder Server je
   nach Einsatz; erst 1-2 gleichzeitige Diktate; L6 ja, nach Messungen; neue Testaufnahme
   ja (aufgenommen 2026-12-17). GPU-Encoder (A5 Schritt 2) wird voraussichtlich mit L4 nötig;

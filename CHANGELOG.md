@@ -12,6 +12,12 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Stream search in the window measurements** (backlog B30, slice L0b):
+  `demos/asr/window-bench` decodes the windows as the stream will, with the resumable
+  search of L1 (committed search to `e - Right`, tentative search on a copy to `e`), and
+  reports the commit and tentative lags and how often the tentative text is taken back;
+  its committed text equals the joined search of L0a in every measured setting. Starting
+  values kept (the quality bound is not shown yet); results in [docs/native-asr-live.md](docs/native-asr-live.md).
 - **Dictation test clip** (backlog B30): `tests/data/asr/de_dictation.wav`, 160 s of the
   author's voice under CC0 (a site report with numbers, a self-correction, a filler, a
   slip of the tongue and a pause of about 10 s), with its spoken text in

@@ -1,8 +1,9 @@
 # Live dictation (streaming ASR) — concept
 
 Status: 2026-12-16, concept, reviewed in five rounds (Claude, Codex; findings worked in);
-L0a measured (see Measurements); L1 built (2026-12-17, the resumable search below), no
-stream code yet. Decided by the user: live dictation
+L0a measured (see Measurements); L1 built (2026-12-17, the resumable search below); L0b
+measured (2026-12-17, starting values kept, quality bound not shown yet), no stream
+code yet. Decided by the user: live dictation
 comes. Builds on
 [native-asr.md](native-asr.md) (Qwen3-ASR and Parakeet TDT behind `IAsrTranscriber`,
 both checked against transformers, Parakeet v3 also against NeMo).
@@ -377,11 +378,82 @@ repository):
   differences against 2 to 10; on `de_short` 0 to 2 against none.
 
 Starting defaults: `Hop` 0.48 s, `Left` 4 s, `Right` 1.52 s, option a (the offline
-statistic, no state; b and c are kept for L0b). Lag: at least about 0.83 s tentative
-and 2.35 s committed on the M5 Pro (window 6 s: 0.35 s encoder). Two clips are too few
+statistic, no state; b and c are kept for L0b). Lag by the design's worst case (above):
+about 0.83 s tentative and 2.35 s committed on the M5 Pro (window 6 s: 0.35 s encoder);
+measured per token in L0b (below). Two clips are too few
 to tune more finely; the new recording (decision 5, `de_dictation`, 160 s) is there for
 L0b and L3. Not
 measured yet: the Snapdragon laptop (the model is not on it).
+
+## Measurements (L0b, 2026-12-17)
+
+`demos/asr/window-bench` now also runs the stream's search with the resumable search of L1:
+per update the committed search goes on from its state on the window's rows to `e - Right`
+and pauses, a tentative search on a copy of the state goes on to `e`, at the end of the
+clip the final search; a committed search that ends (end token, per-row budget) ends the
+stretch at `CutFloor` and a new search goes on there (no end token met: column `ends` 0
+everywhere; a stop by the per-row budget is not counted and so not ruled out - speech is
+not expected to reach it, `MaxSymbols` steps per row on average). The clip is still one stretch (no pause rule before L3). Its committed text
+equals that of the joined search of L0a token for token in every measured setting (54 on
+`de_short` and `de_long` with options a, b and c, 9 on `de_dictation` with option a, those
+with `Left` 4 s twice), so
+the word numbers of L0a stand. New: the lags and how often the tentative text is taken
+back, per text token of the committed text, from the end of its encoder row: **commit** to
+the update that committed it, **tentative** to the first update from which every later
+update shows it unchanged; an update happens at `e` (the 40 samples and the resampler
+delay left out), the last one at the end of the clip, plus its measured time (encoder and
+searches). M5 Pro, FPC, CPU, option a,
+`Hop` 0.48 s, `Left` 4 s:
+
+| Clip | `Right` | commit lag mean / max | tentative lag mean / 90 % / max | updates taking back | word edits vs offline | encoder s per audio s |
+|---|---|---|---|---|---|---|
+| `de_short` (4.95 s) | 1.04 s | 1.30 / 1.66 s | 0.41 / 0.78 / 1.26 s | 4 of 11 | 0 of 8 | 0.36 |
+| | 1.52 s | 1.64 / 2.20 s | 0.38 / 0.70 / 1.26 s | 4 of 11 | 0 of 8 | 0.36 |
+| | 2.00 s | 1.89 / 2.60 s | 0.37 / 0.70 / 1.26 s | 4 of 11 | 0 of 8 | 0.36 |
+| `de_long` (17.75 s) | 1.04 s | 1.53 / 1.78 s | 0.69 / 1.13 / 1.69 s | 21 of 37 | 9 of 39 | 0.59 |
+| | 1.52 s | 1.99 / 2.29 s | 0.65 / 1.09 / 1.97 s | 21 of 37 | 4 of 39 | 0.63 |
+| | 2.00 s | 2.45 / 2.80 s | 0.97 / 2.06 / 2.55 s | 23 of 37 | 3 of 39 | 0.66 |
+| `de_dictation` (160.34 s) | 1.04 s | 1.57 / 1.80 s | 0.84 / 1.47 / 1.80 s | 162 of 335 | 94 of 249 | 0.70 |
+| | 1.52 s | 2.10 / 2.31 s | 0.96 / 1.74 / 2.30 s | 177 of 335 | 62 of 249 | 0.77 |
+| | 2.00 s | 2.60 / 2.83 s | 1.19 / 2.26 / 2.82 s | 190 of 335 | 57 of 249 | 0.82 |
+
+- **Committed**: the lag is about `Right` plus half a `Hop` plus the update's time, its
+  maximum within the design's worst case (`Hop + Right + compute`). With `Right` 1.52 s the
+  mean stays at about 2 s on the longer clips (1.64 s on `de_short`) and the maximum below
+  the 2.5 s of the target; with 2 s the mean of the longer clips reaches the target and
+  the maximum passes it.
+- **Tentative**: the mean lag is below about 1 s with `Right` up to 1.52 s; the 90 % and
+  the maximum are not (at 1.52 s the 90 % is 0.70, 1.09 and 1.74 s on the three clips,
+  the maximum 1.26, 1.97 and 2.30 s). Measured to the update from which a token
+  stays, this is longer than the design's worst case for its first showing
+  (`Hop + compute`): a token shown early and taken back counts from its last showing. On the two longer clips about half of the
+  updates take back tokens an earlier update showed: the tentative text flickers.
+- **`de_dictation` as one stretch** (160 s without the cuts of L3): the offline pass over
+  the whole clip in one piece is itself far from what was spoken (104 word edits of 269,
+  many of them the form of numbers: the transcript writes them as words, the model mostly
+  as digits); the stream with `Right` 1.52 s has 90. With `Left` 8 s and `Right` 1.04 s
+  (a first run of the day, with an earlier build of the bench; the timings of a setting
+  vary between runs: the defaults gave 2.08 and 2.10 s mean commit lag, 0.74 and 0.77
+  encoder s per audio s) the stream has 64 word edits against offline (commit lag mean
+  1.81 s), but its encoder needs 1.21 s per second of audio: slower than real time on this
+  CPU.
+- **Numbers break**: the committed text mixes digits and words inside one number
+  ("kostet 4 neunundachtz9,90 Euro" where the offline pass writes "489,90"; with `Right`
+  2 s still "vier hundert neunch9,90"). Likely where two updates commit parts of the
+  number and their windows chose different forms; the bench output does not show which
+  update committed which token, so that is not shown yet. Open for L2/L3 (not decided: a
+  longer `Right`, or holding the commit inside a number).
+
+Defaults kept as the starting values: `Hop` 0.48 s, `Left` 4 s, `Right` 1.52 s, option a.
+At these values options b and c did not bring the text closer on `de_long` (L0a; elsewhere
+c sometimes does, e.g. 2 instead of 4 word edits at `Left` 2 s, `Right` 1.04 s) and would
+carry state; `Right` 1.04 s has clearly more word errors, 2 s passes the commit target. The
+commit lag meets its target; the tentative lag only in the mean; the quality bound
+(Quality, above) is **not** shown: on `de_long` the stream has 4 word errors against the
+spoken text where the offline pass has none (bound: one more), mostly the form of numbers,
+which the bench does not report apart yet; on `de_dictation` 90 against 104. L2 and L3 have
+to show it with stretches and numbers counted apart. Not measured yet: the Snapdragon
+laptop.
 
 ## API
 

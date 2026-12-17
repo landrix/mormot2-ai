@@ -1,4 +1,5 @@
-// LandrixAI - measurements for live dictation, slice L0a (docs/native-asr-live.md)
+// LandrixAI - measurements for live dictation, slices L0a and L0b
+// (docs/native-asr-live.md)
 // - runs Parakeet TDT on windows of a clip, as a stream would see them, and
 //   compares them with the offline pass over the whole clip; no stream code:
 //   the clip is one stretch, its unnormalised log-mel frames are computed once
@@ -28,6 +29,22 @@
 //   the whole clip as offline; the joined search has the offline step bound,
 //   not the per-row budget of the concept, and no token limit (they decide
 //   alike while no bound is reached); stretches end only on the end token
+// - L0b: the same windows decoded as the stream will with the resumable
+//   search of L1 - per update the committed search goes on from its state to
+//   e - Right and pauses, a tentative search on a copy of the state goes on to
+//   e; a committed search that ends (end token, per-row budget) ends the
+//   stretch at CutFloor and a new search goes on from there; at the end of the
+//   clip the final search; the step bound is the stream's per-row budget
+//   (StreamRules); the text columns are those of this stream, "L0a" counts its
+//   token edits against the joined search above (0 while no bound is reached
+//   and no end token met)
+// - lags (seconds, per text token of the committed text, from the end of its
+//   encoder row): "commit" to the update that committed it, "tentative" to the
+//   first update from which every later update shows it (committed and
+//   tentative tokens alike up to it unchanged); an update happens at e (the
+//   audio clock, the 40 samples and resampler delay left out) plus the time
+//   it took (encoder and searches, measured); "revisions": updates whose shown
+//   text took back a token an earlier update showed
 // - --time: front end and encoder time per window length
 //
 //   usage: window-bench [options] <model folder> <file.wav>
@@ -99,6 +116,29 @@ type
     Ends: PtrInt;                // end tokens the joined search met (the
                                  // stretch ends, or the final search)
     Text: RawUtf8;
+    StreamVsL0a: PtrInt;         // token edits of the stream (L0b) against
+                                 // the joined search of L0a
+    CommitLag, TentativeLag: array[0..2] of double; // mean, 90 %, max
+    Revisions: PtrInt;           // updates that took back a shown token
+  end;
+
+  // the stream of slice L0b: the resumable search of L1 carried on from
+  // window to window
+  TStreamRun = record
+    Rules: TParakeetRules;
+    State: TParakeetState;
+    Steps: TParakeetSteps;       // the steps of the open stretch
+    Taken: PtrInt;               // steps whose text tokens are in Ids
+    Start: PtrInt;               // the first row of the open stretch
+    Ids, Rows: TIntegerDynArray; // committed text tokens, clip rows
+    Count: PtrInt;
+    CommitClock: TDoubleDynArray; // per committed token: its update's time
+    Ends: PtrInt;                // end tokens met by committed searches
+    Cuts: TIntegerDynArray;      // Count when each stretch but the last ended
+    CutCount: PtrInt;
+    Shown: array of TIntegerDynArray; // per update: committed + tentative
+    Clock: TDoubleDynArray;      // per update: its time
+    Updates: PtrInt;
   end;
 
 var
@@ -115,6 +155,7 @@ var
   Backend: TInferBackend;
   Encoder: TParakeetEncoder;
   Decoder: TParakeetDecoder;
+  Search: TParakeetSearch;         // the stream's search (L0b)
   Text: TParakeetText;
   FrontEnd: TInferMelFrontEnd;
   Mels: PtrInt;
@@ -570,16 +611,231 @@ begin
   end;
 end;
 
+procedure ClearSteps(var aSteps: TParakeetSteps);
+begin
+  aSteps.Count := 0;
+  aSteps.Tokens := nil;
+  aSteps.Durations := nil;
+  aSteps.Frames := nil;
+end;
+
+// the text tokens of the steps from aFrom on, appended with clip rows
+procedure AppendText(const aSteps: TParakeetSteps; aFrom, aFirstRow: PtrInt;
+  var aIds, aRows: TIntegerDynArray; var aCount: PtrInt);
+var
+  i: PtrInt;
+begin
+  for i := aFrom to aSteps.Count - 1 do
+    if (aSteps.Tokens[i] <> Decoder.Config.Eos) and
+       Text.HasText(aSteps.Tokens[i]) then
+    begin
+      if aCount >= length(aIds) then
+        SetLength(aIds, NextGrow(aCount));
+      if aCount >= length(aRows) then
+        SetLength(aRows, length(aIds));
+      aIds[aCount] := aSteps.Tokens[i];
+      aRows[aCount] := aFirstRow + aSteps.Frames[i];
+      inc(aCount);
+    end;
+end;
+
+procedure StreamOpen(out aStream: TStreamRun);
+begin
+  Decoder.StreamRules(aStream.Rules);
+  TParakeetGreedy.Start(aStream.Rules, aStream.State);
+  ClearSteps(aStream.Steps);
+  aStream.Taken := 0;
+  aStream.Start := 0;
+  aStream.Ids := nil;
+  aStream.Rows := nil;
+  aStream.Count := 0;
+  aStream.CommitClock := nil;
+  aStream.Ends := 0;
+  aStream.Shown := nil;
+  aStream.Clock := nil;
+  aStream.Updates := 0;
+  aStream.Cuts := nil;
+  aStream.CutCount := 0;
+end;
+
+// the committed search on aCount rows of a window from clip row aFirst: on to
+// clip row aStop, pausing there - or, aFinal, the final search, ending there;
+// a committed search that ends (end token, budget) ends the stretch at
+// CutFloor, and a new search goes on from there in the same window
+procedure StreamCommit(var aStream: TStreamRun; aRows: PSingleArray;
+  aFirst, aCount, aStop: PtrInt; aFinal: boolean);
+var
+  cut: PtrInt;
+begin
+  cut := 0; // set before the loop condition reads it
+  repeat
+    Search.SetRows(aRows, aFirst - aStream.Start, aCount);
+    Search.Resume(aStream.State, aStop - aStream.Start, aFinal, aStream.Rules,
+      aStream.Steps);
+    AppendText(aStream.Steps, aStream.Taken, aStream.Start, aStream.Ids,
+      aStream.Rows, aStream.Count);
+    aStream.Taken := aStream.Steps.Count;
+    if aStream.State.Stop = pstEnd then
+      inc(aStream.Ends);
+    if aFinal or not (aStream.State.Stop in [pstEnd, pstBudget, pstTokens]) then
+      break;
+    if aStream.CutCount >= length(aStream.Cuts) then
+      SetLength(aStream.Cuts, NextGrow(aStream.CutCount));
+    aStream.Cuts[aStream.CutCount] := aStream.Count;
+    inc(aStream.CutCount);
+    cut := aStream.Start + ParakeetCutFloor(aStream.State);
+    aStream.Start := cut;
+    TParakeetGreedy.Start(aStream.Rules, aStream.State);
+    ClearSteps(aStream.Steps);
+    aStream.Taken := 0;
+  until cut >= aStop;
+end;
+
+// what the stream shows after an update: the committed tokens, and with
+// aTentative those of a search on a copy of the state on to the window's end
+procedure StreamShow(var aStream: TStreamRun; aRows: PSingleArray;
+  aFirst, aCount: PtrInt; aTentative: boolean);
+var
+  tentative: TParakeetState;
+  steps: TParakeetSteps;
+  ids, rows: TIntegerDynArray;
+  n: PtrInt;
+begin
+  ids := copy(aStream.Ids, 0, aStream.Count);
+  rows := copy(aStream.Rows, 0, aStream.Count);
+  n := aStream.Count;
+  if aTentative and (aStream.State.Stop in [pstNone, pstPaused]) then
+  begin
+    tentative := aStream.State;
+    ClearSteps(steps); // its own arrays: a copy of aStream.Steps shares them
+    Search.SetRows(aRows, aFirst - aStream.Start, aCount);
+    Search.Resume(tentative, aFirst + aCount - aStream.Start, false,
+      aStream.Rules, steps);
+    AppendText(steps, 0, aStream.Start, ids, rows, n);
+  end;
+  SetLength(ids, n);
+  if aStream.Updates >= length(aStream.Shown) then
+  begin
+    SetLength(aStream.Shown, NextGrow(aStream.Updates));
+    SetLength(aStream.Clock, length(aStream.Shown));
+  end;
+  aStream.Shown[aStream.Updates] := ids;
+  inc(aStream.Updates);
+end;
+
+// the committed text: each stretch decoded alone (Decode drops the space its
+// first piece starts with), joined by a space as AsrJoin joins the pieces of
+// a language written with spaces
+function StreamText(const aStream: TStreamRun): RawUtf8;
+var
+  i, from, upto: PtrInt;
+  part: RawUtf8;
+begin
+  result := '';
+  from := 0;
+  for i := 0 to aStream.CutCount do
+  begin
+    if i < aStream.CutCount then
+      upto := aStream.Cuts[i]
+    else
+      upto := aStream.Count;
+    if upto > from then
+    begin
+      part := Text.Decode(copy(aStream.Ids, from, upto - from));
+      if part <> '' then
+        if result = '' then
+          result := part
+        else
+          result := result + ' ' + part;
+    end;
+    from := upto;
+  end;
+end;
+
+// the tokens two lists share from their start
+function CommonPrefix(const a, b: TIntegerDynArray; aCountB: PtrInt): PtrInt;
+begin
+  result := 0;
+  while (result < length(a)) and (result < aCountB) and (a[result] = b[result]) do
+    inc(result);
+end;
+
+// mean, 90th percentile and maximum of aValues
+procedure Spread(var aValues: TDoubleDynArray; aCount: PtrInt;
+  out aSpread: array of double);
+var
+  i: PtrInt;
+  sum: double;
+begin
+  aSpread[0] := 0;
+  aSpread[1] := 0;
+  aSpread[2] := 0;
+  if aCount <= 0 then
+    exit;
+  SetLength(aValues, aCount);
+  QuickSortDouble(pointer(aValues), 0, aCount - 1);
+  sum := 0;
+  for i := 0 to aCount - 1 do
+    sum := sum + aValues[i];
+  aSpread[0] := sum / aCount;
+  aSpread[1] := aValues[(aCount * 9 + 9) div 10 - 1]; // the nearest rank
+  aSpread[2] := aValues[aCount - 1];
+end;
+
+// the lags and revisions of the stream (see the header)
+procedure StreamLags(const aStream: TStreamRun; var aOut: TOutcome);
+var
+  prefix, least: TIntegerDynArray;
+  commit, tentative: TDoubleDynArray;
+  v, k, u: PtrInt;
+begin
+  SetLength(prefix, aStream.Updates);
+  SetLength(least, aStream.Updates + 1);
+  for v := 0 to aStream.Updates - 1 do
+    prefix[v] := CommonPrefix(aStream.Shown[v], aStream.Ids, aStream.Count);
+  // least[u]: the fewest final tokens any update from u on shows unchanged
+  least[aStream.Updates] := aStream.Count;
+  for v := aStream.Updates - 1 downto 0 do
+  begin
+    least[v] := least[v + 1];
+    if prefix[v] < least[v] then
+      least[v] := prefix[v];
+  end;
+  SetLength(commit, aStream.Count);
+  SetLength(tentative, aStream.Count);
+  u := 0;
+  for k := 0 to aStream.Count - 1 do
+  begin
+    commit[k] := aStream.CommitClock[k] - (aStream.Rows[k] + 1) * ROW_SECONDS;
+    while (u < aStream.Updates) and (least[u] <= k) do
+      inc(u);
+    if u < aStream.Updates then
+      tentative[k] := aStream.Clock[u] - (aStream.Rows[k] + 1) * ROW_SECONDS
+    else
+      tentative[k] := commit[k];
+  end;
+  Spread(commit, aStream.Count, aOut.CommitLag);
+  Spread(tentative, aStream.Count, aOut.TentativeLag);
+  aOut.Revisions := 0;
+  for v := 1 to aStream.Updates - 1 do
+    if CommonPrefix(aStream.Shown[v - 1], aStream.Shown[v],
+         length(aStream.Shown[v])) < length(aStream.Shown[v - 1]) then
+      inc(aOut.Revisions);
+end;
+
 procedure Simulate(const aSet: TSetting; out aOut: TOutcome);
 var
   ids, idRows, ma, mb, wa, wb, offWords, winWords: TIntegerDynArray;
   dict: TRawUtf8DynArray;
   feat, rows, joined: TSingleDynArray;
   steps: TParakeetSteps;
+  stream: TStreamRun;
+  covered: TBooleanDynArray;
+  jids, jrows: TIntegerDynArray;
   count, e, eMax, cs, ce, ws, first, frames, padding, valid, nrows, heard,
-    commitEnd, ends, r, c, i, t: PtrInt;
+    commitEnd, ends, r, c, i, t, before: PtrInt;
   last, commit: boolean;
-  d, sumF, sumD, sumO: double;
+  d, sumF, sumD, sumO, encode, clock: double;
   nF: Int64;
   timer: TPrecisionTimer;
 begin
@@ -590,6 +846,8 @@ begin
   sumD := 0;
   sumO := 0;
   SetLength(joined, OffRowCount * Width);
+  SetLength(covered, OffRowCount); // the rows of joined some window gave
+  StreamOpen(stream);
   // the rows a stream has complete before the end: every frame's window inside
   // the clip
   eMax := ((length(Audio) - HALF_WINDOW) div FRAME_SAMPLES + 1) div ROW_FRAMES;
@@ -651,12 +909,15 @@ begin
         end;
     timer.Start;
     Encoder.Encode(pointer(feat), frames, valid, rows);
-    aOut.EncodeSeconds := aOut.EncodeSeconds + timer.StopInMicroSec / 1e6;
+    encode := timer.StopInMicroSec / 1e6;
+    aOut.EncodeSeconds := aOut.EncodeSeconds + encode;
     inc(aOut.Windows);
     nrows := Encoder.RowCount(valid);
     // the committed rows against the offline rows
     for r := cs to ce - 1 do
       if (r >= ws) and (r - ws < nrows) and (r < OffRowCount) then
+      begin
+        covered[r] := true;
         for c := 0 to Width - 1 do
         begin
           d := Abs(rows[(r - ws) * Width + c] - OffRows[r * Width + c]);
@@ -666,15 +927,34 @@ begin
           sumO := sumO + Sqr(OffRows[r * Width + c]);
           joined[r * Width + c] := rows[(r - ws) * Width + c];
         end;
-    if not commit then
-      continue;
-    Decoder.Decode(pointer(rows), nrows, frames, steps);
-    TextTokens(steps, ws, cs, ce, ids, idRows, count);
+      end;
+    if commit then
+    begin
+      // the window searched alone from the start token ("fresh")
+      Decoder.Decode(pointer(rows), nrows, frames, steps);
+      TextTokens(steps, ws, cs, ce, ids, idRows, count);
+    end;
+    // the stream (L0b): commit, then the tentative text, timed with the
+    // encoder as the time of the update
+    before := stream.Count;
+    timer.Start;
+    if commit then
+      StreamCommit(stream, pointer(rows), ws, nrows, ce, last);
+    StreamShow(stream, pointer(rows), ws, nrows, not last);
+    if last then
+      clock := length(Audio) / RATE
+    else
+      clock := e * ROW_SECONDS;
+    clock := clock + encode + timer.StopInMicroSec / 1e6;
+    stream.Clock[stream.Updates - 1] := clock;
+    if length(stream.CommitClock) < stream.Count then
+      SetLength(stream.CommitClock, length(stream.Ids));
+    for i := before to stream.Count - 1 do
+      stream.CommitClock[i] := clock;
+    // CommitEnd = min(NextRow, e), NextRow of the open stretch
     if not last then
     begin
-      // NextRow of the joined search over the rows committed so far (where it
-      // pauses: its first step at or past ce)
-      JoinedSearch(joined, ce, ce * ROW_FRAMES, ce, steps, commitEnd, ends);
+      commitEnd := stream.Start + stream.State.NextRow;
       if commitEnd > e then
         commitEnd := e;
     end;
@@ -684,15 +964,25 @@ begin
   WordIds(OffText, dict, offWords);
   WordIds(Text.Decode(ids), dict, winWords);
   aOut.FreshEdits := Edits(offWords, winWords, wa, wb);
-  // the joined search, as a stream carrying its state
+  // the joined search of L0a over the same committed rows, for comparison
   JoinedSearch(joined, OffRowCount, ClipTotal, cs, steps, t, ends);
-  aOut.Ends := ends;
   count := 0;
-  ids := nil;
-  idRows := nil;
-  TextTokens(steps, 0, 0, OffRowCount, ids, idRows, count);
-  SetLength(ids, count);
-  SetLength(idRows, count);
+  TextTokens(steps, 0, 0, OffRowCount, jids, jrows, count);
+  SetLength(jids, count);
+  // the stream's committed tokens give the text columns
+  ids := copy(stream.Ids, 0, stream.Count);
+  idRows := copy(stream.Rows, 0, stream.Count);
+  aOut.Ends := stream.Ends;
+  aOut.StreamVsL0a := Edits(jids, ids, ma, mb);
+  // the joined search may read a row no window gave (the stream jumped it, or
+  // went on another way): then it searched zeros, and the comparison is void
+  for i := 0 to steps.Count - 1 do
+    if (steps.Frames[i] < OffRowCount) and not covered[steps.Frames[i]] then
+    begin
+      aOut.StreamVsL0a := -1;
+      break;
+    end;
+  StreamLags(stream, aOut);
   if nF > 0 then
     aOut.FeatRms := Sqrt(sumF / nF);
   if sumO > 0 then
@@ -708,7 +998,7 @@ begin
   end;
   if ma <> nil then
     aOut.ShiftMean := aOut.ShiftMean / length(ma);
-  aOut.Text := Text.Decode(ids);
+  aOut.Text := StreamText(stream);
   aOut.SpokenEdits := SpokenEdits(aOut.Text);
   WordIds(aOut.Text, dict, winWords);
   aOut.Words := length(offWords);
@@ -783,6 +1073,7 @@ begin
   try
     Encoder := TParakeetEncoder.Create(dir, Backend);
     Decoder := TParakeetDecoder.Create(dir, Backend);
+    Search := TParakeetSearch.Create(Decoder);
     Text := TParakeetText.Create(dir + 'tokenizer.json');
     InferMelConfigParakeet(cfg);
     FrontEnd := TInferMelFrontEnd.Create(cfg);
@@ -808,11 +1099,14 @@ begin
     if s.Hop < 1 then
       s.Hop := 1;
     ConsoleWrite('hop % rows (% s); feature max|rms, row max|rel, token edits, ' +
-      'word edits (joined; fresh), row shift mean|max, windows, encoder s per ' +
-      'audio s, end tokens met by the joined search', [s.Hop,
+      'word edits (stream; fresh), row shift mean|max, windows, encoder s per ' +
+      'audio s, end tokens met by the stream; L0b: token edits against the ' +
+      'joined search of L0a (-1: void), lags commit and tentative (mean|p90|max s), ' +
+      'revisions', [s.Hop,
       Num(s.Hop * ROW_SECONDS)]);
     ConsoleWrite('left s | right s | norm | feat max | feat rms | row max | ' +
-      'row rel | tokens | words | fresh | spoken | shift | windows | enc/s | ends');
+      'row rel | tokens | words | fresh | spoken | shift | windows | enc/s | ' +
+      'ends | L0a | commit lag | tentative lag | revisions');
     for li := 0 to high(LeftList) do
       for ri := 0 to high(RightList) do
         for n := low(TNorm) to high(TNorm) do
@@ -822,20 +1116,25 @@ begin
             s.Right := SecondsToRows(RightList[ri]);
             s.Norm := n;
             Simulate(s, o);
-            ConsoleWrite('% | % | % | % | % | % | % | %/% | %/% | % | % | %|% | % | % | %', [
+            ConsoleWrite('% | % | % | % | % | % | % | %/% | %/% | % | % | %|% | % | % | % | ' +
+              '% | %|%|% | %|%|% | %', [
               Num(s.Left * ROW_SECONDS), Num(s.Right * ROW_SECONDS),
               NORM_NAME[n], Num(o.FeatMax, '0.000'), Num(o.FeatRms, '0.000'),
               Num(o.RowMax, '0.000'), Num(o.RowRel, '0.000'), o.TokenEdits,
               o.Tokens, o.WordEdits, o.Words, o.FreshEdits, o.SpokenEdits,
               Num(o.ShiftMean),
               o.ShiftMax, o.Windows,
-              Num(o.EncodeSeconds / (length(Audio) / RATE), '0.000'), o.Ends]);
+              Num(o.EncodeSeconds / (length(Audio) / RATE), '0.000'), o.Ends,
+              o.StreamVsL0a, Num(o.CommitLag[0]), Num(o.CommitLag[1]),
+              Num(o.CommitLag[2]), Num(o.TentativeLag[0]),
+              Num(o.TentativeLag[1]), Num(o.TentativeLag[2]), o.Revisions]);
             if Show then
               ConsoleWrite('  %', [o.Text]);
           end;
   finally
     FrontEnd.Free;
     Text.Free;
+    Search.Free;
     Decoder.Free; // before the backend
     Encoder.Free;
     Backend.Free;
