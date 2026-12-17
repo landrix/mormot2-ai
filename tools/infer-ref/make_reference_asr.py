@@ -316,6 +316,9 @@ def asr_qwen3(model_id=QWEN_ID, revision=QWEN_REVISION, dataset="asr-qwen3"):
     dump_layers = (0, layers // 2 - 1, layers - 1)
     with open(os.path.join(CLIPS, "transcripts.json"), encoding="utf-8") as f:
         transcripts = json.load(f)
+    # a clip marked "reference": false is for the measurements only
+    transcripts["clips"] = [c for c in transcripts["clips"]
+                            if c.get("reference", True)]
     blob = mr.Blob()
     cases = []
     # forced German (the prompt ends with "language German<asr_text>") and the
@@ -680,6 +683,9 @@ def asr_parakeet(model_id=PARAKEET_ID, revision=PARAKEET_REVISION,
     vocab = model.config.vocab_size
     with open(os.path.join(CLIPS, "transcripts.json"), encoding="utf-8") as f:
         transcripts = json.load(f)
+    # a clip marked "reference": false is for the measurements only
+    transcripts["clips"] = [c for c in transcripts["clips"]
+                            if c.get("reference", True)]
     blob = mr.Blob()
     cases = []
     runs = [(os.path.splitext(c["file"])[0], c, None) for c in transcripts["clips"]]

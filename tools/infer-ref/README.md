@@ -448,7 +448,8 @@ cd <copy of tools/infer-ref and tests/data/asr>
 HF_HOME=~/remote-toolchains/asr/hf ~/remote-toolchains/asr/venv/bin/python tools/infer-ref/make_reference_asr.py asr-qwen3
 ```
 
-It reads the clips of `tests/data/asr` (their sha256 go into the manifest) and writes
+It reads the clips of `tests/data/asr` (their sha256 go into the manifest; a clip marked
+`"reference": false` in `transcripts.json`, such as `de_dictation`, is left out) and writes
 `tests/data/infer-ref/asr-qwen3`; copy that folder back. `asr-qwen3-1.7b` does the same
 for Qwen3-ASR-1.7B (4.08 GB in BF16, about 8 GB in float32) and writes
 `tests/data/infer-ref/asr-qwen3-1.7b`; both manifests keep the model configuration

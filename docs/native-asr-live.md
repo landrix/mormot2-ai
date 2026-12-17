@@ -379,7 +379,8 @@ repository):
 Starting defaults: `Hop` 0.48 s, `Left` 4 s, `Right` 1.52 s, option a (the offline
 statistic, no state; b and c are kept for L0b). Lag: at least about 0.83 s tentative
 and 2.35 s committed on the M5 Pro (window 6 s: 0.35 s encoder). Two clips are too few
-to tune more finely; the new recording (decision 5) is needed for L0b and L3. Not
+to tune more finely; the new recording (decision 5, `de_dictation`, 160 s) is there for
+L0b and L3. Not
 measured yet: the Snapdragon laptop (the model is not on it).
 
 ## API
@@ -525,9 +526,12 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
 - **Long sessions**: an hour of audio (clips looped, with and without pauses, long
   silences, and fed faster than processed until `Feed` refuses) with bounded memory and
   lag.
-- New test audio: a dictation of 2 to 3 minutes with pauses, numbers and measurements,
-  recorded by the author under CC0 like the existing clips (agreed, details later; needed
-  by L3 at the latest).
+- New test audio: `tests/data/asr/de_dictation.wav` (recorded 2026-12-17, CC0 like the
+  other clips), a site report of 160 s with numbers, measurements, prices, a phone number
+  and dates, a self-correction ("vier Meter, nein, fünf Meter"), a filler ("äh"), a
+  slip of the tongue kept as spoken ("Fehlerstromschutzfallter"), pauses of 2.5 to
+  3.7 s and one of about 10 s near 121 s; the spoken text is in `transcripts.json`
+  (marked `"reference": false`, so the reference data leave it out).
 - No oracle for the streaming rules themselves: they are our rules, checked against our
   own offline result. Whether a framework's streaming mode would decide the same is not
   claimed.
@@ -560,5 +564,5 @@ L0a to L3 run on the CPU; L4 is the first that needs the GPUs (RTX, Mac).
    transcriber; batching windows of several streams is not pursued until more are
    needed.
 4. Second pass with Qwen3-ASR (L6): yes, after the measurements of L0 and L2.
-5. A new test recording (2 to 3 min dictation, CC0) by the author: agreed; what it should
-   contain is worked out before L3.
+5. A new test recording (2 to 3 min dictation, CC0) by the author: agreed and recorded
+   (`de_dictation`, 2026-12-17).

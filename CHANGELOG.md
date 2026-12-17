@@ -12,6 +12,11 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Dictation test clip** (backlog B30): `tests/data/asr/de_dictation.wav`, 160 s of the
+  author's voice under CC0 (a site report with numbers, a self-correction, a filler, a
+  slip of the tongue and a pause of about 10 s), with its spoken text in
+  `transcripts.json`; marked `"reference": false`, which
+  `tools/infer-ref/make_reference_asr.py` now skips.
 - **Resumable Parakeet search** (backlog B30, slice L1): `TParakeetGreedy.Resume` goes
   on with an explicit `TParakeetState` (row, length, last row, the token whose `Predict`
   is due, text tokens, why it stopped, the networks' state) to a stop row, pausing or

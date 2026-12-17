@@ -95,14 +95,15 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   war gedrosselt gemessen), `Right` 0,48 s unbrauchbar, ab ~1 s nah am Offline-Text,
   Abweichungen meist Zahlenschreibweise (Normierung b/c mit echten Fehlern); Startwerte
   Hop 0,48 s, Left 4 s, Right 1,52 s, Normierung a.
-  Offen aus L0a: Snapdragon-Laptop (Modell fehlt dort), mehr Testaudio (neue Aufnahme).
+  Offen aus L0a: Snapdragon-Laptop (Modell fehlt dort). Neue Testaufnahme
+  `tests/data/asr/de_dictation.wav` (160 s, CC0, 2026-12-17) liegt vor.
   L1 erledigt (2026-12-17): fortsetzbare Suche (`TParakeetGreedy.Resume`,
   `TParakeetState`), die Offline-Suche läuft darüber; Prüfungen grün auf Mac FPC,
   RTX FPC + Delphi 13 + Delphi 7 (dort ohne die Modellprüfungen, die einen 64-Bit-Prozess brauchen).
   Nächster Schritt: L0b (Fenster mit mitgeführtem Zustand), dann L2.
   Nutzerentscheidungen (2026-12-16): Ziele ~1 s / ~2,5 s bestätigt; Gerät oder Server je
   nach Einsatz; erst 1-2 gleichzeitige Diktate; L6 ja, nach Messungen; neue Testaufnahme
-  ja, Inhalt vor L3 klären. GPU-Encoder (A5 Schritt 2) wird voraussichtlich mit L4 nötig;
+  ja (aufgenommen 2026-12-17). GPU-Encoder (A5 Schritt 2) wird voraussichtlich mit L4 nötig;
   Q4/GGUF für Qwen3-ASR nur, wenn Speicher es verlangt. Orakel auf dem Mac
   (`~/remote-toolchains/asr/venv`, Pakete wie `tools/infer-ref/requirements.txt`;
   `qwen-asr` 0.0.6 getrennt in `~/remote-toolchains/asr/venv-qwenasr`,
@@ -110,8 +111,8 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   (`asr-qwen-asr`); dessen Teilung weicht ab (Stücke können länger als das Limit werden).
 - **Entschieden:** eigene Teilungsregel bleibt, die von `qwen-asr` wird nicht übernommen
   (2026-12-07).
-- **Entschieden:** die beiden Aufnahmen (`tests/data/asr/`) sind die eigene Stimme des
-  Nutzers, CC0 1.0 (2026-12-07, NOTICE).
+- **Entschieden:** die Aufnahmen (`tests/data/asr/`) sind die eigene Stimme des
+  Nutzers, CC0 1.0 (2026-12-07, `de_dictation` 2026-12-17, NOTICE).
 - **Offen beim Nutzer:** Live-Diktat (Streaming) erst nach A4/B3 entscheiden; Canary 1B v2 nach
   Phase B?
 
