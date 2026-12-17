@@ -229,6 +229,58 @@ type
     Count: PtrInt;
   end;
 
+  /// why a resumable search stopped (TParakeetGreedy.Resume)
+  // - pstNone: not started, or running
+  // - pstPaused: it reached the stop row of a search that is not final; it
+  // goes on when Resume gets more rows
+  // - pstRows: it reached the stop row of a final search (the offline end)
+  // - pstEnd: the end token, on the last step
+  // - pstBudget: the length bound or the per-row budget (TParakeetRules)
+  // - pstTokens: a further token would give text past MaxNewTokens; the step
+  // was not taken
+  TParakeetStop = (pstNone, pstPaused, pstRows, pstEnd, pstBudget, pstTokens);
+
+  /// the rules of a resumable search
+  TParakeetRules = record
+    /// maps the index of a duration logit to its frames
+    Durations: TIntegerDynArray;
+    /// the blank, the start token and the end token (-1 for none)
+    Blank, Start, Eos: integer;
+    /// the offline bound: the steps and the start token make at most
+    // MaxLength (0 for none)
+    MaxLength: PtrInt;
+    /// the per-row budget (our rule, causal): before a step on row r the steps
+    // and the start token must be fewer than RowBudget * (r + 1) (0 for none)
+    RowBudget: PtrInt;
+    /// the tokens that give text, indexed by id (nil: no token limit); the
+    // end token never counts
+    Text: TBooleanDynArray;
+    /// at most this many tokens giving text (0 for none): the search ends
+    // before a further one
+    MaxNewTokens: PtrInt;
+  end;
+
+  /// the explicit state of a resumable search: plain data, a copy of it is an
+  // independent search (a tentative one) - TParakeetGreedy.Resume allocates
+  // Net anew, never writes into it
+  TParakeetState = record
+    /// the frame (encoder row) of the next step, from the start of the search
+    NextRow: PtrInt;
+    /// the steps taken plus the start token
+    Length: PtrInt;
+    /// the row of the last step, -1 before the first
+    LastRow: PtrInt;
+    /// the token whose Predict is still due (the start token at first), -1
+    // when the networks already saw the last token
+    Pending: integer;
+    /// the steps whose token gives text (TParakeetRules.Text)
+    TextTokens: PtrInt;
+    /// why it stopped
+    Stop: TParakeetStop;
+    /// the state of the networks (SaveNet), nil for their zero state
+    Net: TSingleDynArray;
+  end;
+
   /// the greedy search of a TDT transducer over abstract networks, by our
   // rules (the reference data check the steps of ordinary speech; most corners
   // below are tested on scripted networks only, the rule for ties not at all):
@@ -238,6 +290,8 @@ type
   // argmax of the token logits (blank included), the duration the argmax of
   // the duration logits; a blank of duration 0 advances 1, any other token of
   // duration 0 stays on its frame - there is no limit of tokens per frame
+  // - the decoder runs on a token only right before the next step needs it:
+  // never after the last step
   // - the search ends when the frame reaches the valid rows, after the end
   // token, or when the steps and the start token make aMaxLength
   // - our rule for ties: the argmax takes the first of equal values
@@ -248,13 +302,42 @@ type
     /// the joint network on encoder row aFrame and the decoder's output:
     // the argmax of the token logits and of the duration logits
     procedure Joint(aFrame: PtrInt; out aToken, aDuration: integer); virtual; abstract;
+    /// the state of the networks into aNet, a new array
+    procedure SaveNet(out aNet: TSingleDynArray); virtual; abstract;
+    /// set the networks to aNet (nil: their zero state)
+    procedure LoadNet(const aNet: TSingleDynArray); virtual; abstract;
   public
-    /// the search over aValid encoder rows; aDurations maps the index of a
-    // duration logit to its frames
+    /// the search over aValid encoder rows in one call; aDurations maps the
+    // index of a duration logit to its frames
     procedure Search(aValid, aMaxLength: PtrInt; const aDurations: TIntegerDynArray;
       aBlank, aStart, aEos: integer; out aSteps: TParakeetSteps);
+    /// a new search: row 0, the start token due, the networks at zero
+    // - raises EInferError for a start token below 0
+    class procedure Start(const aRules: TParakeetRules; out aState: TParakeetState);
+    /// go on with aState over the rows before aStopRow, appending to aSteps
+    // (Count is the number of steps, the arrays may be longer)
+    // - a search that stopped for any reason but pstPaused does nothing
+    // - reaching aStopRow pauses it, or ends it as pstRows when aFinal
+    // - rows and bounds are checked before a step, the end token after it;
+    // the networks are loaded from aState before the first call to them and
+    // saved after the last, so a Resume that calls no network changes only
+    // Stop (to pstPaused, pstRows or pstBudget); a stop by the token limit
+    // did call them for the step it refused, so Net and Pending change
+    // - split at any row, the calls give the steps, the network calls and the
+    // state of one call with the same last aStopRow
+    // - an exception leaves aState and aSteps.Count as they were
+    // - a tentative search runs on a copy of aState with steps of its own: a
+    // copy of TParakeetSteps shares its arrays, and appending to both
+    // overwrites the other's steps
+    procedure Resume(var aState: TParakeetState; aStopRow: PtrInt; aFinal: boolean;
+      const aRules: TParakeetRules; var aSteps: TParakeetSteps);
   end;
 
+/// the first row a search may be cut at without cutting into what it did:
+// max(1, NextRow, 1 + LastRow) (CutFloor of docs/native-asr-live.md)
+function ParakeetCutFloor(const aState: TParakeetState): PtrInt;
+
+type
   /// the LSTM layers of the decoder, widened to F32
   TParakeetLstm = record
     /// [4 * hidden, input] and [4 * hidden, hidden], gates i, f, g, o
@@ -281,6 +364,31 @@ type
     /// the joint logits ([Vocab + durations]) of the start token on aRow, one
     // projected encoder row
     function StartLogits(aRow: PSingleArray): TSingleDynArray;
+    /// the rules of a stream's search: the tokens of the configuration and the
+    // per-row budget MaxSymbols, no length bound and no token limit
+    procedure StreamRules(out aRules: TParakeetRules);
+  end;
+
+  /// the greedy search on the networks of a TParakeetDecoder: the buffers of
+  // one search at a time (not thread-safe), its state in TParakeetState
+  TParakeetSearch = class(TParakeetGreedy)
+  protected
+    fModel: TParakeetDecoder;
+    fRows: PSingleArray;
+    fFirstRow, fRowCount: PtrInt;
+    fState: TSingleDynArray;  // per layer: h [hidden], then c [hidden]
+    fGates, fRecur, fOut, fJoint, fLogits: TSingleDynArray;
+    procedure Predict(aToken: integer); override;
+    procedure Joint(aFrame: PtrInt; out aToken, aDuration: integer); override;
+    /// fState, then the decoder's output fOut
+    procedure SaveNet(out aNet: TSingleDynArray); override;
+    procedure LoadNet(const aNet: TSingleDynArray); override;
+  public
+    constructor Create(aModel: TParakeetDecoder);
+    /// the rows the next steps read: aRows holds aCount projected encoder
+    // rows ([aCount, DecoderHidden]), the first of them row aFirstRow of the
+    // search; a step on another row raises EInferError
+    procedure SetRows(aRows: PSingleArray; aFirstRow, aCount: PtrInt);
   end;
 
   /// token ids of Parakeet to text, from its tokenizer.json (a BPE model with
@@ -1209,47 +1317,155 @@ procedure TParakeetGreedy.Search(aValid, aMaxLength: PtrInt;
   const aDurations: TIntegerDynArray; aBlank, aStart, aEos: integer;
   out aSteps: TParakeetSteps);
 var
-  frame, length_, dur: PtrInt;
-  token, di: integer;
+  rules: TParakeetRules;
+  state: TParakeetState;
 begin
+  rules.Durations := aDurations;
+  rules.Blank := aBlank;
+  rules.Start := aStart;
+  rules.Eos := aEos;
+  rules.MaxLength := aMaxLength;
+  if aMaxLength <= 0 then
+    rules.MaxLength := 1; // no step, as before: the start token fills it
+  rules.RowBudget := 0;
+  rules.Text := nil;
+  rules.MaxNewTokens := 0;
+  Start(rules, state);
   aSteps.Count := 0;
   aSteps.Tokens := nil;
   aSteps.Durations := nil;
   aSteps.Frames := nil;
-  if (aValid <= 0) or (aMaxLength <= 1) then
-    exit;
-  Predict(aStart);
-  frame := 0;
-  length_ := 1; // the start token
-  while (frame < aValid) and (length_ < aMaxLength) do
-  begin
-    Joint(frame, token, di);
-    if (di < 0) or (di > high(aDurations)) then
-      EInferError.RaiseUtf8('%.Search: duration index %', [self, di]);
-    dur := aDurations[di];
-    if (token = aBlank) and (dur = 0) then
-      dur := 1; // a blank always advances
-    if aSteps.Count = length(aSteps.Tokens) then
-    begin
-      SetLength(aSteps.Tokens, NextGrow(aSteps.Count));
-      SetLength(aSteps.Durations, length(aSteps.Tokens));
-      SetLength(aSteps.Frames, length(aSteps.Tokens));
-    end;
-    aSteps.Tokens[aSteps.Count] := token;
-    aSteps.Durations[aSteps.Count] := dur;
-    aSteps.Frames[aSteps.Count] := frame;
-    inc(aSteps.Count);
-    inc(length_);
-    inc(frame, dur);
-    if token = aEos then
-      break;
-    // the decoder sees the token at the next step: not needed after the last
-    if (token <> aBlank) and (frame < aValid) and (length_ < aMaxLength) then
-      Predict(token);
-  end;
+  Resume(state, aValid, true, rules, aSteps);
   SetLength(aSteps.Tokens, aSteps.Count);
   SetLength(aSteps.Durations, aSteps.Count);
   SetLength(aSteps.Frames, aSteps.Count);
+end;
+
+class procedure TParakeetGreedy.Start(const aRules: TParakeetRules;
+  out aState: TParakeetState);
+begin
+  if aRules.Start < 0 then
+    EInferError.RaiseUtf8('TParakeetGreedy.Start: start token %', [aRules.Start]);
+  aState.NextRow := 0;
+  aState.Length := 1; // the start token
+  aState.LastRow := -1;
+  aState.Pending := aRules.Start;
+  aState.TextTokens := 0;
+  aState.Stop := pstNone;
+  aState.Net := nil;
+end;
+
+procedure TParakeetGreedy.Resume(var aState: TParakeetState; aStopRow: PtrInt;
+  aFinal: boolean; const aRules: TParakeetRules; var aSteps: TParakeetSteps);
+var
+  frame, dur, len, last, texts, count0: PtrInt;
+  token, di, pending: integer;
+  stop: TParakeetStop;
+  loaded, text: boolean;
+  net: TSingleDynArray;
+begin
+  if aState.Stop in [pstRows, pstEnd, pstBudget, pstTokens] then
+    exit;
+  // the work on local copies, written back at the end: an exception leaves
+  // aState and aSteps.Count as they were
+  frame := aState.NextRow;
+  len := aState.Length;
+  last := aState.LastRow;
+  texts := aState.TextTokens;
+  pending := aState.Pending;
+  count0 := aSteps.Count;
+  stop := pstNone; // set by every exit of the loop below
+  loaded := false;
+  try
+    repeat
+      // rows and bounds before the step
+      if frame >= aStopRow then
+      begin
+        if aFinal then
+          stop := pstRows
+        else
+          stop := pstPaused;
+        break;
+      end;
+      if ((aRules.MaxLength > 0) and (len >= aRules.MaxLength)) or
+         ((aRules.RowBudget > 0) and (len >= aRules.RowBudget * (frame + 1))) then
+      begin
+        stop := pstBudget;
+        break;
+      end;
+      if not loaded then
+      begin
+        LoadNet(aState.Net);
+        loaded := true;
+      end;
+      if pending >= 0 then
+      begin
+        Predict(pending);
+        pending := -1;
+      end;
+      Joint(frame, token, di);
+      if (di < 0) or (di > high(aRules.Durations)) then
+        EInferError.RaiseUtf8('%.Resume: duration index %', [self, di]);
+      // the end token never gives text (as TParakeetText.TextIds)
+      text := (token <> aRules.Eos) and (token >= 0) and
+        (token <= high(aRules.Text)) and aRules.Text[token];
+      if text and (aRules.MaxNewTokens > 0) and (texts >= aRules.MaxNewTokens) then
+      begin
+        stop := pstTokens; // the step is not taken
+        break;
+      end;
+      dur := aRules.Durations[di];
+      if (token = aRules.Blank) and (dur = 0) then
+        dur := 1; // a blank always advances
+      // each array on its own: a failed growth leaves no array short
+      if aSteps.Count >= length(aSteps.Tokens) then
+        SetLength(aSteps.Tokens, NextGrow(aSteps.Count));
+      if aSteps.Count >= length(aSteps.Durations) then
+        SetLength(aSteps.Durations, NextGrow(aSteps.Count));
+      if aSteps.Count >= length(aSteps.Frames) then
+        SetLength(aSteps.Frames, NextGrow(aSteps.Count));
+      aSteps.Tokens[aSteps.Count] := token;
+      aSteps.Durations[aSteps.Count] := dur;
+      aSteps.Frames[aSteps.Count] := frame;
+      inc(aSteps.Count);
+      inc(len);
+      last := frame;
+      if text then
+        inc(texts);
+      inc(frame, dur);
+      if token = aRules.Eos then
+      begin
+        stop := pstEnd;
+        break;
+      end;
+      // the decoder sees the token right before the next step: not after the
+      // last
+      if token <> aRules.Blank then
+        pending := token;
+    until false;
+    if loaded then
+      SaveNet(net);
+  except
+    aSteps.Count := count0;
+    raise;
+  end;
+  aState.NextRow := frame;
+  aState.Length := len;
+  aState.LastRow := last;
+  aState.TextTokens := texts;
+  aState.Pending := pending;
+  aState.Stop := stop;
+  if loaded then
+    aState.Net := net;
+end;
+
+function ParakeetCutFloor(const aState: TParakeetState): PtrInt;
+begin
+  result := aState.NextRow;
+  if result < aState.LastRow + 1 then
+    result := aState.LastRow + 1;
+  if result < 1 then
+    result := 1;
 end;
 
 
@@ -1297,27 +1513,12 @@ begin
     result := -result;
 end;
 
-type
-  /// the state of one TParakeetDecoder.Decode
-  TParakeetSearch = class(TParakeetGreedy)
-  protected
-    fModel: TParakeetDecoder;
-    fRows: PSingleArray;
-    fState: TSingleDynArray;  // per layer: h [hidden], then c [hidden]
-    fGates, fRecur, fOut, fJoint, fLogits: TSingleDynArray;
-    procedure Predict(aToken: integer); override;
-    procedure Joint(aFrame: PtrInt; out aToken, aDuration: integer); override;
-  public
-    constructor Create(aModel: TParakeetDecoder; aRows: PSingleArray);
-  end;
-
-constructor TParakeetSearch.Create(aModel: TParakeetDecoder; aRows: PSingleArray);
+constructor TParakeetSearch.Create(aModel: TParakeetDecoder);
 var
   h: PtrInt;
 begin
   inherited Create;
   fModel := aModel;
-  fRows := aRows;
   h := aModel.fConfig.DecoderHidden;
   SetLength(fState, 2 * h * aModel.fConfig.DecoderLayers); // zero
   SetLength(fGates, 4 * h);
@@ -1325,6 +1526,44 @@ begin
   SetLength(fOut, h);
   SetLength(fJoint, h);
   SetLength(fLogits, aModel.fConfig.Vocab + length(aModel.fConfig.Durations));
+end;
+
+procedure TParakeetSearch.SetRows(aRows: PSingleArray; aFirstRow, aCount: PtrInt);
+begin
+  if (aCount > 0) and (aRows = nil) then
+    EInferError.RaiseUtf8('%.SetRows: no rows', [self]);
+  fRows := aRows;
+  fFirstRow := aFirstRow;
+  fRowCount := aCount;
+end;
+
+procedure TParakeetSearch.SaveNet(out aNet: TSingleDynArray);
+var
+  n: PtrInt;
+begin
+  n := length(fState);
+  SetLength(aNet, n + length(fOut));
+  MoveFast(pointer(fState)^, pointer(aNet)^, n * SizeOf(single));
+  MoveFast(pointer(fOut)^, aNet[n], length(fOut) * SizeOf(single));
+end;
+
+procedure TParakeetSearch.LoadNet(const aNet: TSingleDynArray);
+var
+  n: PtrInt;
+begin
+  n := length(fState);
+  if aNet = nil then
+  begin
+    FillCharFast(pointer(fState)^, n * SizeOf(single), 0);
+    FillCharFast(pointer(fOut)^, length(fOut) * SizeOf(single), 0);
+  end
+  else if length(aNet) <> n + length(fOut) then
+    EInferError.RaiseUtf8('%.LoadNet: % values', [self, length(aNet)])
+  else
+  begin
+    MoveFast(pointer(aNet)^, pointer(fState)^, n * SizeOf(single));
+    MoveFast(aNet[n], pointer(fOut)^, length(fOut) * SizeOf(single));
+  end;
 end;
 
 procedure TParakeetSearch.Predict(aToken: integer);
@@ -1371,7 +1610,10 @@ begin
   h := fModel.fConfig.DecoderHidden;
   v := fModel.fConfig.Vocab;
   n := length(fModel.fConfig.Durations);
-  row := @fRows^[aFrame * h];
+  if (aFrame < fFirstRow) or (aFrame >= fFirstRow + fRowCount) then
+    EInferError.RaiseUtf8('%.Joint: row % outside % rows from %',
+      [self, aFrame, fRowCount, fFirstRow]);
+  row := @fRows^[(aFrame - fFirstRow) * h];
   for j := 0 to h - 1 do
   begin
     fJoint[j] := row^[j] + fOut[j];
@@ -1407,8 +1649,9 @@ begin
   if (aRows = nil) or (aValid <= 0) or (aFrames <= 0) or
      (aValid > RowCount(aFrames)) then
     EInferError.RaiseUtf8('%.Decode: % rows of % frames', [self, aValid, aFrames]);
-  search := TParakeetSearch.Create(self, aRows);
+  search := TParakeetSearch.Create(self);
   try
+    search.SetRows(aRows, 0, aValid);
     search.Search(aValid, fConfig.MaxSymbols * RowCount(aFrames),
       fConfig.Durations, fConfig.Blank, fConfig.Start, fConfig.Eos, aSteps);
   finally
@@ -1421,14 +1664,27 @@ var
   search: TParakeetSearch;
   token, dur: integer;
 begin
-  search := TParakeetSearch.Create(self, aRow);
+  search := TParakeetSearch.Create(self);
   try
+    search.SetRows(aRow, 0, 1);
     search.Predict(fConfig.Start);
     search.Joint(0, token, dur);
     result := search.fLogits;
   finally
     search.Free;
   end;
+end;
+
+procedure TParakeetDecoder.StreamRules(out aRules: TParakeetRules);
+begin
+  aRules.Durations := fConfig.Durations;
+  aRules.Blank := fConfig.Blank;
+  aRules.Start := fConfig.Start;
+  aRules.Eos := fConfig.Eos;
+  aRules.MaxLength := 0;
+  aRules.RowBudget := fConfig.MaxSymbols;
+  aRules.Text := nil;
+  aRules.MaxNewTokens := 0;
 end;
 
 

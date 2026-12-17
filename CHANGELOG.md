@@ -12,6 +12,14 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Resumable Parakeet search** (backlog B30, slice L1): `TParakeetGreedy.Resume` goes
+  on with an explicit `TParakeetState` (row, length, last row, the token whose `Predict`
+  is due, text tokens, why it stopped, the networks' state) to a stop row, pausing or
+  ending there; a copy of the state is a tentative search. Ends: the end token, the
+  offline length bound or a per-row budget, a token limit. `ParakeetCutFloor`,
+  `TParakeetSearch` (now public, `SetRows`), `TParakeetDecoder.StreamRules`; the
+  offline search is one `Resume`. Checked split at every row, on scripted networks
+  and on the reference rows ([docs/native-asr-live.md](docs/native-asr-live.md)).
 - **Window measurements for live dictation** (backlog B30, slice L0a):
   `demos/asr/window-bench` runs Parakeet on windows of a clip as a stream would see them
   and compares features, encoder rows, tokens and words with the offline pass and with

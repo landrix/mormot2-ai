@@ -94,6 +94,16 @@ type
     // model): start, blanks, chains of duration 0, the bounds, the end token
     // and its absence
     procedure ParakeetGreedyCorners;
+    /// slice L1: the resumable search on networks that depend on what the
+    // decoder saw (no model): split once at every row, paused at every row,
+    // empty continuations, a tentative copy, every end (rows, end token,
+    // budgets, token limit), CutFloor
+    procedure ParakeetResumable;
+    /// slice L1: the resumable search on the reference's rows with the
+    // stream's rules: one call, split once at every row with a tentative copy,
+    // paused at every row with only the rows up to the pause: the steps of
+    // Decode, the same state; a row outside those given is refused
+    procedure ParakeetResumableRows;
     /// slice B3: the decoder on the reference's projected rows and on our
     // own: the joint logits of the start, every step and duration, the text
     procedure ParakeetDecoder;
@@ -132,6 +142,8 @@ type
   protected
     procedure Predict(aToken: integer); override;
     procedure Joint(aFrame: PtrInt; out aToken, aDuration: integer); override;
+    procedure SaveNet(out aNet: TSingleDynArray); override;
+    procedure LoadNet(const aNet: TSingleDynArray); override;
   public
     Script: TIntegerDynArray;
     Next: PtrInt;
@@ -173,6 +185,15 @@ begin
   end;
 end;
 
+procedure TScriptedGreedy.SaveNet(out aNet: TSingleDynArray);
+begin
+  aNet := nil; // the script is the whole network
+end;
+
+procedure TScriptedGreedy.LoadNet(const aNet: TSingleDynArray);
+begin
+end;
+
 procedure TScriptedGreedy.Run(const aScript: array of integer;
   aValid, aMaxLength: PtrInt; out aSteps: TParakeetSteps; aEos: integer);
 var
@@ -189,6 +210,95 @@ begin
   for i := 0 to 4 do
     durations[i] := i;
   Search(aValid, aMaxLength, durations, S_BLANK, S_BLANK, aEos, aSteps);
+end;
+
+type
+  /// networks whose answers depend on what the decoder saw: the state of the
+  // networks is the last predicted token and the number of Predict calls, and
+  // Joint answers from a hash of them and the frame - a Predict missing,
+  // added or late changes the steps after it
+  TDependentGreedy = class(TParakeetGreedy)
+  protected
+    fLast, fCount: integer;
+    procedure Predict(aToken: integer); override;
+    procedure Joint(aFrame: PtrInt; out aToken, aDuration: integer); override;
+    procedure SaveNet(out aNet: TSingleDynArray); override;
+    procedure LoadNet(const aNet: TSingleDynArray); override;
+  public
+    /// varies the answers
+    Seed: integer;
+    /// Joint raises EInferError on this frame (-1: never)
+    FailFrame: PtrInt;
+    /// the tokens Predict saw and the frames Joint saw, in order
+    Predicted, Frames: TIntegerDynArray;
+    /// forget Predicted and Frames
+    procedure ClearLog;
+  end;
+
+const
+  // a second word of the dependent networks
+  S_WORD2 = 8;
+
+procedure TDependentGreedy.Predict(aToken: integer);
+begin
+  fLast := aToken;
+  inc(fCount);
+  SetLength(Predicted, length(Predicted) + 1);
+  Predicted[high(Predicted)] := aToken;
+end;
+
+procedure TDependentGreedy.Joint(aFrame: PtrInt; out aToken, aDuration: integer);
+var
+  h: Int64;
+begin
+  if aFrame = FailFrame then
+    EInferError.RaiseUtf8('TDependentGreedy: frame %', [aFrame]);
+  SetLength(Frames, length(Frames) + 1);
+  Frames[high(Frames)] := aFrame;
+  h := (Int64(aFrame) * 7919 + Int64(fLast) * 104729 + Int64(fCount) * 1299709 +
+    Int64(Seed) * 15485863) mod 1000;
+  if h < 6 then
+  begin
+    aToken := S_EOS;
+    aDuration := 1;
+  end
+  else if h < 400 then
+  begin
+    aToken := S_WORD + h and 1;      // 7 or 8
+    aDuration := (h shr 1) mod 3;    // 0 (stays), 1 or 2
+  end
+  else
+  begin
+    aToken := S_BLANK;
+    aDuration := h mod 5;            // 0 (advances 1) to 4
+  end;
+end;
+
+procedure TDependentGreedy.SaveNet(out aNet: TSingleDynArray);
+begin
+  SetLength(aNet, 2);
+  aNet[0] := fLast;
+  aNet[1] := fCount;
+end;
+
+procedure TDependentGreedy.LoadNet(const aNet: TSingleDynArray);
+begin
+  if aNet = nil then
+  begin
+    fLast := 0;
+    fCount := 0;
+  end
+  else
+  begin
+    fLast := Trunc(aNet[0]);
+    fCount := Trunc(aNet[1]);
+  end;
+end;
+
+procedure TDependentGreedy.ClearLog;
+begin
+  Predicted := nil;
+  Frames := nil;
 end;
 
 type
@@ -831,6 +941,391 @@ begin
       IntsText(g.Predicted)]);
   finally
     g.Free;
+  end;
+end;
+
+function StepsText(const aSteps: TParakeetSteps; aFrom: PtrInt = 0): RawUtf8;
+var
+  i: PtrInt;
+begin
+  result := '';
+  for i := aFrom to aSteps.Count - 1 do
+    result := FormatUtf8('%%:%@% ', [result, aSteps.Tokens[i],
+      aSteps.Durations[i], aSteps.Frames[i]]);
+end;
+
+function StateText(const aState: TParakeetState): RawUtf8;
+var
+  i: PtrInt;
+begin
+  result := FormatUtf8('row % length % last % pending % text % stop %', [
+    aState.NextRow, aState.Length, aState.LastRow, aState.Pending,
+    aState.TextTokens, ord(aState.Stop)]);
+  for i := 0 to high(aState.Net) do
+    result := FormatUtf8('% %', [result, IntToHex(PCardinal(@aState.Net[i])^, 8)]);
+end;
+
+procedure ClearSteps(out aSteps: TParakeetSteps);
+begin
+  aSteps.Count := 0;
+  aSteps.Tokens := nil;
+  aSteps.Durations := nil;
+  aSteps.Frames := nil;
+end;
+
+procedure TTestInferParakeet.ParakeetResumable;
+const
+  ROWS = 24;
+var
+  g: TDependentGreedy;
+  sg: TScriptedGreedy;
+  rules: TParakeetRules;
+  st, one: TParakeetState;
+  steps, oneSteps, tent: TParakeetSteps;
+  copy_: TParakeetState;
+  onePred, oneFrames, durations: TIntegerDynArray;
+  text: TBooleanDynArray;
+  seed, variant, s, r, predCount, frameCount, bad, jumps, chains,
+    laterBudget: PtrInt;
+  stops: array[TParakeetStop] of PtrInt;
+  before: RawUtf8;
+  net: pointer;
+  k: TParakeetStop;
+begin
+  SetLength(durations, 5);
+  for s := 0 to 4 do
+    durations[s] := s;
+  SetLength(text, 10);
+  text[S_WORD] := true;
+  text[S_WORD2] := true;
+  FillCharFast(stops, SizeOf(stops), 0);
+  bad := 0;
+  jumps := 0;
+  chains := 0;
+  laterBudget := 0;
+  g := TDependentGreedy.Create;
+  try
+    for variant := 0 to 4 do
+      for seed := 0 to 99 do
+      begin
+        rules.Durations := durations;
+        rules.Blank := S_BLANK;
+        rules.Start := S_BLANK;
+        rules.Eos := S_EOS;
+        rules.MaxLength := 0;
+        rules.RowBudget := 0;
+        rules.Text := nil;
+        rules.MaxNewTokens := 0;
+        case variant of
+          0:
+            rules.MaxLength := 200;
+          1:
+            rules.RowBudget := 2;   // the per-row budget is reached
+          2:
+            begin
+              rules.Eos := -1;      // id 3 an ordinary token
+              rules.Text := text;
+              rules.MaxNewTokens := 5;
+              rules.MaxLength := 200;
+            end;
+          3:
+            begin
+              rules.RowBudget := 3;
+              rules.Text := text;
+              rules.MaxNewTokens := 8;
+            end;
+          4:
+            rules.MaxLength := 12 + seed mod 7; // reached on a later row
+        end;
+        g.Seed := seed;
+        g.FailFrame := -1;
+        // the search in one call
+        g.ClearLog;
+        TParakeetGreedy.Start(rules, one);
+        ClearSteps(oneSteps);
+        g.Resume(one, ROWS, true, rules, oneSteps);
+        inc(stops[one.Stop]);
+        onePred := g.Predicted;
+        oneFrames := g.Frames;
+        // the offline length bound reached on a later row (variant 4)
+        if (variant = 4) and (one.Stop = pstBudget) and (one.LastRow > 0) and
+           (one.Length = rules.MaxLength) then
+          inc(laterBudget);
+        for r := 0 to oneSteps.Count - 1 do
+        begin
+          if oneSteps.Durations[r] = 4 then
+            inc(jumps);
+          if (oneSteps.Durations[r] = 0) and (oneSteps.Tokens[r] <> S_BLANK) then
+            inc(chains);
+        end;
+        // split once at every row, with an empty continuation and a tentative
+        // copy run to the end in between
+        for s := 0 to ROWS do
+        begin
+          g.ClearLog;
+          TParakeetGreedy.Start(rules, st);
+          ClearSteps(steps);
+          g.Resume(st, s, false, rules, steps);
+          net := pointer(st.Net);
+          before := StateText(st);
+          predCount := length(g.Predicted);
+          frameCount := length(g.Frames);
+          g.Resume(st, s, false, rules, steps); // no new rows: nothing
+          if (StateText(st) <> before) or (pointer(st.Net) <> net) or
+             (length(g.Predicted) <> predCount) or
+             (length(g.Frames) <> frameCount) then
+            inc(bad);
+          // the tentative copy: its own steps, the state untouched
+          copy_ := st;
+          ClearSteps(tent);
+          g.Resume(copy_, ROWS, true, rules, tent);
+          if (StateText(st) <> before) or
+             (StepsText(tent) <> StepsText(oneSteps, steps.Count)) or
+             (StateText(copy_) <> StateText(one)) then
+            inc(bad);
+          SetLength(g.Predicted, predCount); // the copy's calls not counted
+          SetLength(g.Frames, frameCount);
+          g.Resume(st, ROWS, true, rules, steps);
+          if (StepsText(steps) <> StepsText(oneSteps)) or
+             (StateText(st) <> StateText(one)) or
+             (IntsText(g.Predicted) <> IntsText(onePred)) or
+             (IntsText(g.Frames) <> IntsText(oneFrames)) then
+            inc(bad);
+        end;
+        // paused at every row
+        g.ClearLog;
+        TParakeetGreedy.Start(rules, st);
+        ClearSteps(steps);
+        for s := 1 to ROWS - 1 do
+          g.Resume(st, s, false, rules, steps);
+        g.Resume(st, ROWS, true, rules, steps);
+        if (StepsText(steps) <> StepsText(oneSteps)) or
+           (StateText(st) <> StateText(one)) or
+           (IntsText(g.Predicted) <> IntsText(onePred)) or
+           (IntsText(g.Frames) <> IntsText(oneFrames)) then
+          inc(bad);
+        // an exception leaves the state as it was; the search then goes on
+        // as one call
+        if (oneSteps.Count > 2) and
+           (oneSteps.Frames[oneSteps.Count - 1] > oneSteps.Frames[1]) then
+        begin
+          TParakeetGreedy.Start(rules, st);
+          ClearSteps(steps);
+          g.Resume(st, oneSteps.Frames[1] + 1, false, rules, steps);
+          before := StateText(st);
+          r := steps.Count;
+          g.FailFrame := oneSteps.Frames[oneSteps.Count - 1];
+          try
+            g.Resume(st, ROWS, true, rules, steps);
+            inc(bad);
+          except
+            on EInferError do
+              if (StateText(st) <> before) or (steps.Count <> r) then
+                inc(bad);
+          end;
+          g.FailFrame := -1;
+          g.Resume(st, ROWS, true, rules, steps);
+          if (StepsText(steps) <> StepsText(oneSteps)) or
+             (StateText(st) <> StateText(one)) then
+            inc(bad);
+        end;
+        // an ended search does nothing more, also one that reached its rows
+        g.ClearLog;
+        before := StateText(one);
+        g.Resume(one, ROWS + 10, true, rules, oneSteps);
+        if (StateText(one) <> before) or (g.Predicted <> nil) or
+           (g.Frames <> nil) then
+          inc(bad);
+        // the token limit: exactly MaxNewTokens tokens give text
+        if (one.Stop = pstTokens) and (one.TextTokens <> rules.MaxNewTokens) then
+          inc(bad);
+      end;
+  finally
+    g.Free;
+  end;
+  CheckUtf8(bad = 0, 'resumable search: % splits differ from one call', [bad]);
+  // every end met, and splits inside jumps and chains of duration 0
+  for k := pstRows to high(TParakeetStop) do
+    CheckUtf8(stops[k] > 0, 'stop % never met', [ord(k)]);
+  CheckUtf8((jumps > 0) and (chains > 0) and (laterBudget > 0),
+    'jumps of 4 %, chains %, length bounds past row 0 %', [jumps, chains, laterBudget]);
+  AddConsole(FormatString('resumable search: % rows end, % end token, % budget, ' +
+    '% token limit; % length bounds past row 0; % jumps of 4, % words of duration 0', [
+    stops[pstRows], stops[pstEnd], stops[pstBudget], stops[pstTokens], laterBudget,
+    jumps, chains]));
+  // the end token never gives text: with a limit of one text token, a word
+  // and the end token end on the end token
+  SetLength(text, 10);
+  text[S_EOS] := true;
+  rules.Text := text;
+  rules.MaxNewTokens := 1;
+  rules.MaxLength := 0;
+  rules.RowBudget := 0;
+  rules.Eos := S_EOS;
+  sg := TScriptedGreedy.Create;
+  try
+    SetLength(sg.Script, 4);
+    sg.Script[0] := S_WORD;
+    sg.Script[1] := 1;
+    sg.Script[2] := S_EOS;
+    sg.Script[3] := 1;
+    sg.Next := 0;
+    TParakeetGreedy.Start(rules, st);
+    ClearSteps(steps);
+    sg.Resume(st, 10, true, rules, steps);
+    CheckUtf8((st.Stop = pstEnd) and (st.TextTokens = 1) and (steps.Count = 2),
+      'end token after the last text token: stop %, % text, % steps',
+      [ord(st.Stop), st.TextTokens, steps.Count]);
+  finally
+    sg.Free;
+  end;
+  // the per-row budget: three blanks, then words of duration 0 on row 3 -
+  // before a step on row 3 the steps and the start token must be fewer than
+  // 2 * 4, so the fifth word is refused and the search ends on row 3
+  rules.Text := nil;
+  rules.MaxNewTokens := 0;
+  rules.RowBudget := 2;
+  sg := TScriptedGreedy.Create;
+  try
+    SetLength(sg.Script, 2 * 10);
+    for s := 0 to 9 do
+      if s < 3 then
+      begin
+        sg.Script[2 * s] := S_BLANK;
+        sg.Script[2 * s + 1] := 1;
+      end
+      else
+      begin
+        sg.Script[2 * s] := S_WORD;
+        sg.Script[2 * s + 1] := 0;
+      end;
+    sg.Next := 0;
+    TParakeetGreedy.Start(rules, st);
+    ClearSteps(steps);
+    sg.Resume(st, 10, true, rules, steps);
+    CheckUtf8((st.Stop = pstBudget) and (st.Length = 8) and (st.LastRow = 3) and
+      (st.NextRow = 3) and (steps.Count = 7), 'per-row budget: stop %, length %, ' +
+      'last row %, % steps', [ord(st.Stop), st.Length, st.LastRow, steps.Count]);
+  finally
+    sg.Free;
+  end;
+  rules.RowBudget := 0;
+  // a start token below 0 is refused
+  rules.Start := -1;
+  try
+    TParakeetGreedy.Start(rules, st);
+    Check(false, 'start token -1');
+  except
+    on EInferError do
+      Check(true);
+  end;
+  rules.Start := S_BLANK;
+  // CutFloor: at least one row, past the last step, at least NextRow
+  TParakeetGreedy.Start(rules, st);
+  Check(ParakeetCutFloor(st) = 1, 'cut floor at the start');
+  st.NextRow := 3;
+  st.LastRow := 3; // a word of duration 0 on row 3
+  Check(ParakeetCutFloor(st) = 4, 'cut floor after a chain');
+  st.NextRow := 7;
+  st.LastRow := 3; // a jump of 4
+  Check(ParakeetCutFloor(st) = 7, 'cut floor after a jump');
+end;
+
+procedure TTestInferParakeet.ParakeetResumableRows;
+var
+  dir: TFileName;
+  dec: TParakeetDecoder;
+  search: TParakeetSearch;
+  cases, c: PDocVariantData;
+  name: RawUtf8;
+  i, n, rows, frames, s, bad, tentBad: PtrInt;
+  projected: PSingleArray;
+  ref, steps, tent: TParakeetSteps;
+  rules: TParakeetRules;
+  one, st, copy_: TParakeetState;
+  zero: TSingleDynArray;
+  timer: TPrecisionTimer;
+begin
+  dir := ModelFolder('Parakeet resumable search');
+  if dir = '' then
+    exit;
+  dec := TParakeetDecoder.Create(dir, fFast);
+  search := TParakeetSearch.Create(dec);
+  try
+    if not KnownCases(cases) then
+      exit;
+    dec.StreamRules(rules);
+    for i := 0 to cases^.Count - 1 do
+    begin
+      c := _Safe(cases^.Values[i]);
+      name := c^.U['name'];
+      rows := c^.I['encoder_valid'];
+      frames := c^.I['frames'];
+      projected := fRef.F32(name + '/projected', n);
+      if not CheckUtf8(n >= rows * dec.Config.DecoderHidden, '% projected', [name]) then
+        continue;
+      timer.Start;
+      dec.Decode(projected, rows, frames, ref);
+      // one call with the stream's rules (the per-row budget not reached)
+      search.SetRows(projected, 0, rows);
+      TParakeetGreedy.Start(rules, one);
+      ClearSteps(steps);
+      search.Resume(one, rows, true, rules, steps);
+      CheckUtf8((StepsText(steps) = StepsText(ref)) and (one.Stop in [pstRows, pstEnd]),
+        '% one call: % steps of %, stop %', [name, steps.Count, ref.Count,
+        ord(one.Stop)]);
+      // split once at every row, a tentative copy run to the end at the split
+      bad := 0;
+      tentBad := 0;
+      for s := 1 to rows - 1 do
+      begin
+        TParakeetGreedy.Start(rules, st);
+        ClearSteps(steps);
+        search.Resume(st, s, false, rules, steps);
+        copy_ := st;
+        ClearSteps(tent);
+        search.Resume(copy_, rows, true, rules, tent);
+        if (StepsText(tent) <> StepsText(ref, steps.Count)) or
+           (StateText(copy_) <> StateText(one)) then
+          inc(tentBad);
+        search.Resume(st, rows, true, rules, steps);
+        if (StepsText(steps) <> StepsText(ref)) or
+           (StateText(st) <> StateText(one)) then
+          inc(bad);
+      end;
+      CheckUtf8(bad = 0, '% split at every row: % differ', [name, bad]);
+      CheckUtf8(tentBad = 0, '% tentative copies: % differ', [name, tentBad]);
+      // paused at every row, with the rows of each pause only up to it: a
+      // step never reads a row it was not given
+      TParakeetGreedy.Start(rules, st);
+      ClearSteps(steps);
+      for s := 1 to rows - 1 do
+      begin
+        search.SetRows(projected, 0, s);
+        search.Resume(st, s, false, rules, steps);
+      end;
+      search.SetRows(projected, 0, rows);
+      search.Resume(st, rows, true, rules, steps);
+      CheckUtf8((StepsText(steps) = StepsText(ref)) and
+        (StateText(st) = StateText(one)), '% paused at every row', [name]);
+      AddConsole(FormatString('Parakeet resumable search of %: % rows, % steps, %',
+        [name, rows, ref.Count, timer.Stop]));
+    end;
+    // rows outside those given are refused
+    SetLength(zero, 2 * dec.Config.DecoderHidden);
+    search.SetRows(pointer(zero), 5, 2);
+    TParakeetGreedy.Start(rules, st);
+    ClearSteps(steps);
+    try
+      search.Resume(st, 10, true, rules, steps);
+      Check(false, 'a row outside those given');
+    except
+      on EInferError do
+        Check(true);
+    end;
+  finally
+    search.Free;
+    dec.Free;
   end;
 end;
 

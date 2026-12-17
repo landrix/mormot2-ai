@@ -1,7 +1,8 @@
 # Live dictation (streaming ASR) — concept
 
 Status: 2026-12-16, concept, reviewed in five rounds (Claude, Codex; findings worked in);
-L0a measured (see Measurements), no stream code yet. Decided by the user: live dictation
+L0a measured (see Measurements); L1 built (2026-12-17, the resumable search below), no
+stream code yet. Decided by the user: live dictation
 comes. Builds on
 [native-asr.md](native-asr.md) (Qwen3-ASR and Parakeet TDT behind `IAsrTranscriber`,
 both checked against transformers, Parakeet v3 also against NeMo).
@@ -180,8 +181,9 @@ Nothing is decoded twice; a window never starts after `NextRow`.
 
 ### The search state (L1)
 
-`TParakeetGreedy.Search` today runs from the start token on row 0 to the end in one call.
-It calls `Predict` for a token only when rows and budget remain after the step, a blank
+`TParakeetGreedy.Search` ran from the start token on row 0 to the end in one call; since
+L1 it is one call of the resumable search. It calls `Predict` for a token only right
+before the next step needs it - so only when rows and budget remain - a blank
 keeps the predictor output of the token before it, and it has three ends: the rows run
 out, the end token (v3: id 3; Ultra has none), and the length bound
 (`MaxSymbols * RowCount(total frames)` steps, the start token counted); rows and bound
@@ -195,6 +197,18 @@ makes the search resumable with an explicit state:
 - the row of its last step;
 - why it stopped: **paused** (it reached the stop row given by the caller; it goes on
   when more rows come), or **ended** (the end token, the budget, or the token limit).
+
+Built in L1 (`mormot.ai.infer.model.parakeet`): `TParakeetState` holds these fields
+and the networks' state (`Net`: the LSTM state and the predictor output, nil for zero),
+`TParakeetRules` the tokens, the offline length bound or the per-row budget, and the
+token limit with the tokens that give text; `TParakeetGreedy.Resume(state, stop row,
+final, rules, steps)` goes on to the stop row, pausing there or - final - ending
+(`pstRows`); a copy of the state is an independent (tentative) search, since `Resume`
+allocates `Net` anew (its steps need arrays of their own: a copy of `TParakeetSteps`
+shares them); an exception leaves the state as it was. `ParakeetCutFloor` gives `CutFloor`; `TParakeetSearch.SetRows`
+gives the rows a step may read (a stream's window: a step outside raises an error),
+`TParakeetDecoder.StreamRules` the stream's rules. The L1 checks run in
+`tests/test.infer.parakeet.pas` (`ParakeetResumable`, `ParakeetResumableRows`).
 
 **`CutFloor`** = `max(1, NextRow, 1 + row of the last step)`: the first row boundary a
 stretch may end at without cutting into what the search has done. Every stretch end

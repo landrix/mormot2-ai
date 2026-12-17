@@ -96,7 +96,10 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   Abweichungen meist Zahlenschreibweise (Normierung b/c mit echten Fehlern); Startwerte
   Hop 0,48 s, Left 4 s, Right 1,52 s, Normierung a.
   Offen aus L0a: Snapdragon-Laptop (Modell fehlt dort), mehr Testaudio (neue Aufnahme).
-  Nächster Schritt: L1 (fortsetzbare Suche), dann L0b.
+  L1 erledigt (2026-12-17): fortsetzbare Suche (`TParakeetGreedy.Resume`,
+  `TParakeetState`), die Offline-Suche läuft darüber; Prüfungen grün auf Mac FPC,
+  RTX FPC + Delphi 13 + Delphi 7 (dort ohne die Modellprüfungen, die einen 64-Bit-Prozess brauchen).
+  Nächster Schritt: L0b (Fenster mit mitgeführtem Zustand), dann L2.
   Nutzerentscheidungen (2026-12-16): Ziele ~1 s / ~2,5 s bestätigt; Gerät oder Server je
   nach Einsatz; erst 1-2 gleichzeitige Diktate; L6 ja, nach Messungen; neue Testaufnahme
   ja, Inhalt vor L3 klären. GPU-Encoder (A5 Schritt 2) wird voraussichtlich mit L4 nötig;
