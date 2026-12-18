@@ -1,7 +1,7 @@
 # Backlog — native Inferenz und Umfeld
 
 Offene Themen, jedes so beschrieben, dass ein Agent ohne Vorwissen aus dieser Session
-loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-14.
+loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-18.
 
 Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md) unter
 „[Unreleased]“, bis zum Release; danach in der Datei des Release unter
@@ -332,6 +332,152 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   bietet Nachmessungen an.
 - **Rückmeldung an flydev** im Forum steht noch aus (Nutzer antwortet selbst).
 
+## B33 — Modelle über dem VRAM nach dem Vorbild von Strata (aufgenommen 2026-12-16)
+
+Kein Auftrag, Plan in Stufen mit einer Messung davor (Nutzerentscheidung 2026-12-16: beide
+Ziele - das große Modell auf der RTX 5090 und dasselbe Modell auf kleineren Karten bei Kunden).
+Vorlage: Strata (github.com/Niko1221/Strata, MIT, gelesen bei `4f07a6b`, Release 0.2.33).
+Gelesen wurden dort `docs/HOW_IT_WORKS.md`, `docs/DETAILS.md` (Abschnitte „How it works“ und
+„Memory modes“), `docs/QUANTS.md`, `docs/QWEN4_35B.md` und `docs/VRAM_ELASTIC.md` - **nicht**
+der Engine-Code und nicht das Paper (`docs/paper/Strata-Paper.pdf`). Von unserer Seite gelesen:
+README, dieser Backlog und die Kopfkommentare von `mormot.ai.infer.decoder` und
+`.model.qwen3.cuda` bei `7be39f6`. Alles unten ist vor einer Entscheidung am Code zu prüfen.
+
+- *Prinzip von Strata:* Ein Mixture-of-Experts-Modell braucht je Token nur wenige Experten
+  (Qwen3.8-Flash-Next: 512 je Schicht, 10 je Token, 48 Schichten). Deshalb liegt auf der GPU nur,
+  was jedes Token braucht (Attention, DeltaNet, Router, geteilte Experten, Ausgabekopf,
+  MTP-Schicht, KV-Cache), dazu ein **Experten-Cache**, der den Rest des VRAM mit den
+  meistgenutzten Experten füllt und sich im Gespräch anpasst. Alle Experten liegen im RAM
+  (gepinnt); was nicht auf der Karte liegt, rechnet die CPU, gleichzeitig mit der GPU. Die
+  N-Gramm-Tabelle bleibt auf der SSD (wenige Zeilen je Token). Die MTP-Schicht des Modells
+  entwirft bis zu 3 Tokens, ein Durchgang prüft sie (laut Strata 2,4-3,2 Tokens je Durchgang,
+  1,6-1,8-fach). Prompts laufen in Blöcken bis 8192 Tokens, die Experten der nächsten Schicht
+  werden währenddessen zur GPU gestreamt.
+- *Umfang der Vorlage:* rund 1,1 Mio. Zeilen C++/CUDA/HIP/SYCL/Metal, Kernel je Modell und
+  Kartengeneration. Ein Port ist kein Ziel; übernommen werden Ideen, kein Code. Strata bindet
+  ggml ein (i-Quants auf der CPU) - bei uns ausgeschlossen (Engine ohne fremde Bibliothek).
+- *Was die Engine schon hat:* Mixture of Experts auf CPU, CUDA und Vulkan mit Expertenwahl
+  auf dem Gerät (Qwen3-30B-A3B, gpt-oss-20b, Gemma 4 26B-A4B); Gated DeltaNet (Qwen3.5/3.8);
+  `TDecoderRouteTape` (Wahl je Token und Schicht aufzeichnen und wieder einspielen);
+  Prompt-Cache und `TDecoderContext.Truncate`; Forward über mehrere Zeilen mit allen Logits;
+  CPU-Kernel mit AVX2 und NEON; geteilte GGUF-Dateien. Vulkan deckt AMD, Intel und Apple mit
+  einem Backend ab, wofür Strata drei pflegt.
+- *Was fehlt:* (a) ein Modell, das nur zum Teil auf dem Gerät liegt - heute liegt es ganz auf
+  einem Backend; (b) MTP-Entwurf mit Prüfdurchgang (B24, zweiter Schritt); (c) die
+  N-Gramm-Tabelle (B26); (d) 2- und 3-Bit-Formate (IQ2_XS, IQ3_XXS, IQ3_S und Stratas eigene
+  Packs); (e) KV-Cache mit 8 Bit und KV-Streaming aus dem RAM ab 64K (Bezug: B22).
+- *Bezug zu früheren Entscheidungen:* Der Vergleich D8 vom 2026-11-16 stellte „ein Modell über
+  dem VRAM“ zurück. Stufe 4 wäre die Umkehr dieser Entscheidung und braucht deshalb das
+  Ergebnis von Stufe 1 und eine eigene Nutzerentscheidung. Stufen 2 und 3 sind davon
+  unabhängig: Qwen4-35B-A3B passt in 4 Bit ohne Tabelle in die 5090 (B26: 21-25 GB).
+
+### Stufe 1 — Messung: Trefferquote eines Experten-Caches (klein, zuerst)
+
+Frage: Welcher Anteil der Expertenaufrufe trifft einen Cache von N Experten, und wie viel
+Arbeit bleibt je Token für die CPU? Ohne diese Zahl ist Stufe 4 nicht zu beurteilen.
+
+- *Werkzeug:* ein Demo-Programm `demos/infer/route-stats` (Name Vorschlag), nur CPU oder
+  Expertenwahl auf dem Host, `RouteTape` im Modus `drmRecord`. Das Band hält Ids und Gewichte in
+  der Reihenfolge der Rechnung (Schicht für Schicht, die Zeilen eines Chunks der Reihe nach);
+  das Programm schreibt die Chunk-Längen mit, damit jede Wahl ihrer Schicht und ihrem Token
+  zuzuordnen ist. Ausgabe je Lauf als JSONL (Modell, Datei-Hash, Prompt-Id, Phase
+  Prefill/Decode, Schicht, Token, Ids). Die Auswertung liest nur diese Dateien, kein Modell.
+- *Modelle:* Qwen3-30B-A3B Q4_K_M und gpt-oss-20b (beide laufen heute); Qwen4-35B-A3B, sobald
+  es lädt (Stufe 3) - seine Verteilung zählt, die anderen zeigen nur, ob die Methode trägt.
+- *Prompts:* die acht deutschen Aufgaben aus D8, dazu je zwei Code-Agent-Verläufe mit
+  Tool-Aufrufen und zwei lange Dokumente (32K). Mindestens 20 Gespräche, 256-1024 erzeugte
+  Tokens je Antwort. Zwei Hälften: aus der einen entsteht ein Profil, gemessen wird auf der
+  anderen (sonst misst man das Auswendiglernen der Prompts).
+- *Kennzahlen, getrennt nach Prefill und Decode:*
+  1. Verteilung je Schicht: Anteil der Aufrufe, den die N häufigsten Experten decken (N = 1 bis
+     alle).
+  2. Trefferquote für VRAM-Budgets von 8, 12, 16 und 24 GB: Budget minus dichter Teil,
+     KV-Cache und Reserve, geteilt durch die Größe eines Experten im jeweiligen Format, ergibt
+     die Zahl der Plätze. Drei Strategien: festes Profil (aus der ersten Hälfte), LFU mit
+     Abklingen (passt sich im Gespräch an) und als Obergrenze das Orakel (Belady, kennt die
+     Zukunft).
+  3. Je Token: Verteilung der Zahl verfehlter Experten über alle Schichten und die Bytes, die
+     die CPU dafür liest (Median, 90. und 99. Perzentil - das Tempo bestimmt der schlechte
+     Fall, nicht der Mittelwert).
+  4. Anteil der (Token, Schicht)-Paare ganz ohne Fehlgriff: So oft bräuchte eine Schicht den
+     Host gar nicht.
+- *Zeitmodell (grob, nur zur Einordnung):* Zeit je Token = GPU-Zeit + Zahl der Schichten mit
+  Fehlgriff × Kosten eines Host-Umwegs + verfehlte Bytes / Durchsatz der CPU-Kernel. Anhalt
+  für den Umweg aus unseren Zahlen: Qwen3-30B-A3B decodiert auf CUDA 97 Tokens/s mit Wahl auf
+  dem Gerät und 39 mit Wahl auf dem Host, also rund 15 ms je Token für den Umweg über alle
+  Schichten. Das ist eine Obergrenze (der alte Host-Pfad war nicht auf wenige Umwege gebaut).
+  Den CPU-Durchsatz liefert `llm-bench` (CPU-Decode 16 Tokens/s bei allen Experten auf der
+  CPU).
+- *Gegenprobe:* Mit gleichverteilt zufälliger Wahl muss die Trefferquote bei
+  Plätze / Experten liegen; mit einem Band, das immer dieselben k Experten wählt, bei 100 %,
+  sobald k Plätze da sind. Schlägt eins davon fehl, zählt die Auswertung falsch.
+- *Schwelle für Stufe 4 (Vorschlag, Nutzer entscheidet):* weiter nur, wenn das Zeitmodell bei
+  12 GB auf der zweiten Hälfte mindestens die Hälfte des Tempos mit vollem VRAM und mindestens
+  das Doppelte des reinen CPU-Tempos ergibt.
+
+### Stufe 2 — MTP-Entwurf mit Prüfdurchgang (= B24, zweiter Schritt)
+
+- Decode-Graph für k Zeilen auf CUDA und Vulkan, Decode-Attention für 2-8 Zeilen (B22 2e deckt
+  eine Zeile ab), Annahme-Regel (Greedy: gleiche Argmax), Rücknahme mit `Truncate` und für die
+  DeltaNet-Schichten ein gesicherter Zustand je angenommener Länge.
+- Die MTP-Schicht selbst: bei Qwen4-35B-A3B eine Schicht volle Attention im selben File
+  (B26: `mtp_num_hidden_layers` 1, eigene `rope_theta`); Tiefe 2 als Vorgabe (Unsloth:
+  Annahmerate rund 0,89 / 0,68 / 0,5 bei Tiefe 1 / 2 / 3).
+- Zusatz aus Strata, erst nach Messung: Entwurf aus dem Prompt („prompt lookup“, bis 5 Tokens,
+  wenn die Antwort Kontext wiederholt; dort 6-11 % bei Code-Edits, sonst nichts).
+- Prüfstein: Greedy-Ausgabe mit und ohne Entwurf Token für Token gleich, auf allen drei
+  Backends. Gegenprobe: ein Entwurf, der absichtlich falsche Tokens liefert, ändert die
+  Ausgabe nicht, nur das Tempo.
+
+### Stufe 3 — N-Gramm-Tabelle auf dem Host (= B26)
+
+- Zweite GGUF-Datei per mmap einblenden, Schlüssel bilden, Zeilen entpacken und in den
+  Forward einspeisen; auf CUDA und Vulkan bleibt die Tabelle auf dem Host. Format der
+  Unsloth-Dateien: IQ4_NL (nur Zeilen entpacken, kein Matrixprodukt); welche Formate die
+  übrigen Tensoren brauchen (etwa Q5_K), gegen die GGUF-Header prüfen. Schlüsselbildung und
+  Hashing: `tech_report.pdf` beschreibt sie nicht (gelesen 2026-12-11), der
+  Transformers-Code ist noch nicht gelesen (B26, offene Punkte 3).
+- Strata liest die Tabelle am OS-Cache vorbei (`--ple-io direct`) und überlappt das Lesen mit
+  der Rechnung; bei uns zuerst schlicht per mmap, das Vorauslesen erst nach Messung.
+- Ergebnis von Stufe 2 und 3: Qwen4-35B-A3B läuft auf der RTX 5090 ganz im VRAM (Ziel eins).
+  Vergleichszahl: Unsloth mit llama.cpp 174,9 Tokens/s, 224,0 mit MTP (B26).
+
+### Stufe 4 — Experten-Cache auf dem Gerät, der Rest auf der CPU (nur nach Stufe 1)
+
+- *Bausteine:* je Schicht eine Belegungstabelle (Experten-Id -> Platz oder -1) auf dem Gerät;
+  der Route-Kernel teilt die k gewählten in Treffer und Fehlgriffe; Treffer rechnet das Gerät
+  wie heute, für Fehlgriffe gehen Ids, Gewichte und der Eingang der Schicht an den Host, die
+  CPU rechnet sie aus dem RAM und liefert die Summe zurück; Zähler je Experte und ein Austausch
+  zwischen den Tokens (nie mitten im Graph). Start mit einem festen Profil aus Stufe 1, das
+  Anpassen im Gespräch als zweiter Schritt.
+- *Hauptrisiko:* der Umweg über den Host je Schicht (siehe Zeitmodell). Zu klären am Prototyp
+  einer einzigen Schicht: ob ein CUDA-Graph je Token zu halten ist oder je Schicht mit
+  Fehlgriff geteilt werden muss, und was eine Vulkan-Batch dabei kostet. Wie Strata GPU und CPU
+  nebeneinander laufen lässt, steht in `engine/src/core/expert_cache.cpp` und im Paper - vor
+  dem Konzept lesen.
+- *Nur für Karten mit eigenem Speicher:* Auf Apple-GPUs und Adreno teilen sich CPU und GPU den
+  Speicher, dort gibt es nichts aufzuteilen.
+- *Prüfstein:* Logits gegen den Lauf mit allen Experten auf dem Gerät (dieselbe Regel wie
+  heute gegen die CPU); mit `RouteTape` im Modus `drmReplay` bleiben Rechnung und Wahl getrennt
+  prüfbar. Gegenproben: ein vertauschter Platz in der Belegungstabelle und ein Experte, der
+  während eines Tokens ausgetauscht wird, müssen auffallen.
+
+### Stufe 5 — 2- und 3-Bit-Formate (zuletzt, nur für Qwen3.8-Flash-Next)
+
+- Nötig erst, wenn ein Modell wie Qwen3.8-Flash-Next (125B) in 64 GB RAM soll: Unsloths
+  `UD-IQ4_XS` hat 93,7 GB, die Experten allein 55,4 GiB. Eigene Kernel für IQ2_XS, IQ3_XXS und
+  IQ3_S auf CPU, CUDA und Vulkan (Codebuch-Formate, je Format eigene Tabellen) - der größte
+  Aufwand je Nutzen in dieser Liste und das größte Risiko für die Qualität. Die Lizenz des
+  Modells (eigene Community-Lizenz, B26) ist vorher zu klären.
+- Zusammen mit dem KV-Cache in 8 Bit und KV-Streaming ab 64K (Strata: rund 13,7 KB RAM je
+  Kontext-Token), Bezug B22.
+
+- *Lizenz:* Strata steht unter MIT; als Ideengeber in die Tabelle „Vorlagen und Lizenzen“ in
+  `native-inference.md` aufnehmen, bevor etwas daraus entsteht. Die Modelle haben eigene
+  Lizenzen.
+- *Nächster Schritt:* Stufe 1 (ein Demo-Programm und eine Auswertung, kein Kernel). Stufen 2
+  und 3 können parallel beginnen, sie hängen nicht an der Messung.
+
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
 Erledigt: 2a bis 2f - Attention in Kacheln auf der CPU (Decode und Prefill), vektorisiertes
@@ -576,6 +722,7 @@ Tencents AngelSpec).
   Decode-Attention für 2-8 Zeilen (B22 2e deckt nur eine Zeile ab). Ein eigener Drafter wie DFly
   oder MTP-Köpfe wären neue Bausteine und erst der zweite Schritt. Für Qwen4-35B-A3B gibt es laut
   Unsloth-Notes beides fertig (MTP-Kopf und DFlash2-Drafter), siehe B26.
+  Der MTP-Entwurf mit Prüfdurchgang ist als Stufe 2 in B33 eingeplant.
 - *Nächster Schritt, falls es aufgegriffen wird:* erst messen, ob sich der klassische Weg lohnt -
   Annahmerate von Qwen3-0.6B gegen Qwen3-8B/27B auf typischen Gateway-Prompts (Deutsch,
   Tool-Calls) und Kosten eines Prüfdurchgangs von 4-8 Zeilen auf CUDA/Vulkan/CPU; dann Konzept
@@ -794,6 +941,8 @@ Entscheidung zu prüfen.
       steht aus; Unsloth nennt nur BFCL v3 (0,863 bei `UD-Q4_K_XL`).
   11. *Gated DeltaNet:* Gleichheit mit unserer D3/D7-Schicht ist nur aus dem Bericht
       („Following Qwen3-Next“) geschlossen, nicht am Code geprüft.
+- *Plan:* Die N-Gramm-Tabelle ist als Stufe 3, der MTP-Entwurf als Stufe 2 in B33
+  eingeplant (2026-12-16).
 - *OCRia-nano-1 (LlamaIndex):* kein Sprachmodell, sondern eine Pipeline aus mehreren kleinen
   Modellen (Text, Tabellenstruktur, Layout; zusammen rund 8M Parameter, von OCRia-1 mit 4B
   destilliert) für Dokumente auf der CPU. Gewichte unter einer geänderten Open-RAIL-M-Lizenz,
