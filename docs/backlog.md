@@ -326,10 +326,46 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   - *Wertebereich:* f16 endet bei 65504 (größere Aktivierungen oder Gewichte werden
     unendlich) - Zeilen mit einer Zweierpotenz skalieren. Einheiten bleiben per Vorgabe an
     (Nutzerentscheidung 2026-12-14).
+- **AMD-Nachmessung von flydev (Forum, 2026-12-18; Werte, Schalter und Skript:
+  github.com/flydev-fr/mormot2-ai-sh17, Branch `bench/rx9060xt-v0.1.0`,
+  `main-cf77872/RESULTS.md`, von uns nicht nachgerechnet):** RX 9060 XT, Vulkan, `main` bei
+  `cf77872`. Der AMD-Treiber wechselte zwischendurch von 26.11.2 auf 26.12.1 und machte alles
+  schneller, auch llama.cpp; deshalb hat flydev den Build von PR #6 in derselben Sitzung neu
+  gemessen. Die Zahlen sind nur untereinander vergleichbar. Treiber 26.12.1, Median aus 5
+  Läufen, Tokens/s:
+
+  | Test | Build PR #6 | main `cf77872` | llama.cpp b12977 | main / llama.cpp |
+  |---|---|---|---|---|
+  | pp512 | 18.163 | 21.763 | 21.494 | 1,01 |
+  | pp1024 | 17.210 | 18.726 | 21.014 | 0,89 |
+  | pp2048 | 15.033 | 16.296 | 19.594 | 0,83 |
+  | pp4096 | 11.972 | 12.793 | 16.653 | 0,77 |
+  | tg128 @ d0 | 307,3 | 305,5 | 351,5 | 0,87 |
+  | tg128 @ d512 | 281,8 | 281,4 | 318,3 | 0,88 |
+
+  - Die Schritte seit PR #6 bringen dort +20 % bei pp512 und +6 bis 9 % bei längeren Prompts.
+    Ab 1K Tokens bleibt der Abstand zu llama.cpp (0,89 bis 0,77 bei 4K) - auf der RTX lag
+    pp4096 bei 0,98; auf AMD ist die lange Seite also der offene Teil.
+  - Der Decode-Verlust von 4 % bei Tiefe 512 ist weg (282,6 mit Matrix-Einheiten, 281,3 mit
+    `LAI_VULKAN_COOPMAT=0`, der PR-#6-Build ebenso): vermutlich lag er am Treiber.
+  - Split-K schadet kaum noch: 0, 64 oder 128 Gruppen etwa +3 % bei pp512 und +1 % bei
+    pp2048, 512 Gruppen kosten 20 % bei pp512.
+  - `LAI_CM_HALF` und `LAI_FOLD_SUMS` helfen auch dort (etwa +5 % und +1,5 % bei pp512).
+  - Token-Hashes auf beiden Builds gleich und gleich wie bei 0.1.0.
+  - **Offen: ein Test schlägt auf der RX 9060 XT fehl** (zweimal gleich):
+    `HalfWritingKernelsMatchPlain`, Fall #15, `addnorm` 2 × 2048 in Gruppen zu 64: „the half
+    floats“. Die floats sind bitgleich zum schlichten Build, nur die Halbfloats weichen von
+    dem ab, was `tohalf.comp` daraus macht; die übrigen Formen und Gruppengrößen bestehen.
+    flydevs Vermutung (nicht geprüft): eine andere Rundung des AMD-Compilers bei der
+    Umwandlung. Nächster Schritt: am Kernel vergleichen, wie `addnorm.comp` (`-DXHALF`) und
+    `tohalf.comp` nach f16 umwandeln (dieselbe Funktion, dieselbe Rundung?), und den Test
+    die abweichenden Werte ausgeben lassen; beheben über einen gemeinsamen Umwandlungsweg,
+    nicht über eine Toleranz. Prüfen kann es nur flydev (er baut einen Zugang zu seiner
+    Radeon auf Abruf).
 - **Offen P3:** CUDA über Tensor-Core-`mma`.
 - **Messen:** pp512 gegen llama.cpp auf der RTX (Bench-Ordner `D:\Temp\ai-infer\flybench`
   mit `llama-bench.exe` b12977 und der Modelldatei). Eine AMD-Karte haben wir nicht; flydev
-  bietet Nachmessungen an.
+  misst nach (siehe oben, 2026-12-18).
 - **Rückmeldung an flydev** im Forum steht noch aus (Nutzer antwortet selbst).
 
 ## B33 — Modelle über dem VRAM nach dem Vorbild von Strata (aufgenommen 2026-12-16)
