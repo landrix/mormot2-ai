@@ -43,8 +43,9 @@ const
   ASR_STREAM_HOP = 0.5;
   /// the default left context of a stream's windows, in seconds
   ASR_STREAM_LEFT = 4;
-  /// the default right context of a stream's commits, in seconds
-  ASR_STREAM_RIGHT = 1.5;
+  /// the default right context of a stream's commits, in seconds (our
+  // choice: docs/native-asr-live.md, Word loss)
+  ASR_STREAM_RIGHT = 3;
   /// the default most audio a stream holds fed but not committed, in seconds
   ASR_STREAM_BACKLOG = 10;
   /// the default quiet time that ends a stretch of a stream, in seconds

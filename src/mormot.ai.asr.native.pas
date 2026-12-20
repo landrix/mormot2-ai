@@ -1103,9 +1103,9 @@ begin
   Trim;
 end;
 
-// the window [CommitEnd - Left, aEnd) of aMel encoded into fRows; aFinal: up
-// to the end of the finished stretch, with its padding frame - false when the
-// window holds no valid frame
+// the window [CommitEnd - Left, aEnd) of aMel encoded into fRows; aFinal: the
+// whole finished stretch from its first row, with its padding frame, as
+// offline - false when the window holds no valid frame
 function TNativeAsrParakeetStream.Encode(aMel: TInferMelStream; aEnd: PtrInt;
   aFinal: boolean): boolean;
 var
@@ -1114,7 +1114,7 @@ var
 begin
   result := false;
   ws := fCommitEnd - fLeft;
-  if ws < 0 then
+  if (ws < 0) or aFinal then
     ws := 0;
   first := ws * STREAM_ROW_FRAMES;
   if aFinal then
@@ -1396,11 +1396,23 @@ end;
 // the end of the audio: the open stretch (a waiting cut included) ends at
 // the end of the audio, after the final search over the rest of it
 procedure TNativeAsrParakeetStream.Final(var aUpdate: TAsrStreamUpdate);
+var
+  mel: TInferMelStream;
+  from: Int64;
 begin
   if fIdle or (fMel.Received = 0) then
     exit; // no stretch, or no audio in it: no stretch end
-  fMel.Finish;
-  FinalSearch(fMel, aUpdate);
+  // the frames of the stretch's audio anew: fMel dropped the frames before
+  // its window
+  from := fStart * STREAM_ROW_SAMPLES;
+  mel := TInferMelStream.Create(fOwner.fFrontEnd);
+  try
+    mel.Feed(@fAudio[from - fAudioFirst], fHeard - from);
+    mel.Finish;
+    FinalSearch(mel, aUpdate);
+  finally
+    mel.Free;
+  end;
   EndStretch(fHeard, aUpdate);
 end;
 

@@ -10,6 +10,17 @@ the full reports of the inference engine are in
 
 ## [Unreleased]
 
+### Changed
+
+- **Fewer lost words in the live dictation stream** (backlog B30): `RightSeconds` defaults
+  to 3 s (was 1.5 s; the commit lag rises to about 2.9 s mean, the floor of
+  `MaxBacklogSeconds` to 3.6 s), and the final search of a stretch encodes the whole
+  stretch from its first row, as offline, instead of a window from `CommitEnd - Left`. On
+  `de_dictation` 76 instead of 85 word edits against the spoken text; the end of `de_long`
+  is no longer lost; a stretch end costs more (on `de_dictation` at most 2.84 s, before
+  1.17 s). `demos/asr/dictate` times stretch ends apart. Details in [docs/native-asr-live.md](docs/native-asr-live.md)
+  ("Word loss").
+
 ### Added
 
 - **Stretches of the live dictation stream** (backlog B30, slice L3): the stream starts

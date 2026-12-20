@@ -15,7 +15,7 @@
 //     is due - the stream always behind, its backlog at the limit
 //   - --hop, --left, --right, --pause, --min-speech, --pre-roll,
 //     --max-stretch, --backlog: the stream's options in seconds (defaults
-//     0.5, 4, 1.5, 0.8, 0.2, 0.3, 30 and 10; see AsrStreamOptionsInit)
+//     0.5, 4, 3, 0.8, 0.2, 0.3, 30 and 10; see AsrStreamOptionsInit)
 //   - --max-tokens: the most tokens giving text per stretch (default 512);
 //     a stretch that reaches it ends there, maybe within a word
 //   - --loop n: the file n times in a row (default 1), with --gap s seconds
@@ -33,7 +33,8 @@
 //   behind the audio (the commit lag) - with --realtime behind the wall time
 //   since the start (a stream that falls behind shows it there), else behind
 //   the audio fed plus the time Process took; and the time Process took
-//   (what the tentative text waits for after its last hop)
+//   (what the tentative text waits for after its last hop); per stretch end the
+//   time Process took for it (the final search over the whole stretch)
 program dictate;
 
 {$I mormot.defines.inc}
@@ -147,6 +148,8 @@ type
   TLags = record
     Commit, Busy: TDoubleDynArray;
     Count: PtrInt;
+    Ends: TDoubleDynArray; // the time of Process per stretch end
+    EndCount: PtrInt;
   end;
 
 // mean, 90 % (nearest rank) and maximum of the first aCount values
@@ -232,6 +235,7 @@ begin
   if total = 0 then
     stream.Finish; // no audio: only the end
   lags.Count := 0;
+  lags.EndCount := 0;
   text := '';
   busy := 0;
   maxBacklog := 0;
@@ -310,6 +314,10 @@ begin
           begin
             text := text + u.Committed;
             inc(stretches);
+            if lags.EndCount >= length(lags.Ends) then
+              SetLength(lags.Ends, NextGrow(lags.EndCount));
+            lags.Ends[lags.EndCount] := took;
+            inc(lags.EndCount);
             note := '';
             if not u.Stretch.Complete then
               note := ', not complete';
@@ -332,6 +340,8 @@ begin
   ConsoleWrite('lag of the committed text: %', [Spread(lags.Commit, lags.Count)]);
   ConsoleWrite('time of Process per update: %', [Spread(lags.Busy,
     lags.Count)]);
+  ConsoleWrite('time of Process per stretch end: %', [Spread(lags.Ends,
+    lags.EndCount)]);
   ConsoleWrite('backlog at most % s, % packets refused', [Sec(maxBacklog),
     refused]);
   stream := nil; // the stream before the transcriber it holds

@@ -1873,11 +1873,11 @@ begin
   opt.Options.MaxNewTokens := -1;
   Check(OpenRefused(16000), '-1 tokens');
   AsrStreamOptionsInit(opt);
-  opt.MaxBacklogSeconds := 2.07; // hop 6 + right 19 + 1 rows = 2.08 s
+  opt.MaxBacklogSeconds := 3.59; // hop 6 + right 38 + 1 rows = 3.6 s
   Check(OpenRefused(16000), 'backlog too short');
-  opt.MaxBacklogSeconds := 2.09;
+  opt.MaxBacklogSeconds := 3.61;
   Check(not OpenRefused(16000), 'shortest backlog');
-  opt.MaxBacklogSeconds := 2.082; // at 8 kHz the resampler's delay is 4.5 ms
+  opt.MaxBacklogSeconds := 3.602; // at 8 kHz the resampler's delay is 4.5 ms
   Check(not OpenRefused(16000) and OpenRefused(8000),
     'the delay of the resampler in the floor');
   opt.MaxBacklogSeconds := 3601;
@@ -1886,20 +1886,20 @@ begin
   Check(OpenRefused(16000 * 65), 'a ratio the resampler refuses');
   // Feed: the input refused, the backlog
   AsrStreamOptionsInit(opt);
-  opt.MaxBacklogSeconds := 3;
+  opt.MaxBacklogSeconds := 4;
   s := intf.OpenStream(16000, opt);
-  SetLength(samples, 16000 * 4);
+  SetLength(samples, 16000 * 5);
   Check(FeedRefused(s, nil, 5) and FeedRefused(s, pointer(samples), -1),
     'samples refused');
-  Check(FeedRefused(s, pointer(samples), 16000 * 3 + 1), 'a packet longer than ' +
+  Check(FeedRefused(s, pointer(samples), 16000 * 4 + 1), 'a packet longer than ' +
     'the backlog');
   nan := $7fc00000;
   samples[7] := PSingle(@nan)^;
   Check(FeedRefused(s, pointer(samples), 10), 'NaN refused');
   samples[7] := 0;
-  // taken while the backlog is below 3 s (the second packet passes it), then
+  // taken while the backlog is below 4 s (the second packet passes it), then
   // refused until Process commits
-  Check(s.Feed(pointer(samples), 32000) and s.Feed(pointer(samples), 16001) and
+  Check(s.Feed(pointer(samples), 48000) and s.Feed(pointer(samples), 16001) and
     not s.Feed(pointer(samples), 1), 'the backlog reached');
   s.Finish;
   s.Finish; // a second Finish does nothing
@@ -2003,6 +2003,33 @@ begin
     (one.MaxBacklog <= 10) and (one.Refused = 0);
   CheckUtf8(ok, 'the stretches joined: "%" (backlog % s, % refused)',
     [one.Committed, one.MaxBacklog, one.Refused]);
+  // the final search over the whole stretch, as offline: de_long gives one
+  // stretch, ended by the end of the audio - the rows of its final search
+  // those of the stretch's own audio encoded offline, bit for bit
+  AsrStreamOptionsInit(opt);
+  stream := TNativeAsrParakeetStream.Create(asr, 16000, 6, 50, 38, opt);
+  s := stream;
+  StreamRunOn(s, audio, 1600, 1, seed, two);
+  ok := false;
+  if two.Count = 1 then
+  begin
+    k := Round(two.Pieces[0].StartSeconds * 16000);
+    InferMelConfigParakeet(mel);
+    fe := TInferMelFrontEnd.Create(mel);
+    try
+      fe.Compute(@audio[k], length(audio) - k, feat, frames, valid);
+    finally
+      fe.Free;
+    end;
+    asr.Encoder.Encode(pointer(feat), frames, valid, rows);
+    ok := (TStreamAccess(stream).fRowsFirst = 0) and
+      (length(TStreamAccess(stream).fRows) = length(rows)) and
+      CompareMem(pointer(TStreamAccess(stream).fRows), pointer(rows),
+        length(rows) * SizeOf(single));
+  end;
+  s := nil;
+  CheckUtf8(ok and (two.Committed = one.Committed), 'the final search over ' +
+    'the whole stretch: %', [two.Stretches]);
   // tentative text shown; the first word of the last one committed after it
   i := PosEx(' ', TrimU(one.LastTentative) + ' ');
   CheckUtf8((one.Tentatives > 0) and (one.LastTentative <> '') and
@@ -2012,7 +2039,7 @@ begin
   // progress at the backlog's floor and with packets almost as long as the
   // backlog: Process only when Feed refuses - the same text
   AsrStreamOptionsInit(opt);
-  opt.MaxBacklogSeconds := 2.09;
+  opt.MaxBacklogSeconds := 3.61;
   StreamRun(intf, audio, 16000, opt, 1600, 0, seed, two);
   opt.MaxBacklogSeconds := 10;
   StreamRun(intf, audio, 16000, opt, 6 * 16000, 0, seed, three);
@@ -2323,7 +2350,7 @@ var
   end;
 
   // aAudio through a stream of hop 6, left 50 and right 19 rows (the
-  // defaults) in packets of 1600 samples, Process after each: the most audio
+  // defaults but Right) in packets of 1600 samples, Process after each: the most audio
   // the stream kept at once
   function KeptRun(const aAudio: TSingleDynArray; out aOut: TStreamOutcome): Int64;
   var
@@ -2407,9 +2434,9 @@ begin
   opt.PreRollSeconds := NanDouble;
   Check(OpenRefused, 'pre-roll NaN');
   AsrStreamOptionsInit(opt);
-  opt.MaxStretchSeconds := 1.55; // 19 rows: not past Right of 19
+  opt.MaxStretchSeconds := 3.04; // 38 rows: not past Right of 38
   Check(OpenRefused, 'longest stretch of Right');
-  opt.MaxStretchSeconds := 1.56; // 20 rows
+  opt.MaxStretchSeconds := 3.12; // 39 rows
   Check(not OpenRefused, 'longest stretch a row past Right');
   opt.MaxStretchSeconds := 3601;
   Check(OpenRefused, 'longest stretch of more than an hour');

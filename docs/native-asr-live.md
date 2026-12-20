@@ -4,7 +4,9 @@ Status: 2026-12-16, concept, reviewed in five rounds (Claude, Codex; findings wo
 L0a measured (see Measurements); L1 built (2026-12-17, the resumable search below); L0b
 measured (2026-12-17, starting values kept, quality bound not shown yet); L2 built
 (2026-12-18: the stream behind `IAsrStream` - see "Built in L2"); L3 built (2026-12-20:
-idle, pause and longest stretch - see "Built in L3"). Decided by the user: live dictation
+idle, pause and longest stretch - see "Built in L3"); word loss looked into (2026-12-20:
+`Right` 3 s, the final search over the whole stretch - see "Word loss"). Decided by the
+user: live dictation
 comes. Builds on
 [native-asr.md](native-asr.md) (Qwen3-ASR and Parakeet TDT behind `IAsrTranscriber`,
 both checked against transformers, Parakeet v3 also against NeMo).
@@ -33,7 +35,8 @@ window of a row (40 samples past its end, 2.5 ms), front end, encoder, the commi
 the tentative search, and the wait for the model lock. With the starting values of the
 API (`HopSeconds` 0.5 s and `RightSeconds` 1.5 s, rounded to 0.48 s and 1.52 s) and the
 encoder alone on the M5 Pro (0.35 s for a 6 s window, measured in L0a) that is at least
-0.83 s and 2.35 s.
+0.83 s and 2.35 s. (Since 2026-12-20 `RightSeconds` is 3 s, 3.04 s after rounding: the
+committed lag is about 1.5 s longer - see "Word loss".)
 Targets (decided 2026-12-16): tentative about 1 s, committed about 2.5 s; L0 measures
 what the machines give.
 
@@ -296,14 +299,16 @@ search past the heard rows), the cut waits for the update at which `e` reaches
 - A cut `c` is fixed when it is decided; the final search (above) then commits the rest
   of the stretch (its right context is the pause or what was heard) - for a pause or a
   longest-stretch cut over frames computed afresh from the stretch's own audio up to
-  `c`, as offline (a cut at the end of a committed search has nothing left to search,
+  `c`, encoded as one window from the stretch's first row, as offline (since
+  2026-12-20; before, the window began at `CommitEnd - Left` - see "Word loss") (a cut at the end of a committed search has nothing left to search,
   as in L2) - the search state is
   reset, and the next stretch starts with no left context from the old one. The audio
   after the cut is kept for it.
 - `Finish` ends the open stretch at the end of the audio, whatever `CutFloor` is (a
   waiting cut included): the final search runs over the valid rows of the stretch, the
   last partial row included, with the length bound from its total frames - as an offline
-  pass over its audio.
+  pass over its audio (the frames computed afresh and encoded from the first row, as for
+  a cut).
 - The vad head of Parakeet Ultra stays unused (native-asr.md, B4): its wiring has no
   oracle.
 
@@ -606,7 +611,7 @@ Checks (`tests/test.infer.asr.pas` `Quiet`, `tests/test.infer.parakeet.pas`
   in the first 100 ms, a pre-roll longer than the pause (the second stretch starts at the
   first one's end); the same stretches for packets of 1,600 samples, random packets
   with `Process` every second and everything fed first.
-- A minute of silence: no stretch, `Feed` never refuses at a backlog of 3 s, the audio
+- A minute of silence (a stream of `Right` 19 rows): no stretch, `Feed` never refuses at a backlog of 3 s, the audio
   kept below the pre-roll, the speech rule, a row and a second.
 - `de_long` with 2 s of silence after it, `Left` and `Right` 300 s (no committed search
   before a cut): with the default pause one stretch (0.80 to 17.52 s), with a pause of
@@ -673,7 +678,8 @@ feeds until `Feed` refuses and only then calls `Process`); peak memory from
   start that the offline pass keeps: at 0.3 s the first committed search reads a window
   of 1.92 s that starts right before "Baustellenbericht"; at 0.5 s on `de_long` later
   windows commit "ab sieben." after an earlier tentative "ab 7.30 Uhr durchgeführt", and
-  the search gives no token for the rest. `Transcribe` on the audio of these stretches
+  the search gives no token for the rest (with `Right` 3 s a second mechanism takes the
+  same words, the final search - see "Word loss"). `Transcribe` on the audio of these stretches
   keeps the words. The losses move with the grid and no value avoids them; the default
   stays 0.3 s, the value of the concept, since no other value is better on both clips.
   These losses are part of the open quality bound below, not of the stretch rules.
@@ -681,7 +687,103 @@ feeds until `Feed` refuses and only then calls `Process`); peak memory from
 - The quality bound is still not shown: against the spoken text the stream (85 to 99) is
   even nearer than the offline pass (100), because both mostly differ in number forms -
   but the stream loses words the offline pass has (above), and the number breaking of L0b
-  ("vier hundert neunundachtzig,90") remains.
+  ("vier hundert neunundachtzig,90") remains. (The losses: see "Word loss" below.)
+
+## Word loss (2026-12-20)
+
+After L3 the stream lost words the offline pass has (see the pre-roll table above).
+Looked into before L5; what was found and changed:
+
+**Where the words went** (a diagnostic run that prints every update's window, the
+committed steps with their rows and the tentative text, next to the steps of an offline
+pass over the stretch's audio; not in the repository):
+
+- **The first word of a stretch**: at a pre-roll of 0.3 s on `de_dictation` the first
+  committed search reads a short window whose left edge lies right before
+  "Baustellenbericht"; it commits blanks up to the word and steps over it. An earlier
+  tentative text had the word.
+- **A committed end of a sentence**: on `de_long` at `Right` 1.52 s and a pre-roll of
+  0.5 s the windows commit "ab sieben" and then "." (a later window than the one whose
+  tentative text read "ab 7.30 Uhr durchgeführt"); the final search after it gives no
+  token for the rest.
+- **The final search**: it ran over a window from `CommitEnd - Left` to the cut,
+  normalised by its own statistics. On `de_long` at `Right` 3 s and a pre-roll of 0.3 s
+  the stream had committed up to "Donn" and the tentative text read "ab 7.30 Uhr
+  durchgeführt werden."; the final search gave "erstag ab sieben." and then only blanks
+  up to the end of its rows (it stopped on its rows, not on the end token). The same
+  mechanism took "Gefälle" on `de_dictation` at `Right` 1.52 s (a pause cut, its final
+  search over a window from `CommitEnd - Left` to the cut).
+
+**Context swept** (`dictate`, M5 Pro, the defaults of L3 but the context; word edits on
+`de_dictation` against the offline pass of `transcribe` and against the spoken text, 269
+words):
+
+| `Left` / `Right` | against offline | against spoken | commit lag mean / max | `Process` per audio s | "Baustellenbericht" | "Gefälle" | "24 Stunden" |
+|---|---|---|---|---|---|---|---|
+| 4 / 1.52 s | 63 | 85 | 1.66 / 1.91 s | 0.56 s | lost | lost | lost |
+| 4 / 2 s | 48 | 85 | 2.08 / 2.42 s | 0.60 s | lost | kept | kept |
+| 4 / 3 s | 38 | 79 | 2.92 / 3.53 s | 0.68 s | kept | kept | kept |
+| 8 / 1.52 s | 65 | 75 | 1.77 / 2.17 s | 0.78 s | lost | kept | kept |
+| 300 / 1.52 s | 66 | 75 | 1.90 / 3.64 s | 1.05 s | lost | kept | lost |
+| 300 / 3 s | 49 | 69 | 3.10 / 5.16 s | 1.06 s | kept | kept | kept |
+
+(`Right` 3 s is 38 rows, 3.04 s. "zwölf Pressfittings, Bogen 90 Grad" was kept in every
+row; "Fehlerstromschutzfallter" (a slip of the tongue in the recording) and "Dichtschlämme"
+came out wrong in every row - not a loss of the stream. The offline pass is no yardstick for the spoken text: it has 100 edits against
+it.) A longer `Right` gives the first window enough audio to commit the first word; a
+longer `Left` costs up to twice the time and gains little. The end of `de_long` came and
+went between the settings - by both mechanisms above; the context settings moved the
+window of the final search (from `CommitEnd - Left`) but did not remove either.
+
+**Changed**:
+
+- `ASR_STREAM_RIGHT` is 3 s (38 rows; user decision 2026-12-20). The commit lag rises to
+  about 2.9 s mean and 3.5 s at most, past the target of about 2.5 s; the floor of
+  `MaxBacklogSeconds` with the defaults is now 3.6 s.
+- The final search encodes the whole stretch from its first row, as offline (the stretch's
+  audio is kept anyway): for a pause or a longest-stretch cut over the frames computed
+  afresh up to the cut, at `Finish` over the frames of the stretch's audio computed
+  afresh (the stream's own frame store has dropped the frames before its window).
+
+**Tried and dropped**: holding a punctuation mark back from the commit until the next word
+is committed (or until it lies a further `Right` back). Measured with `Right` 3 s and the
+new final search it changed only punctuation and the form of one number ("6" against
+"sechs") on
+`de_dictation` (75 against 76 edits against the spoken text, the same on `de_long`) and
+raised the most commit lag from 3.53 to 3.91 s; it helped in one case only, with the old
+`Right` of 1.52 s. Not built in (user decision 2026-12-20).
+
+**Measured** (`dictate`, M5 Pro, the new defaults; `de_long` at the pre-roll of 0.3 s and
+0.5 s, word edits of 39 against the spoken text):
+
+| Setting | `de_dictation` against offline / spoken | commit lag mean / max | `Process` per audio s | `de_long` 0.3 s / 0.5 s |
+|---|---|---|---|---|
+| L3 (`Right` 1.52 s) | 63 / 85 | 1.66 / 1.91 s | 0.56 s | 4 / 6, the end lost at 0.5 s |
+| `Right` 3 s, final search over the whole stretch | 42 / 76 | 2.92 / 3.53 s | 0.70 s | 2 / 4, the end kept |
+
+On `de_dictation` "Baustellenbericht", "Gefälle", "zwölf Pressfittings", "24 Stunden",
+"Fliesen" and "489,90" now come through; "Position 3,2" is lost instead ("Position drei
+Komma Vorwandelement"; kept at `Right` 1.52 s and offline), and the final search over the
+whole stretch turns "9. Januar 2027" (`Right` 3 s with the old final search) into "9. Januar
+2020" (spoken: "zweitausendsiebenundzwanzig"). The commit lag and the
+`Process` time per update (at most 0.47 s) are measured on the updates only; a stretch
+end is a `Process` of its own, which `dictate` now times apart (`Right` 3 s, a later run
+of the same build):
+
+| Final search | `Process` per stretch end on `de_dictation` (12) mean / 90 % / max |
+|---|---|
+| window from `CommitEnd - Left` (before) | 0.91 / 1.04 / 1.17 s |
+| the whole stretch | 1.25 / 1.59 / 2.84 s |
+
+The updates after a stretch end wait that long; the backlog stayed at 3.52 s at most. Parakeet Ultra still loses "Uhr dreißig" at the end of
+`de_long` with the defaults ("ab sieben. durchgeführt werden.", 6 edits; found in the
+test log, not looked into).
+
+Checks (`tests/test.infer.parakeet.pas` `ParakeetStream`, v3 and Ultra): `de_long` with the
+defaults gives one stretch ended by the end of the audio; the rows of its final search are
+those of the stretch's own audio encoded offline, bit for bit, and its text that of the
+other runs with the defaults. Counterproof: the final search over a window from
+`CommitEnd - Left` fails it. The checks of the option floors follow the new default.
 
 ## API
 
@@ -694,7 +796,8 @@ type
     Options: TAsrOptions;              // Language, Context, MaxNewTokens (per stretch);
                                        // PieceSeconds is not used by a stream
     HopSeconds: double;                // default 0.5 (0.48 after rounding)
-    LeftSeconds, RightSeconds: double; // defaults 4 and 1.5 (L0a)
+    LeftSeconds, RightSeconds: double; // defaults 4 and 3 (L0a; Right 3 since
+                                       // 2026-12-20, "Word loss")
     PauseSeconds, MinSpeechSeconds, PreRollSeconds: double; // 0.8, 0.2, 0.3
     MaxStretchSeconds: double;         // default 30
     MaxBacklogSeconds: double;         // audio fed but not committed; default 10
@@ -771,7 +874,8 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
 - `TNativeAsrParakeet` implements `IAsrStreamer`, found with `Supports`;
   `TNativeAsrQwen3` does not.
 - Built in L2 with the fields `Options`, `HopSeconds`, `LeftSeconds`, `RightSeconds` and
-  `MaxBacklogSeconds` (defaults 0.5, 4, 1.5 and 10 s), in L3 with `PauseSeconds`,
+  `MaxBacklogSeconds` (defaults 0.5, 4, 1.5 and 10 s; `RightSeconds` 3 s since 2026-12-20,
+  "Word loss"), in L3 with `PauseSeconds`,
   `MinSpeechSeconds`, `PreRollSeconds` and `MaxStretchSeconds` (defaults 0.8, 0.2, 0.3 and
   30 s: pause and speech rounded to frames of 10 ms, halves up, at least one; the pre-roll
   to samples, 0 allowed; the longest stretch to rows, more than `Right`);

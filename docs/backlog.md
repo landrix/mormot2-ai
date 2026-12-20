@@ -125,16 +125,21 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   Mac: eine Stunde Audio (`dictate --loop 22 --gap 4`) mit 5,09 GB Spitzenspeicher wie bei
   160 s und unverändertem Lag (Mittel 1,68 s, max 1,92 s); `--flood` (Rückstau an der
   Grenze, 58 abgelehnte Pakete) gibt denselben Text.
-  Offen: Qualitätsgrenze weiter nicht gezeigt. Der Strom verliert Wörter, die offline
-  stehen, und wo, hängt vom Zeilenraster ab (PreRoll 0,3 s: "Baustellenbericht",
-  "Gefälle"; 0,5 s: "zwölf Pressfittings, Bogen 90 Grad" und das Ende von `de_long` - ein
-  späteres Fenster schreibt "ab sieben." fest, danach kein Token mehr; kein Wert vermeidet
-  es). Zahlen brechen weiter ("vier
-  hundert neunundachtzig,90"). Nächster Schritt: untersuchen, warum ein Fenster ein
-  Satzende festschreibt, das ein früheres nicht hatte (Kandidaten: längeres `Right`,
-  Commit nicht über ein Satzzeichen, das erst das letzte Fenster bringt) - Messung vor
-  Entscheidung.
-  Nächster Schritt: L4 nur, wenn nötig (die CPU hält eine Sitzung in Echtzeit, 0,58 s je
+  Wortverlust untersucht (2026-12-20, Details in `native-asr-live.md`, "Word loss"):
+  Ursachen: das erste Wort am linken Rand des ersten kurzen Fensters, ein von den Fenstern
+  festgeschriebener Punkt (bei `Right` 1,52 s, PreRoll 0,5 s) und die
+  Schlusssuche über ein kurzes Endfenster (bei `Right` 3 s). Geändert: `Right` 3 s (Nutzerentscheidung; Commit-Verzögerung im Mittel 2,9 s,
+  max 3,5 s, über dem Ziel 2,5 s) und die Schlusssuche über den ganzen Abschnitt wie
+  offline. `de_dictation` 76 statt 85 Wortfehler gegen das Gesprochene, die Stichwörter
+  kommen an, das Ende von `de_long` bei PreRoll 0,3 und 0,5 s. Satzzeichen zurückhalten
+  gemessen und verworfen (kein Gewinn bei `Right` 3 s).
+  Offen: Qualitätsgrenze weiter nicht gezeigt; Zahlen brechen weiter (jetzt "Position
+  drei Komma Vorwandelement" statt "3,2", "9. Januar 2020" statt "2027"; "489,90" kommt
+  dagegen an); ein Abschnittsende kostet auf `de_dictation` jetzt bis 2,84 s (vorher 1,17 s);
+  Parakeet Ultra verliert bei `de_long` mit den Vorgaben weiter "Uhr
+  dreißig" (aus dem Testlog, nicht untersucht) - nächster Schritt nur nach
+  Nutzerentscheidung.
+  Nächster Schritt: L4 nur, wenn nötig (die CPU hält eine Sitzung in Echtzeit, 0,70 s je
   Audiosekunde); sonst L5 (mehrere Ströme) - Nutzerentscheidung.
   Nutzerentscheidungen (2026-12-16): Ziele ~1 s / ~2,5 s bestätigt; Gerät oder Server je
   nach Einsatz; erst 1-2 gleichzeitige Diktate; L6 ja, nach Messungen; neue Testaufnahme
