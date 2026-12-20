@@ -9,6 +9,10 @@ set -euo pipefail
 #   build-demo.sh mcp.examples.lpr        # one demo (path relative to demos/)
 #   build-demo.sh stdio/demo.mcp.stdio.lpr
 #   VERBOSE=1 build-demo.sh ...           # show the full compiler log
+#
+# Lock + snapshot (build-snapshot.sh): one build/test run per checkout at a time; on
+# /mnt/<drive> (WSL) the build runs from an rsync copy under ~/mormot2-ai-build and the program
+# is copied back to bin/fpc. LAI_BUILD_IN_PLACE=1 builds in the checkout.
 
 # Root of this extension (scripts/..) - independent of where it is embedded.
 LAI="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,7 +38,11 @@ ARCH="${ARCH:-$("$FPC" -iTP)}"
 UNITS="$SRC/app;$SRC/core;$SRC/crypt;$SRC/db;$SRC/lib;$SRC/net;$SRC/orm;$SRC/rest;$SRC/soa;$SRC/script;$SRC/misc;$SRC/tools/mget"
 INCLUDES="$SRC;$SRC/core;$SRC/net"
 
-mkdir -p "$UNIT_OUT" "$DEMO_OUT"
+# Lock + snapshot (build-snapshot.sh): may repoint the source paths, UNIT_OUT and EXE_DIR
+VENDOR="$LAI/vendor"
+source "$LAI/scripts/build-snapshot.sh"
+build_prepare
+mkdir -p "$OUT" "$UNIT_OUT" "$DEMO_OUT" "$EXE_DIR/demos"
 
 if [ "$#" -ge 1 ] && [ "$1" != "all" ]; then
   DEMOS=("$1")
@@ -60,15 +68,16 @@ build_one() {
   set +e
   "$FPC" -MDelphi -Sci -Ci -O2 -g -gl -gw2 \
     -T"$TARGET" -P"$ARCH" \
-    -Fi"$INCLUDES;$LAI/vendor" \
-    -Fu"$LIB_SRC;$LIB_SRC/infer;$DEMO_SRC;$LAI/vendor;$UNITS" \
+    -Fi"$INCLUDES;$VENDOR" \
+    -Fu"$LIB_SRC;$LIB_SRC/infer;$DEMO_SRC;$VENDOR;$UNITS" \
     -Fl"$STATIC/$ARCH-$TARGET" \
     -FU"$UNIT_OUT" \
-    -FE"$DEMO_OUT" \
-    -o"$DEMO_OUT/$name" \
+    -FE"$EXE_DIR/demos" \
+    -o"$EXE_DIR/demos/$name" \
     "$DEMO_SRC/$lpr" > "$log" 2>&1
   local rc=$?
   set -e
+  if [ $rc -eq 0 ]; then build_copy_back "$EXE_DIR/demos/$name" "$DEMO_OUT/$name" || rc=91; fi
   if [ "${VERBOSE:-0}" = "1" ]; then
     cat "$log"
   else

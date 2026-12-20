@@ -21,6 +21,10 @@ set -euo pipefail
 # Logs: bin/fpc/infer.tests.buildlog (compiler)
 #       bin/fpc/infer.tests.log      (test run)
 # Exit code <> 0 on compile or test failures.
+#
+# Lock + snapshot (build-snapshot.sh): one build/test run per checkout at a time; on
+# /mnt/<drive> (WSL) the build runs from an rsync copy under ~/mormot2-ai-build and the program
+# is copied back to bin/fpc. LAI_BUILD_IN_PLACE=1 builds in the checkout.
 
 # Root of this extension (scripts/..) - independent of where it is embedded.
 LAI="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -49,7 +53,11 @@ PROG="infer.tests"
 BUILDLOG="$OUT/$PROG.buildlog"
 TESTLOG="$OUT/$PROG.log"
 
-mkdir -p "$UNIT_OUT"
+# Lock + snapshot (build-snapshot.sh): may repoint the source paths, UNIT_OUT and EXE_DIR
+VENDOR="$LAI/vendor"
+source "$LAI/scripts/build-snapshot.sh"
+build_prepare
+mkdir -p "$OUT" "$UNIT_OUT" "$EXE_DIR"
 
 # ALWAYS recompile our own units. FPC does not reliably detect a changed .pas
 # next to an existing .ppu in $UNIT_OUT here: a change to src/mormot.ai.mcp.pas
@@ -70,11 +78,12 @@ set +e
   -Fu"$LIB_SRC;$LIB_SRC/infer;$TEST_SRC;$UNITS" \
   -Fl"$STATIC/$ARCH-$TARGET" \
   -FU"$UNIT_OUT" \
-  -FE"$OUT" \
-  -o"$OUT/$PROG" \
+  -FE"$EXE_DIR" \
+  -o"$EXE_DIR/$PROG" \
   "$TEST_SRC/$PROG.lpr" > "$BUILDLOG" 2>&1
 rc=$?
 set -e
+if [ $rc -eq 0 ]; then build_copy_back "$EXE_DIR/$PROG" "$OUT/$PROG" || rc=91; fi
 
 if [ "${VERBOSE:-0}" = "1" ]; then
   cat "$BUILDLOG"

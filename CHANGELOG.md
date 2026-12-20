@@ -280,6 +280,13 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **Build lock and WSL snapshot for the bash build scripts** (`scripts/build-snapshot.sh`):
+  one build/test run per checkout at a time (`flock`, waits up to `LAI_LOCK_WAIT` seconds
+  and names the holder; unlocked where `flock` is missing, e.g. macOS); on `/mnt/<drive>` the Pascal sources are mirrored with `rsync` to
+  `~/mormot2-ai-build` and built there, the programs are copied back to `bin/fpc`. Warm MCP
+  suite run 5 s instead of 20 s. Without `rsync` or with `LAI_BUILD_IN_PLACE=1` the build
+  stays in the checkout.
+
 - **CUDA products check their buffers** (backlog B31, slice P3 step 5):
   `TInferCudaBackend.EnqueueLinear`, `EnqueueLinearAt`, `EnqueueLinears` and
   `EnqueueLinearIds` raise `EInferCuda` for an x or y smaller than the product or nil, for a
