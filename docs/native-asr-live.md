@@ -2,8 +2,9 @@
 
 Status: 2026-12-16, concept, reviewed in five rounds (Claude, Codex; findings worked in);
 L0a measured (see Measurements); L1 built (2026-12-17, the resumable search below); L0b
-measured (2026-12-17, starting values kept, quality bound not shown yet), no stream
-code yet. Decided by the user: live dictation
+measured (2026-12-17, starting values kept, quality bound not shown yet); L2 built
+(2026-12-18: the stream behind `IAsrStream`; until L3 a stretch ends only at an end
+token, the per-row budget or the token limit - see "Built in L2"). Decided by the user: live dictation
 comes. Builds on
 [native-asr.md](native-asr.md) (Qwen3-ASR and Parakeet TDT behind `IAsrTranscriber`,
 both checked against transformers, Parakeet v3 also against NeMo).
@@ -116,12 +117,14 @@ peak exceeds 1. Neither works packet by packet. The stream needs:
   flush at `Finish` that treats the end as the offline resampler does. The half filter is
   `RESAMPLE_ZEROS / (RESAMPLE_ROLLOFF * lower rate)` = 32 / (0.94 * 16,000) = 2.13 ms when
   the lower rate is 16 kHz - a delay to add to the lag. Check: any packet sizes give the
-  samples of one call over the whole input, bit for bit.
+  samples of one call over the whole input, bit for bit. Built in L2:
+  `TInferResampler` (`mormot.ai.infer.audio`); `InferResample` runs on the same code.
 - **A causal level rule** (our rule), on the resampled samples: the running peak of
   their absolute values; once it exceeds 1, every later sample is divided by it; earlier
   samples are not rescaled. Where the resampled audio never exceeds ±1 the stream sees
   the samples of the offline pass. Input within ±1 does not guarantee that: resampling a
-  step can overshoot (a 48 kHz step from 0 to 1 gives about 1.088 at 16 kHz).
+  step can overshoot (a 48 kHz step from 0 to 1 gives about 1.088 at 16 kHz). Built in
+  L2: `InferAudioLimitPeakRunning`.
 
 ### Features in
 
@@ -134,8 +137,9 @@ The front end is split in two:
   them before it normalises. When the stretch ends, the frames whose window reaches past
   the end are computed again with zeros after it, and the padding frame of the offline
   pass is added: the frames of a finished stretch are exactly those of an offline pass
-  over its audio. (`ComputeLogMel` rounds to single today; the stream needs the double
-  path of `Compute`.)
+  over its audio. Built in L2: `TInferMelStream` keeps the frames in double, as
+  `LogMel` computes them (`Spectrum` and `MelRow` are shared, so the arithmetic is the
+  same), and `InferNemoNormalize` is the normalisation of `Compute`, also used by it.
 - **Normalisation**, applied to a window of frames when it is encoded. Options, to be
   measured in L0 against the offline features, rows and text:
   - **a)** statistics of the window (what the offline code does to its input);
@@ -455,6 +459,100 @@ which the bench does not report apart yet; on `de_dictation` 90 against 104. L2 
 to show it with stretches and numbers counted apart. Not measured yet: the Snapdragon
 laptop.
 
+## Built in L2 (2026-12-18)
+
+`TNativeAsrParakeet` implements `IAsrStreamer`; `OpenStream` gives a
+`TNativeAsrParakeetStream` (`mormot.ai.asr.native`). What it does, in the terms above:
+
+- **Audio in**: `Feed` takes the packet under a short lock of its own (all or nothing, see
+  API); `Process` takes what was fed, resamples it (`TInferResampler`), applies the
+  running peak rule and feeds the open stretch's `TInferMelStream`.
+- **Updates**: one at every `Hop` rows of the stretch whose eight frames are computed; all
+  that are due run in one `Process`, in audio order. An update encodes the window
+  `[max(0, CommitEnd - Left), e)` with option a (the window's own statistics, as
+  `InferNemoNormalize` over its frames) only when it commits; the tentative search of the
+  last update encodes it if that update did not.
+- **Stretch ends in L2**: only a committed search that ends (end token, per-row budget,
+  token limit) ends a stretch, at `CutFloor` - once `e` reaches it, as above; the next
+  stretch starts there with its own `TInferMelStream` over the audio kept from the cut on
+  (zeros before it, the pre-emphasis started afresh). `Finish` ends the last stretch at
+  the end of the audio after the final search with the offline length bound
+  (`MaxSymbols` times the rows of its total frames, the per-row budget off). The pause and
+  longest-stretch rules come with L3: until then a session without such an end is one
+  stretch, and the frames of its windows, its tokens and its search grow with it. One
+  consequence seen on `de_dictation`: with the default `MaxNewTokens` of 512 the stretch
+  reached the token limit after 99.7 s, inside a word ("Euro net" for "Euro netto."),
+  and the next stretch started without left context.
+- **Memory**: the audio is kept from `CommitEnd` of the open stretch on (a cut falls at or
+  after it; released in steps of a second, also when a stretch opens), the frames from the
+  window start on; the resampler and the frame stream hold only what their next outputs
+  read.
+- **The model lock**: `Process` holds the transcriber's lock while it encodes and searches,
+  so streams and `Transcribe` calls of one transcriber take turns.
+- **Positions**: `CommittedSeconds` is the end of `CommitEnd` (at most the audio heard; also
+  while a cut waits), the cut when a stretch has just ended; `BacklogSeconds` is the audio
+  fed (at the input rate) minus `CommittedSeconds`. `Feed` refuses packets while it is
+  `MaxBacklogSeconds` or more (see API).
+- **Ownership**: the stream holds an interface reference to its transcriber; open it
+  through `IAsrStreamer` (an instance no interface holds would be freed with the stream).
+- **Not in L2**: the options of L3 and L6 (`PauseSeconds`, `MinSpeechSeconds`,
+  `PreRollSeconds`, `MaxStretchSeconds`, `MaxPendingRevisions`) are not in
+  `TAsrStreamOptions` yet; `aseRevision` is declared and never given; no idle state (a
+  stream that has heard audio always has an open stretch).
+
+Checks (`tests/test.infer.audio.pas`, `tests/test.infer.parakeet.pas`, `ParakeetStream`,
+v3 and Ultra):
+
+- `TInferResampler`: packets of 1, 159, 160, 161, 1,279, 1,281, 100,000 samples and random
+  sizes at 16, 44.1, 48, 8, 22.05 and 44.099 kHz, impulses on packet borders: the samples
+  of `InferResample`, bit for bit, and no output later than about 36 periods of the lower
+  rate after its input arrived; `InferResample` itself unchanged (checked once outside the
+  suite: the SHA-256 of its output at seven rates before and after the refactoring).
+- `TInferMelStream`: random packets give the frames of `LogMel` bit for bit, each as soon
+  as its window has arrived, also with frames dropped, without pre-emphasis and with a
+  window as long as the DFT.
+- The stream against offline (`Left` and `Right` 300 s, so the only committed search is the
+  final one): the text and tokens of `Transcribe` on `de_short` and `de_long`, the rows of
+  the last window equal to those of the offline features bit for bit, and the text at
+  48 kHz too. Counterproof: normalising one frame fewer keeps the text but breaks the rows.
+- Determinism on `de_long` with the defaults: packets of 1,600 and of 640 samples with
+  `Process` after each give the same events (compared while no stretch ends early - none
+  does on `de_long`); random packets with `Process` every second and everything fed before
+  `Process` give the same committed text and stretches.
+- The token limit (`MaxNewTokens` 3): stretches of at most three tokens, some not
+  complete, following each other from 0 to the end, their texts joined as `AsrJoin` joins
+  them.
+- A stretch waiting for its cut (`CutFloor` past `e`): no run of the checkpoints made one
+  (`de_long`, `Right` of 0 to 3 rows, 1 to 4 tokens a stretch: the token limit and the
+  end token ended them inside the rows searched), so the test sets the search's end by
+  hand - ended, its last row past `e` - and then `NextRow` at the cut: while waiting
+  `CommittedSeconds` moves on with `e`, the stretch ends at the cut, the next one goes on
+  to the end of the audio. Counterproofs: keeping `CommitEnd` while waiting, or not
+  publishing it, fails the test.
+- Options and input refused (rates, rows, backlog, NaN, after `Finish`); `Feed` all or
+  nothing at the backlog; no audio gives `aseFinished` alone, silence one stretch without
+  text.
+- Against the simulation of L0b: `demos/asr/dictate --max-tokens 2000` on `de_dictation`
+  commits the text of `window-bench` at the defaults, character for character (1,637
+  characters).
+
+## Measurements (L2, 2026-12-18)
+
+`demos/asr/dictate` (M5 Pro, FPC, CPU, defaults: `Hop` 0.48 s, `Left` 4 s, `Right` 1.52 s,
+option a), packets of 20 ms, `Process` after each; the commit lag of an update is the audio
+fed minus `CommittedSeconds` plus the time of that `Process` (as fast as it goes), or the
+wall time since the start minus `CommittedSeconds` (`--realtime`):
+
+| Clip | feeding | `Process` per audio second | `Process` per update mean / max | commit lag mean / 90 % / max |
+|---|---|---|---|---|
+| `de_dictation` (160.34 s) | as fast as it goes | 0.76 s | 0.36 / 0.39 s | 1.84 / 1.92 / 1.92 s |
+| `de_long` (17.75 s) | real time | 0.65 s | 0.30 / 0.35 s | 1.75 / 1.89 / 1.89 s |
+
+One session keeps up on this CPU; the commit lag stays below the 2.5 s target. (This lag is
+measured per update to the end of the committed audio; L0b measured per token from the
+end of its row, so the numbers are not the same quantity.) The tentative lag per token is
+measured by `window-bench` (L0b), whose committed text the stream reproduces.
+
 ## API
 
 In `mormot.ai.asr` next to `IAsrTranscriber`, in the style of the unit (no generics, no
@@ -469,7 +567,7 @@ type
     LeftSeconds, RightSeconds: double; // defaults 4 and 1.5 (L0a)
     PauseSeconds, MinSpeechSeconds, PreRollSeconds: double;
     MaxStretchSeconds: double;         // default 30
-    MaxBacklogSeconds: double;         // audio fed but not processed; default 10
+    MaxBacklogSeconds: double;         // audio fed but not committed; default 10
     MaxPendingRevisions: integer;      // L6 only: stretches waiting for the
                                        // second pass; default 2
   end;
@@ -492,9 +590,10 @@ type
     ['{...}']
     /// append mono samples at the rate the stream was opened with
     // - may run on another thread than Process (a short lock on the input)
-    // - all or nothing: false, nothing taken, when MaxBacklogSeconds would be
-    // exceeded; EAsrError for a packet longer than MaxBacklogSeconds itself,
-    // samples that are not finite, or a call after Finish
+    // - all or nothing: false, nothing taken, while the audio fed but not
+    // committed is MaxBacklogSeconds or more (a packet taken may pass it);
+    // EAsrError for a packet longer than MaxBacklogSeconds itself, samples
+    // that are not finite, or a call after Finish
     function Feed(aSamples: PSingleArray; aCount: PtrInt): boolean;
     /// one event per call; call until aseNone - from one thread only
     // - aseUpdate covers every hop due (and heard) up to a stretch end: they
@@ -506,7 +605,7 @@ type
     function Process(out aUpdate: TAsrStreamUpdate): TAsrStreamEvent;
     /// the end of the audio (same thread rules as Feed): the next Process
     // calls give the rest, the last stretch end and then aseFinished; a
-    // stream without speech gives aseFinished alone; a second Finish does
+    // stream without audio gives aseFinished alone; a second Finish does
     // nothing
     procedure Finish;
   end;
@@ -523,7 +622,7 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
 - `OpenStream` checks the options as `Transcribe` checks its own: finite, in range,
   `Hop`, `Right` and `Left` at least one row after rounding, `Right` less than
   `MaxStretchSeconds`, `MaxBacklogSeconds` at least `Hop + Right` plus one row and the
-  resampler delay; EAsrError otherwise.
+  resampler delay (compared in samples); EAsrError otherwise.
 - `CommittedSeconds` is the end of `CommitEnd`, at most the audio heard (the last row of
   a stretch may reach past the end of the audio).
 - **What is deterministic**: the committed text (all `Committed` joined), the stretch
@@ -539,6 +638,18 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
   windows from several streams pays off.
 - `TNativeAsrParakeet` implements `IAsrStreamer`, found with `Supports`;
   `TNativeAsrQwen3` does not.
+- Built in L2 with the fields `Options`, `HopSeconds`, `LeftSeconds`, `RightSeconds` and
+  `MaxBacklogSeconds` (defaults 0.5, 4, 1.5 and 10 s); the other fields come with the slices
+  that use them (see "Built in L2"). `Hop`, `Left` and `Right` are rounded to the nearest sample, then to rows
+  (halves up), `MaxBacklogSeconds` to the nearest input sample only; every length at most
+  an hour. The backlog floor is `Hop + Right` plus one row plus the resampler's delay
+  (`TInferResampler.DelaySeconds`: 0 at 16 kHz input, about 2.2 ms from 48 kHz, 4.5 ms
+  from 8 kHz), compared in samples. Once every update due is made, less
+  than `Hop + Right` rows and 40 samples plus that delay are not committed: below the
+  floor, so a `Feed` refused (the backlog reached) always leaves `Process` an update to
+  make - whatever the packet size, as long as it is not longer than the backlog. A
+  stretch that waits for its cut has committed up to `e` (its `NextRow` is past `e`),
+  so the same bound holds.
 - A demo `demos/asr/dictate` feeds a WAV file in real time or as fast as possible and
   prints tentative and committed text with their lag; microphone capture is
   platform-specific and stays out of the library.

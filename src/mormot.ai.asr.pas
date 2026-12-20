@@ -3,6 +3,8 @@
 // - licensed under a MPL/GPL/LGPL three license - see LICENSE
 // - IAsrTranscriber turns mono audio into text; mormot.ai.asr.native runs it
 //   on the native engine (docs/native-asr.md)
+// - IAsrStreamer opens an IAsrStream: live dictation, text while the audio
+//   arrives (docs/native-asr-live.md)
 // - long audio is cut into pieces by our rule (AsrSplit): at the quietest
 //   moment of the last part of each piece, so that a cut falls between words
 //   where the audio allows it; the texts of the pieces are joined with a space,
@@ -14,6 +16,7 @@ unit mormot.ai.asr;
 
     - TAsrOptions, TAsrPiece, TAsrResult: what a transcription takes and gives
     - IAsrTranscriber: the interface of a speech recognition engine
+    - IAsrStream, IAsrStreamer: live dictation (streaming)
     - AsrSplit, AsrJoin: long audio in pieces, their texts as one
 
   *****************************************************************************
@@ -35,6 +38,14 @@ const
   ASR_PIECE_SECONDS = 30;
   /// the default most tokens a piece may generate
   ASR_MAX_NEW_TOKENS = 512;
+  /// the default hop of a stream, in seconds (docs/native-asr-live.md)
+  ASR_STREAM_HOP = 0.5;
+  /// the default left context of a stream's windows, in seconds
+  ASR_STREAM_LEFT = 4;
+  /// the default right context of a stream's commits, in seconds
+  ASR_STREAM_RIGHT = 1.5;
+  /// the default most audio a stream holds fed but not committed, in seconds
+  ASR_STREAM_BACKLOG = 10;
 
 type
   /// raised by the speech recognition
@@ -108,8 +119,89 @@ type
     function Model: RawUtf8;
   end;
 
+  /// what a stream takes (IAsrStreamer.OpenStream)
+  // - lengths in seconds; a stream rounds Hop, Left and Right to its own
+  // steps (Parakeet: rows of 80 ms, halves up) - docs/native-asr-live.md
+  TAsrStreamOptions = record
+    /// Language, Context and MaxNewTokens as for Transcribe, MaxNewTokens per
+    // stretch; PieceSeconds is not used by a stream
+    Options: TAsrOptions;
+    /// the new audio of each update
+    HopSeconds: double;
+    /// the audio before the committed end that a window encodes with it
+    LeftSeconds: double;
+    /// the audio heard after a commit's end: text is committed up to
+    // RightSeconds before the end of the heard audio
+    RightSeconds: double;
+    /// the most audio fed but not committed: once it is reached, Feed refuses
+    // packets until Process has committed more (IAsrStream.Feed)
+    MaxBacklogSeconds: double;
+  end;
+
+  /// what IAsrStream.Process gives
+  // - aseNone: nothing due; aseUpdate: new committed and tentative text;
+  // aseStretchEnd: a stretch ended (its rest committed); aseRevision: a
+  // second pass over a stretch (not given yet); aseFinished: the stream ended
+  TAsrStreamEvent = (aseNone, aseUpdate, aseStretchEnd, aseRevision, aseFinished);
+
+  /// an event of a stream
+  TAsrStreamUpdate = record
+    /// what happened (the result of Process)
+    Event: TAsrStreamEvent;
+    /// the stretch of the event (0, 1, 2 ... in order); aseFinished: the
+    // number of stretches
+    StretchId: integer;
+    /// the text committed by this event: append it to the text so far (it
+    // starts with the space between stretches where one belongs)
+    Committed: RawUtf8;
+    /// aseUpdate: the whole tentative text after the committed one: replace
+    // the last one with it; empty in the other events
+    Tentative: RawUtf8;
+    /// aseStretchEnd: the stretch with its whole text
+    Stretch: TAsrPiece;
+    /// the audio processed, the end of the committed audio, and the audio fed
+    // but not committed, in seconds
+    AudioSeconds, CommittedSeconds, BacklogSeconds: double;
+  end;
+
+  /// a live transcription: audio in, text out while it arrives
+  IAsrStream = interface
+    ['{3E9C5B21-7F0A-4D6E-8B13-5A2C9D47E0F8}']
+    /// append mono samples at the rate the stream was opened with
+    // - may run on another thread than Process (a short lock on the input)
+    // - all or nothing: false, nothing taken, while the audio fed but not
+    // committed is MaxBacklogSeconds or more (a packet taken may pass it);
+    // Process then has an update to make, so that the backlog shrinks - the
+    // consumer calls Process and feeds the packet again; EAsrError for a
+    // packet longer than MaxBacklogSeconds itself, samples that are not
+    // finite, or a call after Finish
+    function Feed(aSamples: PSingleArray; aCount: PtrInt): boolean;
+    /// one event per call; call until aseNone - from one thread only
+    // - aseUpdate covers every update due up to a stretch end: they commit in
+    // audio order, the tentative search runs once, on the last
+    // - aseNone when nothing is due; after aseFinished always aseNone; an
+    // exception leaves the stream broken (every later call raises EAsrError)
+    function Process(out aUpdate: TAsrStreamUpdate): TAsrStreamEvent;
+    /// the end of the audio (same thread rules as Feed): the next Process
+    // calls give the rest, the last stretch end and then aseFinished; a
+    // second Finish does nothing
+    procedure Finish;
+  end;
+
+  /// a speech recognition engine that also transcribes live
+  IAsrStreamer = interface(IAsrTranscriber)
+    ['{B07D4E62-1A95-4C3F-9E28-6F0B3D8A5C17}']
+    /// a new stream for mono audio at aSampleRate
+    // - raises EAsrError on options out of range
+    function OpenStream(aSampleRate: integer;
+      const aOptions: TAsrStreamOptions): IAsrStream;
+  end;
+
 /// the default options: language detected, no context, default lengths
 procedure AsrOptionsInit(out aOptions: TAsrOptions);
+
+/// the default stream options: AsrOptionsInit, then the ASR_STREAM_* lengths
+procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
 
 /// where long audio is cut: the start of every piece (the first is 0)
 // - no piece is longer than aMaxSamples; audio of aMaxSamples or less is one
@@ -144,6 +236,15 @@ begin
   aOptions.Context := '';
   aOptions.PieceSeconds := ASR_PIECE_SECONDS;
   aOptions.MaxNewTokens := ASR_MAX_NEW_TOKENS;
+end;
+
+procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
+begin
+  AsrOptionsInit(aOptions.Options);
+  aOptions.HopSeconds := ASR_STREAM_HOP;
+  aOptions.LeftSeconds := ASR_STREAM_LEFT;
+  aOptions.RightSeconds := ASR_STREAM_RIGHT;
+  aOptions.MaxBacklogSeconds := ASR_STREAM_BACKLOG;
 end;
 
 function AsrSplit(aSamples: PSingleArray; aCount, aMaxSamples, aWindow: PtrInt;

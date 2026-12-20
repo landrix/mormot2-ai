@@ -12,6 +12,22 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Live dictation stream** (backlog B30, slice L2): `IAsrStream` and `IAsrStreamer` in
+  `mormot.ai.asr` (`TAsrStreamOptions`, `TAsrStreamUpdate`, `AsrStreamOptionsInit`);
+  `TNativeAsrParakeet.OpenStream` gives a `TNativeAsrParakeetStream`: audio in packets,
+  resampled with state (`TInferResampler`), the running peak rule
+  (`InferAudioLimitPeakRunning`), log-mel frames computed once on arrival
+  (`TInferMelStream`, `InferNemoNormalize`), windows encoded every hop, committed and
+  tentative text, stretches ended by the end token, the budget or the token limit.
+  Checked against the offline pass (text, tokens and encoder rows bit for bit), for any
+  packet sizes and rhythm of `Process`, and against the simulation of L0b (the same text
+  on `de_dictation` with a token limit of 2,000 per stretch). Demo `demos/asr/dictate` (a
+  WAV file in real time or as fast as it goes, with the commit lag); details in
+  [docs/native-asr-live.md](docs/native-asr-live.md). Pause and longest-stretch rules
+  follow with L3: until then a stretch ends only at an end token, the per-row budget or the token limit, and
+  with the default limit of 512 tokens `de_dictation` ends its first stretch after 99.7 s
+  inside a word.
+
 - **Stream search in the window measurements** (backlog B30, slice L0b):
   `demos/asr/window-bench` decodes the windows as the stream will, with the resumable
   search of L1 (committed search to `e - Right`, tentative search on a copy to `e`), and

@@ -72,6 +72,14 @@ type
     procedure LimitPeakQwenAsr;
     /// tones agree with soxr, a tone above Nyquist vanishes, an impulse stays
     procedure Resample;
+    /// TInferResampler: any packet sizes give the samples of one InferResample
+    // call, bit for bit (table and per-sample filters, up and down, a copy)
+    procedure ResampleStream;
+    /// the causal gain rule of a stream, also split across calls
+    procedure LimitPeakRunning;
+    /// TInferMelStream: any packet sizes give the frames of one LogMel, bit
+    // for bit, each as soon as its window has arrived
+    procedure MelStream;
   end;
 
 
@@ -850,5 +858,378 @@ begin
     'held with its sign');
 end;
 
+
+// a reproducible pseudo-random sequence (the numbers of Numerical Recipes)
+function NextSeed(var aSeed: cardinal): cardinal;
+begin
+  // in Int64, so that no overflow check fires
+  aSeed := cardinal((Int64(aSeed) * 1664525 + 1013904223) and $ffffffff);
+  result := aSeed;
+end;
+
+procedure TTestInferAudio.ResampleStream;
+const
+  RATES: array[0..5] of integer = (16000, 44100, 48000, 8000, 22050, 44099);
+  SIZES: array[0..7] of integer = (1, 159, 160, 161, 1279, 1281, 100000, 0);
+var
+  rs: TInferResampler;
+  x, whole, got: TSingleDynArray;
+  r, m, n, i, pos, cnt, gotCount, extra, prefix, sum, lower, late, lag: PtrInt;
+  seed: cardinal;
+  refused: boolean;
+
+  // true when aCall raised EInferAudio: 0 nil samples, 1 a negative output
+  // count, 2 a count past the output, 3 samples inside the output
+  function ArgRefused(aCall: integer): boolean;
+  var
+    t: TInferResampler;
+    o: TSingleDynArray;
+    c: PtrInt;
+  begin
+    result := false;
+    t := TInferResampler.Create(48000, 16000);
+    try
+      SetLength(o, 10);
+      c := 0;
+      try
+        case aCall of
+          0:
+            t.Feed(nil, 5, o, c);
+          1:
+            begin
+              c := -1;
+              t.Feed(pointer(x), 5, o, c);
+            end;
+          2:
+            begin
+              c := 11;
+              t.Finish(o, c);
+            end;
+        else
+          t.Feed(@o[2], 5, o, c);
+        end;
+      except
+        on EInferAudio do
+          result := true;
+      end;
+    finally
+      t.Free;
+    end;
+  end;
+
+begin
+  seed := 12345;
+  for r := 0 to high(RATES) do
+  begin
+    // noise with impulses on the borders of the fixed packet sizes; 44099 Hz
+    // has no polyphase table (every weight computed): shorter
+    if RATES[r] = 44099 then
+      n := RATES[r] div 4 + 37
+    else
+      n := RATES[r] + 37;
+    SetLength(x, n);
+    for i := 0 to n - 1 do
+      x[i] := (NextSeed(seed) / 4294967296.0 - 0.5) * 0.8;
+    for i := 0 to n - 1 do
+      if (i mod 159 = 0) or (i mod 160 = 0) or (i mod 161 = 0) or
+         (i mod 1279 = 0) or (i mod 1281 = 0) then
+        x[i] := 0.9;
+    InferResample(pointer(x), n, RATES[r], 16000, whole);
+    // an output waits for the half filter after its position: 32 / 0.94
+    // periods of the lower rate, and one input sample
+    lower := RATES[r];
+    if lower > 16000 then
+      lower := 16000;
+    lag := (16000 * 36 + lower - 1) div lower + 2;
+    for m := 0 to high(SIZES) do
+    begin
+      rs := TInferResampler.Create(RATES[r], 16000);
+      try
+        // one layout appends to an output that holds samples already
+        got := nil;
+        prefix := 0;
+        if SIZES[m] = 1279 then
+        begin
+          prefix := 3;
+          SetLength(got, prefix);
+          for i := 0 to prefix - 1 do
+            got[i] := 7;
+        end;
+        gotCount := prefix;
+        pos := 0;
+        sum := 0;
+        late := 0;
+        while pos < n do
+        begin
+          cnt := SIZES[m];
+          if cnt = 0 then
+            cnt := NextSeed(seed) mod 3000 + 1; // random sizes
+          if cnt > n - pos then
+            cnt := n - pos;
+          inc(sum, rs.Feed(@x[pos], cnt, got, gotCount));
+          inc(pos, cnt);
+          // given as soon as the input has arrived, not only at Finish
+          if gotCount - prefix < (Int64(pos) * 16000) div RATES[r] - lag then
+            inc(late);
+        end;
+        Check((late = 0) and (sum = gotCount - prefix) and
+          (rs.Given = gotCount - prefix), 'given while fed');
+        inc(sum, rs.Finish(got, gotCount));
+        extra := rs.Finish(got, gotCount); // a second Finish gives nothing
+        CheckUtf8((gotCount - prefix = length(whole)) and (extra = 0) and
+          (sum = gotCount - prefix) and ((prefix = 0) or (got[0] = 7)) and
+          ((gotCount = prefix) or CompareMem(@got[prefix], pointer(whole),
+            (gotCount - prefix) * SizeOf(single))),
+          '% Hz in packets of %: % samples <> %, % late',
+          [RATES[r], SIZES[m], gotCount - prefix, length(whole), late]);
+        Check(rs.Received = n, 'received');
+        refused := false;
+        try
+          rs.Feed(pointer(x), 1, got, gotCount);
+        except
+          on EInferAudio do
+            refused := true;
+        end;
+        Check(refused, 'Feed after Finish');
+      finally
+        rs.Free;
+      end;
+    end;
+  end;
+  // the arguments refused
+  Check(ArgRefused(0) and ArgRefused(1) and ArgRefused(2) and ArgRefused(3),
+    'arguments');
+  // no input at all, and empty packets
+  rs := TInferResampler.Create(48000, 16000);
+  try
+    got := nil;
+    gotCount := 0;
+    Check(rs.Feed(nil, 0, got, gotCount) = 0, 'empty packet');
+    Check((rs.Finish(got, gotCount) = 0) and (gotCount = 0), 'no input');
+  finally
+    rs.Free;
+  end;
+end;
+
+type
+  // reaches the protected LogMel
+  TMelAccess = class(TInferMelFrontEnd);
+
+procedure TTestInferAudio.MelStream;
+const
+  LENGTHS: array[0..7] of integer = (1, 159, 160, 199, 200, 455, 16037, 4801);
+  SIZES: array[0..5] of integer = (1, 160, 161, 1000, 100000, 0);
+var
+  cfg: TInferMelConfig;
+  fe: TInferMelFrontEnd;
+  ms: TInferMelStream;
+  x: TSingleDynArray;
+  ref: TDoubleDynArray;
+  frames, valid, l, m, d, n, i, pos, cnt, checked, reach, expect, bad, f,
+    variant: PtrInt;
+  seed: cardinal;
+  refused: boolean;
+
+  // true when the front end of cfg is refused by the stream
+  function StreamRefused: boolean;
+  var
+    e: TInferMelFrontEnd;
+  begin
+    result := false;
+    e := TInferMelFrontEnd.Create(cfg);
+    try
+      try
+        TInferMelStream.Create(e).Free;
+      except
+        on EInferAudio do
+          result := true;
+      end;
+    finally
+      e.Free;
+    end;
+  end;
+
+begin
+  seed := 777;
+  // Parakeet, then without pre-emphasis and with the window as long as the
+  // DFT (its first and last weight not zero)
+  for variant := 0 to 2 do
+  begin
+  InferMelConfigParakeet(cfg);
+  if variant = 1 then
+    cfg.Preemphasis := 0
+  else if variant = 2 then
+  begin
+    cfg.WindowSize := cfg.FftSize;
+    cfg.PeriodicWindow := true;
+  end;
+  fe := TInferMelFrontEnd.Create(cfg);
+  try
+    // frame t reads up to sample t * Hop + reach
+    reach := TMelAccess(fe).fWinLast - cfg.FftSize div 2;
+    for l := 0 to high(LENGTHS) do
+    begin
+      n := LENGTHS[l];
+      SetLength(x, n);
+      for i := 0 to n - 1 do
+        x[i] := (NextSeed(seed) / 4294967296.0 - 0.5) * 0.8;
+      TMelAccess(fe).LogMel(pointer(x), n, ref, frames, valid);
+      for m := 0 to high(SIZES) do
+        for d := 0 to 2 do // 1: drop every frame once compared; 2: all but 3
+        begin
+          ms := TInferMelStream.Create(fe);
+          try
+            pos := 0;
+            checked := 0;
+            bad := 0;
+            while pos < n do
+            begin
+              cnt := SIZES[m];
+              if cnt = 0 then
+                cnt := NextSeed(seed) mod 700 + 1; // random sizes
+              if cnt > n - pos then
+                cnt := n - pos;
+              ms.Feed(@x[pos], cnt);
+              inc(pos, cnt);
+              // each frame as soon as its window has arrived, no later
+              if pos > reach then
+                expect := (pos - reach - 1) div cfg.Hop + 1
+              else
+                expect := 0;
+              if ms.Frames <> expect then
+                inc(bad);
+              while checked < ms.Frames do
+              begin
+                if not CompareMem(ms.Row(checked), @ref[checked * cfg.MelBins],
+                     cfg.MelBins * SizeOf(double)) then
+                  inc(bad);
+                inc(checked);
+              end;
+              if d = 1 then
+                ms.Drop(ms.Frames)
+              else if d = 2 then
+              begin
+                // the frames kept move to the front: still those of LogMel
+                ms.Drop(ms.Frames - 3);
+                for f := ms.FirstFrame to ms.Frames - 1 do
+                  if not CompareMem(ms.Row(f), @ref[f * cfg.MelBins],
+                       cfg.MelBins * SizeOf(double)) then
+                    inc(bad);
+                ms.Drop(ms.FirstFrame - 1); // nothing: before the first
+              end;
+            end;
+            ms.Finish;
+            ms.Finish; // a second Finish does nothing
+            while checked < ms.Frames do
+            begin
+              if not CompareMem(ms.Row(checked), @ref[checked * cfg.MelBins],
+                   cfg.MelBins * SizeOf(double)) then
+                inc(bad);
+              inc(checked);
+            end;
+            CheckUtf8((bad = 0) and (ms.Frames = frames) and
+              (ms.Valid = valid) and (ms.Received = n),
+              '% samples in packets of % (drop %): % bad, % frames <> %',
+              [n, SIZES[m], d, bad, ms.Frames, frames]);
+            refused := false;
+            try
+              ms.Feed(pointer(x), 1);
+            except
+              on EInferAudio do
+                refused := true;
+            end;
+            Check(refused, 'Feed after Finish');
+            refused := false;
+            try
+              if ms.FirstFrame > 0 then
+                ms.Row(ms.FirstFrame - 1) // dropped
+              else
+                ms.Row(ms.Frames);
+            except
+              on EInferAudio do
+                refused := true;
+            end;
+            Check(refused, 'Row outside');
+          finally
+            ms.Free;
+          end;
+        end;
+    end;
+    // no samples at all
+    ms := TInferMelStream.Create(fe);
+    try
+      ms.Feed(nil, 0);
+      refused := false;
+      try
+        ms.Finish;
+      except
+        on EInferAudio do
+          refused := true;
+      end;
+      Check(refused and (ms.Frames = 0), 'no samples');
+    finally
+      ms.Free;
+    end;
+  finally
+    fe.Free;
+  end;
+  end;
+  // the Whisper front end, reflect padding and a minimum length are refused
+  InferMelConfigQwen3Asr(cfg);
+  Check(StreamRefused, 'Whisper style');
+  InferMelConfigParakeet(cfg);
+  cfg.ReflectPad := true;
+  Check(StreamRefused, 'reflect padding');
+  InferMelConfigParakeet(cfg);
+  cfg.MinSamples := 16000;
+  Check(StreamRefused, 'a minimum length');
+end;
+
+procedure TTestInferAudio.LimitPeakRunning;
+var
+  v, w, step, up: TSingleDynArray;
+  peak, top: single;
+  i: PtrInt;
+begin
+  // quiet audio stays as it is, as with InferAudioLimitPeak
+  SetLength(v, 4);
+  v[0] := 0.25;
+  v[1] := -0.5;
+  v[2] := 1;
+  v[3] := -1;
+  peak := 0;
+  InferAudioLimitPeakRunning(pointer(v), 4, peak);
+  Check((v[0] = 0.25) and (v[1] = -0.5) and (v[2] = 1) and (v[3] = -1) and
+    (peak = 1), 'quiet unchanged');
+  // a late peak: earlier samples stay, later ones are divided by the peak so far
+  SetLength(v, 6);
+  v[0] := 0.5;
+  v[1] := -0.25;
+  v[2] := 2;
+  v[3] := 1;
+  v[4] := -4;
+  v[5] := 0.5;
+  w := copy(v);
+  peak := 0;
+  InferAudioLimitPeakRunning(pointer(v), 6, peak);
+  Check((v[0] = 0.5) and (v[1] = -0.25) and (v[2] = 1) and (v[3] = 0.5) and
+    (v[4] = -1) and (v[5] = 0.125) and (peak = 4), 'late peak');
+  // split across calls: the same
+  peak := 0;
+  for i := 0 to 5 do
+    InferAudioLimitPeakRunning(@w[i], 1, peak);
+  Check(CompareMem(pointer(v), pointer(w), 6 * SizeOf(single)), 'split');
+  // input within +-1 can still pass 1 after resampling: a step from 0 to 1 at
+  // 48 kHz overshoots at 16 kHz (the case docs/native-asr-live.md names)
+  SetLength(step, 4800);
+  for i := 2400 to 4799 do
+    step[i] := 1;
+  InferResample(pointer(step), length(step), 48000, 16000, up);
+  top := 0;
+  for i := 0 to high(up) do
+    if up[i] > top then
+      top := up[i];
+  CheckUtf8((top > 1.08) and (top < 1.1), 'step overshoot %', [top]);
+end;
 
 end.

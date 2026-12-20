@@ -25,6 +25,7 @@ unit mormot.ai.asr.native;
 
     - TNativeAsrQwen3: IAsrTranscriber over a Qwen3-ASR checkpoint
     - TNativeAsrParakeet: IAsrTranscriber over a Parakeet TDT checkpoint
+    - TNativeAsrParakeetStream: its live transcription (IAsrStream)
 
   *****************************************************************************
 }
@@ -109,6 +110,8 @@ type
       read fDevice write SetDevice;
   end;
 
+  TNativeAsrParakeetStream = class;
+
   /// a local IAsrTranscriber running Parakeet TDT on the native engine (CPU)
   // - a folder of the Hugging Face checkpoint (nvidia/parakeet-tdt-0.6b-v3:
   // config.json, generation_config.json, model.safetensors, tokenizer.json)
@@ -126,8 +129,10 @@ type
   // samples) gives no text
   // - needs a 64-bit process (the weights widened to F32 take 2.5 GB): Create
   // raises EAsrError in a 32-bit one
-  // - one transcription at a time per instance (a lock)
-  TNativeAsrParakeet = class(TInterfacedObject, IAsrTranscriber)
+  // - one transcription at a time per instance (a lock); OpenStream opens a
+  // live transcription (TNativeAsrParakeetStream) that shares the model and
+  // takes the same lock for its encoder and search work
+  TNativeAsrParakeet = class(TInterfacedObject, IAsrTranscriber, IAsrStreamer)
   protected
     fBackend: TInferCpuFastBackend;
     fEncoder: TParakeetEncoder;
@@ -152,6 +157,18 @@ type
     procedure TranscribeWav(const aWav: RawByteString;
       const aOptions: TAsrOptions; out aResult: TAsrResult);
     function Model: RawUtf8;
+    /// a live transcription of mono audio at aSampleRate (IAsrStreamer)
+    // - our rules for the options: Hop, Left and Right rounded to rows of 80
+    // ms (the nearest sample first, then halves up), each at least one row;
+    // MaxBacklogSeconds (rounded to the nearest input sample) at least Hop +
+    // Right plus one row and the resampler's delay
+    // (TInferResampler.DelaySeconds); all finite and at most an hour;
+    // MaxNewTokens not negative - EAsrError otherwise
+    // - the stream holds a reference to the transcriber: call it through an
+    // interface reference (IAsrStreamer), not on an instance that no interface
+    // holds, else releasing the stream frees the transcriber
+    function OpenStream(aSampleRate: integer;
+      const aOptions: TAsrStreamOptions): IAsrStream;
     /// the encoder, decoder and text side, for tests and measurements
     property Encoder: TParakeetEncoder
       read fEncoder;
@@ -161,6 +178,91 @@ type
       read fText;
   end;
 
+  /// the state of the stretch the stream searches
+  TParakeetStretchStop = (
+    pssOpen, pssWaiting, pssEnded);
+
+  /// a live transcription by TNativeAsrParakeet (IAsrStream) - our rules of
+  // docs/native-asr-live.md, slice L2
+  // - audio in: TInferResampler to 16 kHz, then the running peak rule
+  // (InferAudioLimitPeakRunning); features: TInferMelStream per stretch
+  // - every Hop rows of a stretch an update: the window of rows
+  // [CommitEnd - Left, e) normalised by its own statistics and encoded; the
+  // search committed up to e - Right (TParakeetGreedy.Resume), a copy of it
+  // searched on to e for the tentative text
+  // - a committed search that ends (the end token, the per-row budget, the
+  // token limit) ends the stretch at its CutFloor, once e reaches it; the
+  // next stretch starts there with its own frames and a new search; Finish
+  // ends the last stretch at the end of the audio after a final search with
+  // the length bound of an offline pass
+  // - the pause and longest-stretch rules (L3) are not part of it: without
+  // such an end the session is one stretch, and its memory grows with it
+  TNativeAsrParakeetStream = class(TInterfacedObject, IAsrStream)
+  protected
+    fOwner: TNativeAsrParakeet;
+    fOwnerRef: IAsrTranscriber;  // the model lives as long as the stream
+    fRate: integer;
+    fHop, fLeft, fRight: PtrInt; // rows
+    fMaxBacklog: Int64;          // in input samples
+    fLanguage: RawUtf8;
+    fNoSpaces: boolean;
+    // the input, shared with Feed under fLock
+    fLock: TOSLightLock;
+    fPending: TSingleDynArray;
+    fPendingCount: PtrInt;
+    fFed: Int64;                 // input samples fed
+    fFinishing, fBroken: boolean;
+    fCommittedSample: Int64;     // for the backlog of Feed (set by Positions)
+    // the audio at 16 kHz: fAudio[0] is sample fAudioFirst of the session
+    fResampler: TInferResampler;
+    fResampled: boolean;         // the resampler finished
+    fPeak: single;
+    fAudio: TSingleDynArray;
+    fAudioFirst, fHeard: Int64;
+    fCommitted: Int64;           // the end of the committed audio, in samples
+    // the open stretch: its first row in the session, its frames, its search
+    fStart: Int64;
+    fMel: TInferMelStream;
+    fSearch: TParakeetSearch;
+    fRules: TParakeetRules;
+    fState: TParakeetState;
+    fSteps: TParakeetSteps;
+    fTaken: PtrInt;              // steps whose text tokens are in fIds
+    fIds: TIntegerDynArray;
+    fIdCount: PtrInt;
+    fText: RawUtf8;              // the stretch's committed text handed out
+    fNextHop: PtrInt;            // e of the next update (stretch rows)
+    fCommitEnd: PtrInt;          // stretch rows
+    fCut: PtrInt;                // pssWaiting: where the stretch ends
+    fStop: TParakeetStretchStop;
+    fComplete: boolean;
+    fStretchId: integer;
+    fGaveText: boolean;          // an earlier stretch gave text
+    fFinalDone, fFinishedOut: boolean;
+    // the encoded window of the last update
+    fRows: TSingleDynArray;
+    fRowsEnd, fRowsFirst, fRowsCount: PtrInt;
+    procedure TakeInput;
+    procedure OpenStretch(aStart: Int64);
+    function Encode(aEnd: PtrInt; aFinal: boolean): boolean;
+    procedure AppendIds;
+    procedure Commit(var aDelta: RawUtf8);
+    function Update(aEnd: PtrInt; var aUpdate: TAsrStreamUpdate): boolean;
+    procedure Tentative(var aUpdate: TAsrStreamUpdate);
+    procedure EndStretch(aEndSample: Int64; var aUpdate: TAsrStreamUpdate);
+    procedure Final(var aUpdate: TAsrStreamUpdate);
+    procedure Trim;
+    procedure Positions(var aUpdate: TAsrStreamUpdate);
+  public
+    /// called by TNativeAsrParakeet.OpenStream, the options checked there
+    constructor Create(aOwner: TNativeAsrParakeet; aSampleRate: integer;
+      aHop, aLeft, aRight: PtrInt; const aOptions: TAsrStreamOptions); reintroduce;
+    destructor Destroy; override;
+    function Feed(aSamples: PSingleArray; aCount: PtrInt): boolean;
+    function Process(out aUpdate: TAsrStreamUpdate): TAsrStreamEvent;
+    procedure Finish;
+  end;
+
 
 implementation
 
@@ -168,6 +270,10 @@ const
   ASR_RATE = 16000;
   // the quiet window AsrSplit looks for: 0.2 s
   ASR_SPLIT_WINDOW = ASR_RATE div 5;
+  // the rows of the Parakeet checkpoints a stream takes (OpenStream checks
+  // them): 8 frames of 160 samples, 80 ms
+  STREAM_ROW_FRAMES = 8;
+  STREAM_ROW_SAMPLES = 1280;
 
 
 // the checks and the input rules shared by both transcribers: aAudio the
@@ -546,6 +652,75 @@ begin
   aResult.Text := AsrJoin(aResult.Pieces, aResult.Language);
 end;
 
+function TNativeAsrParakeet.OpenStream(aSampleRate: integer;
+  const aOptions: TAsrStreamOptions): IAsrStream;
+var
+  hop, left, right: PtrInt;
+  delay: double;
+  backlog, floor: Int64;
+  rs: TInferResampler;
+
+  // seconds to rows of 80 ms: the nearest sample, then halves up (in
+  // integers, so that 8.04 s gives 101 rows whatever the double rounding)
+  function Rows(aSeconds: double; const aName: RawUtf8): PtrInt;
+  begin
+    if not AsrFinite(aSeconds) then // not formatted: no float load of a NaN
+      EAsrError.RaiseUtf8('%.OpenStream: % not finite', [self, aName]);
+    if (aSeconds < 0) or (aSeconds > 3600) then
+      EAsrError.RaiseUtf8('%.OpenStream: % of % s', [self, aName, aSeconds]);
+    result := (Round(aSeconds * ASR_RATE) + STREAM_ROW_SAMPLES div 2) div
+      STREAM_ROW_SAMPLES;
+    if result < 1 then
+      EAsrError.RaiseUtf8('%.OpenStream: % of % s is less than a row',
+        [self, aName, aSeconds]);
+  end;
+
+begin
+  if (aSampleRate <= 0) or (aOptions.Options.MaxNewTokens < 0) then
+    EAsrError.RaiseUtf8('%.OpenStream: % Hz, % new tokens', [self, aSampleRate,
+      aOptions.Options.MaxNewTokens]);
+  // rows of 8 frames of 160 samples: the checkpoints the stream was built for
+  if (fEncoder.RowCount(STREAM_ROW_FRAMES) <> 1) or
+     (fEncoder.RowCount(STREAM_ROW_FRAMES + 1) <> 2) or
+     (fFrontEnd.Config.Hop * STREAM_ROW_FRAMES <> STREAM_ROW_SAMPLES) then
+    EAsrError.RaiseUtf8('%.OpenStream: rows of another length', [self]);
+  hop := Rows(aOptions.HopSeconds, 'hop');
+  left := Rows(aOptions.LeftSeconds, 'left context');
+  right := Rows(aOptions.RightSeconds, 'right context');
+  if not AsrFinite(aOptions.MaxBacklogSeconds) then
+    EAsrError.RaiseUtf8('%.OpenStream: backlog not finite', [self]);
+  delay := 0; // Delphi does not see that the except branch always raises
+  try
+    rs := TInferResampler.Create(aSampleRate, ASR_RATE);
+    try
+      delay := rs.DelaySeconds;
+    finally
+      rs.Free;
+    end;
+  except
+    on E: EInferAudio do
+      EAsrError.RaiseUtf8('%.OpenStream: %', [self, E.Message]);
+  end;
+  // the floor: once every update due is made, what is not committed is less
+  // than Hop + Right rows, the last 40 samples of a row and the resampler's
+  // delay - a row more is kept as margin, so that a refused Feed always
+  // leaves Process an update to make (a stretch waiting for its cut has
+  // committed up to e, since its NextRow is past e)
+  // - compared in samples (times both rates), so that no double rounding
+  // moves the limit
+  if (aOptions.MaxBacklogSeconds < 0) or (aOptions.MaxBacklogSeconds > 3600) then
+    EAsrError.RaiseUtf8('%.OpenStream: a backlog of % s', [self,
+      aOptions.MaxBacklogSeconds]);
+  backlog := Round(aOptions.MaxBacklogSeconds * aSampleRate);
+  floor := Int64(hop + right + 1) * STREAM_ROW_SAMPLES * aSampleRate +
+    Round(delay * aSampleRate) * ASR_RATE;
+  if backlog * ASR_RATE < floor then
+    EAsrError.RaiseUtf8('%.OpenStream: a backlog of % s is less than % s',
+      [self, aOptions.MaxBacklogSeconds, floor / ASR_RATE / aSampleRate]);
+  result := TNativeAsrParakeetStream.Create(self, aSampleRate, hop, left,
+    right, aOptions);
+end;
+
 procedure TNativeAsrParakeet.TranscribeWav(const aWav: RawByteString;
   const aOptions: TAsrOptions; out aResult: TAsrResult);
 var
@@ -554,6 +729,527 @@ var
 begin
   InferWavDecode(pointer(aWav), length(aWav), samples, rate, channels);
   Transcribe(pointer(samples), length(samples), rate, aOptions, aResult);
+end;
+
+
+{ TNativeAsrParakeetStream }
+
+constructor TNativeAsrParakeetStream.Create(aOwner: TNativeAsrParakeet;
+  aSampleRate: integer; aHop, aLeft, aRight: PtrInt;
+  const aOptions: TAsrStreamOptions);
+var
+  i, maxNew: PtrInt;
+  text: TBooleanDynArray;
+begin
+  inherited Create;
+  fLock.Init;
+  fOwner := aOwner;
+  fOwnerRef := aOwner;
+  fRate := aSampleRate;
+  fHop := aHop;
+  fLeft := aLeft;
+  fRight := aRight;
+  fMaxBacklog := Round(aOptions.MaxBacklogSeconds * aSampleRate);
+  fLanguage := aOptions.Options.Language;
+  fNoSpaces := AsrNoSpaces(fLanguage);
+  fResampler := TInferResampler.Create(aSampleRate, ASR_RATE);
+  fSearch := TParakeetSearch.Create(aOwner.fDecoder);
+  // the stream's rules: the per-row budget, and the tokens that give text
+  // counted per stretch as TextIds counts them offline
+  aOwner.fDecoder.StreamRules(fRules);
+  SetLength(text, aOwner.fDecoder.Config.Vocab);
+  for i := 0 to high(text) do
+    text[i] := (i < aOwner.fText.Count) and (i <> fRules.Eos) and
+      aOwner.fText.HasText(i);
+  fRules.Text := text;
+  maxNew := aOptions.Options.MaxNewTokens;
+  if maxNew = 0 then
+    maxNew := ASR_MAX_NEW_TOKENS;
+  fRules.MaxNewTokens := maxNew;
+  OpenStretch(0);
+end;
+
+destructor TNativeAsrParakeetStream.Destroy;
+begin
+  fMel.Free;
+  fSearch.Free;
+  fResampler.Free;
+  fLock.Done;
+  inherited Destroy;
+end;
+
+function TNativeAsrParakeetStream.Feed(aSamples: PSingleArray;
+  aCount: PtrInt): boolean;
+var
+  i: PtrInt;
+  bad: RawUtf8;
+begin
+  if (aCount < 0) or ((aCount > 0) and (aSamples = nil)) then
+    EAsrError.RaiseUtf8('%.Feed: % samples', [self, aCount]);
+  for i := 0 to aCount - 1 do
+    if PCardinal(@aSamples^[i])^ and $7f800000 = $7f800000 then
+      EAsrError.RaiseUtf8('%.Feed: sample % is not finite', [self, i]);
+  if aCount > fMaxBacklog then
+    EAsrError.RaiseUtf8('%.Feed: % samples are longer than the backlog of %',
+      [self, aCount, fMaxBacklog]);
+  result := false;
+  bad := '';
+  fLock.Lock;
+  try
+    if fBroken then
+      bad := 'the stream is broken'
+    else if fFinishing then
+      bad := 'after Finish'
+    // fed - committed < backlog, in samples times both rates
+    else if fFed * ASR_RATE - fCommittedSample * fRate <
+            fMaxBacklog * ASR_RATE then
+    begin
+      if fPendingCount + aCount > length(fPending) then
+        SetLength(fPending, NextGrow(fPendingCount + aCount));
+      if aCount > 0 then
+        MoveFast(aSamples^[0], fPending[fPendingCount], aCount * SizeOf(single));
+      inc(fPendingCount, aCount);
+      inc(fFed, aCount);
+      result := true;
+    end;
+  finally
+    fLock.UnLock;
+  end;
+  if bad <> '' then
+    EAsrError.RaiseUtf8('%.Feed: %', [self, bad]);
+end;
+
+procedure TNativeAsrParakeetStream.Finish;
+var
+  broken: boolean;
+begin
+  fLock.Lock;
+  try
+    broken := fBroken;
+    fFinishing := true;
+  finally
+    fLock.UnLock;
+  end;
+  if broken then
+    EAsrError.RaiseUtf8('%.Finish: the stream is broken', [self]);
+end;
+
+procedure TNativeAsrParakeetStream.TakeInput;
+var
+  input, output: TSingleDynArray;
+  n, count, first: PtrInt;
+  finishing: boolean;
+begin
+  fLock.Lock;
+  try
+    input := fPending;
+    n := fPendingCount;
+    fPending := nil;
+    fPendingCount := 0;
+    finishing := fFinishing;
+  finally
+    fLock.UnLock;
+  end;
+  count := 0;
+  if n > 0 then
+    fResampler.Feed(pointer(input), n, output, count);
+  input := nil;
+  if finishing and not fResampled then
+  begin
+    fResampler.Finish(output, count);
+    fResampled := true;
+  end;
+  if count = 0 then
+    exit;
+  // our level rule, causal: the peak so far
+  InferAudioLimitPeakRunning(pointer(output), count, fPeak);
+  first := fHeard - fAudioFirst;
+  if first + count > length(fAudio) then
+    SetLength(fAudio, NextGrow(first + count));
+  MoveFast(output[0], fAudio[first], count * SizeOf(single));
+  inc(fHeard, count);
+  // the open stretch hears every new sample (it starts at or before them)
+  fMel.Feed(pointer(output), count);
+end;
+
+procedure TNativeAsrParakeetStream.OpenStretch(aStart: Int64);
+var
+  from: Int64;
+begin
+  fStart := aStart;
+  FreeAndNil(fMel);
+  fMel := TInferMelStream.Create(fOwner.fFrontEnd);
+  TParakeetGreedy.Start(fRules, fState);
+  fSteps.Count := 0;
+  fSteps.Tokens := nil;
+  fSteps.Durations := nil;
+  fSteps.Frames := nil;
+  fTaken := 0;
+  fIds := nil;
+  fIdCount := 0;
+  fText := '';
+  fNextHop := fHop;
+  fCommitEnd := 0;
+  fCut := 0;
+  fStop := pssOpen;
+  fComplete := true;
+  fRows := nil;
+  fRowsEnd := -1;
+  // the audio heard after the stretch start (the cut of the last stretch):
+  // its own frames, zeros before its start as offline
+  from := aStart * STREAM_ROW_SAMPLES;
+  if fHeard > from then
+    fMel.Feed(@fAudio[from - fAudioFirst], fHeard - from);
+  fCommitted := from;
+  Trim; // the audio before the new stretch is not read again
+end;
+
+// the window [CommitEnd - Left, aEnd) encoded into fRows; aFinal: up to the
+// end of the finished stretch, with its padding frame - false when the
+// window holds no valid frame
+function TNativeAsrParakeetStream.Encode(aEnd: PtrInt; aFinal: boolean): boolean;
+var
+  ws, first, frames, valid: PtrInt;
+  feat: TSingleDynArray;
+begin
+  result := false;
+  ws := fCommitEnd - fLeft;
+  if ws < 0 then
+    ws := 0;
+  first := ws * STREAM_ROW_FRAMES;
+  if aFinal then
+  begin
+    frames := fMel.Frames - first;
+    valid := fMel.Valid - first;
+  end
+  else
+  begin
+    frames := aEnd * STREAM_ROW_FRAMES - first;
+    valid := frames;
+  end;
+  if valid <= 0 then
+    exit;
+  InferNemoNormalize(fMel.Row(first), valid, frames,
+    fOwner.fFrontEnd.Config.MelBins, feat);
+  fOwner.fEncoder.Encode(pointer(feat), frames, valid, fRows);
+  fRowsFirst := ws;
+  fRowsCount := fOwner.fEncoder.RowCount(valid);
+  fRowsEnd := aEnd;
+  result := true;
+end;
+
+// the text tokens of the committed steps not taken yet
+procedure TNativeAsrParakeetStream.AppendIds;
+var
+  i: PtrInt;
+  t: integer;
+begin
+  for i := fTaken to fSteps.Count - 1 do
+  begin
+    t := fSteps.Tokens[i];
+    if (t >= 0) and (t < length(fRules.Text)) and fRules.Text[t] then
+    begin
+      if fIdCount >= length(fIds) then
+        SetLength(fIds, NextGrow(fIdCount));
+      fIds[fIdCount] := t;
+      inc(fIdCount);
+    end;
+  end;
+  fTaken := fSteps.Count;
+end;
+
+// the committed text of the stretch decoded anew; the part not handed out yet
+// appended to aDelta (decoding more of the same tokens only appends), with
+// the space between stretches before the stretch's first text
+procedure TNativeAsrParakeetStream.Commit(var aDelta: RawUtf8);
+var
+  text, part: RawUtf8;
+begin
+  AppendIds;
+  text := fOwner.fText.Decode(copy(fIds, 0, fIdCount));
+  if length(text) <= length(fText) then
+    exit;
+  part := copy(text, length(fText) + 1, maxInt);
+  if (fText = '') and fGaveText and not fNoSpaces then
+    part := ' ' + part;
+  aDelta := aDelta + part;
+  fText := text;
+end;
+
+// the update at e = aEnd rows of the stretch: true when the stretch ended
+function TNativeAsrParakeetStream.Update(aEnd: PtrInt;
+  var aUpdate: TAsrStreamUpdate): boolean;
+var
+  cut: PtrInt;
+begin
+  result := false;
+  if fStop = pssWaiting then
+  begin
+    // the search ended and its cut lay past the heard rows: it falls now
+    if aEnd >= fCut then
+    begin
+      EndStretch((fStart + fCut) * STREAM_ROW_SAMPLES, aUpdate);
+      OpenStretch(fStart + fCut);
+      result := true;
+    end
+    else
+    begin
+      // still waiting: CommitEnd = min(NextRow, e) moves on with e
+      fCommitEnd := fState.NextRow;
+      if fCommitEnd > aEnd then
+        fCommitEnd := aEnd;
+    end;
+    exit;
+  end;
+  if fState.NextRow < aEnd - fRight then
+  begin
+    // the committed search on to e - Right, pausing there
+    Encode(aEnd, false);
+    fSearch.SetRows(pointer(fRows), fRowsFirst, fRowsCount);
+    fSearch.Resume(fState, aEnd - fRight, false, fRules, fSteps);
+    Commit(aUpdate.Committed);
+    if fState.Stop in [pstEnd, pstBudget, pstTokens] then
+    begin
+      // the stretch ends at CutFloor, once e reaches it
+      fComplete := fState.Stop = pstEnd;
+      cut := ParakeetCutFloor(fState);
+      fCommitEnd := fState.NextRow;
+      if fCommitEnd > aEnd then
+        fCommitEnd := aEnd;
+      if cut <= aEnd then
+      begin
+        EndStretch((fStart + cut) * STREAM_ROW_SAMPLES, aUpdate);
+        OpenStretch(fStart + cut);
+        result := true;
+      end
+      else
+      begin
+        fCut := cut;
+        fStop := pssWaiting;
+      end;
+      exit;
+    end;
+  end;
+  // CommitEnd = min(NextRow, e)
+  fCommitEnd := fState.NextRow;
+  if fCommitEnd > aEnd then
+    fCommitEnd := aEnd;
+  Trim;
+end;
+
+// the tentative text after the update at fNextHop - fHop: a copy of the
+// search on to e, on the window of that update
+procedure TNativeAsrParakeetStream.Tentative(var aUpdate: TAsrStreamUpdate);
+var
+  e: PtrInt;
+  state: TParakeetState;
+  steps: TParakeetSteps;
+  ids: TIntegerDynArray;
+  i, n: PtrInt;
+  t: integer;
+  text: RawUtf8;
+begin
+  aUpdate.Tentative := '';
+  e := fNextHop - fHop;
+  if (fStop <> pssOpen) or (fState.NextRow >= e) then
+    exit;
+  if (fRowsEnd <> e) and not Encode(e, false) then
+    exit;
+  state := fState;
+  steps.Count := 0;
+  steps.Tokens := nil; // arrays of its own: a copy of fSteps shares them
+  steps.Durations := nil;
+  steps.Frames := nil;
+  fSearch.SetRows(pointer(fRows), fRowsFirst, fRowsCount);
+  fSearch.Resume(state, e, false, fRules, steps);
+  ids := copy(fIds, 0, fIdCount);
+  n := fIdCount;
+  for i := 0 to steps.Count - 1 do
+  begin
+    t := steps.Tokens[i];
+    if (t >= 0) and (t < length(fRules.Text)) and fRules.Text[t] then
+    begin
+      if n >= length(ids) then
+        SetLength(ids, NextGrow(n));
+      ids[n] := t;
+      inc(n);
+    end;
+  end;
+  if n = fIdCount then
+    exit;
+  text := fOwner.fText.Decode(copy(ids, 0, n));
+  if length(text) <= length(fText) then
+    exit;
+  aUpdate.Tentative := copy(text, length(fText) + 1, maxInt);
+  if (fText = '') and fGaveText and not fNoSpaces then
+    aUpdate.Tentative := ' ' + aUpdate.Tentative;
+end;
+
+// the open stretch ends before aEndSample (at most the audio heard)
+procedure TNativeAsrParakeetStream.EndStretch(aEndSample: Int64;
+  var aUpdate: TAsrStreamUpdate);
+begin
+  if aEndSample > fHeard then
+    aEndSample := fHeard;
+  aUpdate.StretchId := fStretchId;
+  aUpdate.Stretch.StartSeconds := fStart * STREAM_ROW_SAMPLES / ASR_RATE;
+  aUpdate.Stretch.EndSeconds := aEndSample / ASR_RATE;
+  aUpdate.Stretch.Text := fText;
+  aUpdate.Stretch.Language := fLanguage;
+  aUpdate.Stretch.Tokens := fIdCount;
+  aUpdate.Stretch.Complete := fComplete;
+  if fText <> '' then
+    fGaveText := true;
+  inc(fStretchId);
+  fStop := pssEnded;
+  fCommitted := aEndSample;
+end;
+
+// the end of the audio: the final search over the rest of the open stretch,
+// with the bound of an offline pass over its frames, then its end
+procedure TNativeAsrParakeetStream.Final(var aUpdate: TAsrStreamUpdate);
+var
+  rules: TParakeetRules;
+  stop: PtrInt;
+begin
+  if fMel.Received = 0 then
+    exit; // no audio in the stretch: no stretch end
+  fMel.Finish;
+  if (fStop = pssOpen) and (fMel.Valid > 0) and
+     (fState.Stop in [pstNone, pstPaused]) and Encode(0, true) then
+  begin
+    rules := fRules;
+    rules.RowBudget := 0;
+    rules.MaxLength := fOwner.fDecoder.Config.MaxSymbols *
+      fOwner.fEncoder.RowCount(fMel.Frames);
+    stop := fOwner.fEncoder.RowCount(fMel.Valid);
+    fSearch.SetRows(pointer(fRows), fRowsFirst, fRowsCount);
+    fSearch.Resume(fState, stop, true, rules, fSteps);
+    Commit(aUpdate.Committed);
+    // as offline: the length bound or the token limit before the end
+    if fState.Stop in [pstBudget, pstTokens] then
+      fComplete := false;
+  end;
+  EndStretch(fHeard, aUpdate);
+end;
+
+// the audio and the frames no later update reads released
+procedure TNativeAsrParakeetStream.Trim;
+var
+  ws: PtrInt;
+  keep: Int64;
+  drop: PtrInt;
+begin
+  ws := fCommitEnd - fLeft;
+  if ws < 0 then
+    ws := 0;
+  fMel.Drop(ws * STREAM_ROW_FRAMES);
+  // a stretch ends at CutFloor >= NextRow >= CommitEnd: the next one reads
+  // its audio from there
+  keep := (fStart + fCommitEnd) * STREAM_ROW_SAMPLES;
+  drop := keep - fAudioFirst;
+  if drop < ASR_RATE then
+    exit; // move once a second's worth can go
+  if fHeard > keep then
+    MoveFast(fAudio[drop], fAudio[0], (fHeard - keep) * SizeOf(single));
+  fAudioFirst := keep;
+end;
+
+procedure TNativeAsrParakeetStream.Positions(var aUpdate: TAsrStreamUpdate);
+var
+  fed: Int64;
+begin
+  if fStop <> pssEnded then // open, or its cut waiting: CommitEnd moved on
+  begin
+    fCommitted := Int64(fStart + fCommitEnd) * STREAM_ROW_SAMPLES;
+    if fCommitted > fHeard then
+      fCommitted := fHeard;
+  end;
+  fLock.Lock;
+  try
+    fCommittedSample := fCommitted; // what Feed counts its backlog from
+    fed := fFed;
+  finally
+    fLock.UnLock;
+  end;
+  aUpdate.AudioSeconds := fHeard / ASR_RATE;
+  aUpdate.CommittedSeconds := fCommitted / ASR_RATE;
+  aUpdate.BacklogSeconds := fed / fRate - fCommitted / ASR_RATE;
+  if aUpdate.BacklogSeconds < 0 then
+    aUpdate.BacklogSeconds := 0;
+end;
+
+function TNativeAsrParakeetStream.Process(out aUpdate: TAsrStreamUpdate): TAsrStreamEvent;
+var
+  updates: PtrInt;
+  finishing: boolean;
+begin
+  Finalize(aUpdate);
+  FillCharFast(aUpdate, SizeOf(aUpdate), 0);
+  result := aseNone;
+  if fBroken then
+    EAsrError.RaiseUtf8('%.Process: the stream is broken', [self]);
+  if fFinishedOut then
+    exit;
+  try
+    TakeInput;
+    updates := 0;
+    fOwner.fLock.Lock;
+    try
+      // every update due, in audio order, up to a stretch end (none once the
+      // last stretch has ended)
+      while (fStop <> pssEnded) and not fMel.Finished and
+            (fMel.Frames >= fNextHop * STREAM_ROW_FRAMES) do
+      begin
+        inc(fNextHop, fHop);
+        inc(updates);
+        if Update(fNextHop - fHop, aUpdate) then
+        begin
+          result := aseStretchEnd;
+          break;
+        end;
+      end;
+      if result = aseNone then
+        if updates > 0 then
+        begin
+          aUpdate.StretchId := fStretchId;
+          Tentative(aUpdate);
+          result := aseUpdate;
+        end
+        else
+        begin
+          fLock.Lock;
+          try
+            finishing := fFinishing and (fPendingCount = 0);
+          finally
+            fLock.UnLock;
+          end;
+          if finishing and fResampled then
+            if not fFinalDone then
+            begin
+              fFinalDone := true;
+              Final(aUpdate);
+              if fStop = pssEnded then
+                result := aseStretchEnd;
+            end;
+          if (result = aseNone) and fFinalDone then
+          begin
+            fFinishedOut := true;
+            aUpdate.StretchId := fStretchId;
+            result := aseFinished;
+          end;
+        end;
+    finally
+      fOwner.fLock.UnLock;
+    end;
+    Positions(aUpdate);
+  except
+    fLock.Lock;
+    fBroken := true;
+    fLock.UnLock;
+    raise;
+  end;
+  aUpdate.Event := result;
 end;
 
 

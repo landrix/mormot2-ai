@@ -49,7 +49,7 @@ else
          rag/embed-reference.lpr rag/vector-bench.lpr infer/embed-bench.lpr \
          infer/llm-bench.lpr infer/linear-bench.lpr llm/llm-quickstart.lpr \
          infer/json-bench.lpr telemetry/telemetry-probe.lpr asr/transcribe.lpr \
-         asr/window-bench.lpr)
+         asr/window-bench.lpr asr/dictate.lpr)
 fi
 
 build_one() {

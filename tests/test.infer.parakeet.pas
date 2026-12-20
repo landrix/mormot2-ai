@@ -111,6 +111,12 @@ type
     // text and tokens of the reference, the input refused, the token limit,
     // the long clip in pieces
     procedure ParakeetTranscribe;
+    /// slice L2: IAsrStream (TNativeAsrParakeetStream) on the clips: the
+    // options and input refused, the backlog, no audio and silence, the text of
+    // Transcribe when no commit runs before the end (16 and 48 kHz), the same
+    // text and stretches for any packets and rhythm of Process, the token
+    // limit ending stretches
+    procedure ParakeetStream;
     /// slice B4: the tokens of a piece (TParakeetText.TextIds) on scripted
     // steps and a small tokenizer (no model): the end token and the control
     // tokens give no text, an added digit does, the token limit, the length bound of the search
@@ -1619,6 +1625,479 @@ begin
   AddConsole(FormatString('Parakeet de_long word errors against the spoken ' +
     'text: % in one piece, % in pieces of 8 s', [whole, pieces]));
   AddConsole(FormatString('Parakeet de_long in pieces of 8 s: %', [res.Text]));
+end;
+
+
+type
+  /// what a stream gave (TTestInferParakeet.ParakeetStream)
+  TStreamOutcome = record
+    Committed: RawUtf8;   // every Committed, joined
+    Stretches: RawUtf8;   // per stretch end: id, start, end, complete, text
+    Events: RawUtf8;      // per update: committed and tentative
+    Pieces: TAsrPieceDynArray;
+    Count, Updates: PtrInt;
+    Finished: integer;    // StretchId of aseFinished, -1 without
+    MaxBacklog: double;
+    Refused: PtrInt;      // Feed answers false
+    Tentatives: PtrInt;   // updates with a tentative text
+    LastTentative: RawUtf8;
+    LastTentativeAt: PtrInt; // length of Committed at the last tentative
+  end;
+
+// a reproducible pseudo-random sequence (the numbers of Numerical Recipes)
+function NextStreamSeed(var aSeed: cardinal): cardinal;
+begin
+  // in Int64, so that no overflow check fires
+  aSeed := cardinal((Int64(aSeed) * 1664525 + 1013904223) and $ffffffff);
+  result := aSeed;
+end;
+
+// one event recorded
+procedure StreamRecord(const aUpdate: TAsrStreamUpdate; var aOut: TStreamOutcome);
+begin
+  aOut.Committed := aOut.Committed + aUpdate.Committed;
+  if aUpdate.BacklogSeconds > aOut.MaxBacklog then
+    aOut.MaxBacklog := aUpdate.BacklogSeconds;
+  case aUpdate.Event of
+    aseUpdate:
+      begin
+        aOut.Events := aOut.Events + aUpdate.Committed + '|' +
+          aUpdate.Tentative + #10;
+        inc(aOut.Updates);
+        if aUpdate.Tentative <> '' then
+        begin
+          aOut.LastTentative := aUpdate.Tentative;
+          aOut.LastTentativeAt := length(aOut.Committed);
+          inc(aOut.Tentatives);
+        end;
+      end;
+    aseStretchEnd:
+      begin
+        aOut.Stretches := FormatUtf8('%%:% % % % "%"'#10, [aOut.Stretches,
+          aUpdate.StretchId, aUpdate.Stretch.StartSeconds,
+          aUpdate.Stretch.EndSeconds, aUpdate.Stretch.Complete,
+          aUpdate.Stretch.Tokens, aUpdate.Stretch.Text]);
+        aOut.Events := aOut.Events + aUpdate.Committed + '|end' + #10;
+        if aOut.Count >= length(aOut.Pieces) then
+          SetLength(aOut.Pieces, aOut.Count + 8);
+        aOut.Pieces[aOut.Count] := aUpdate.Stretch;
+        inc(aOut.Count);
+      end;
+    aseFinished:
+      aOut.Finished := aUpdate.StretchId;
+  end;
+end;
+
+// Process until nothing is due
+procedure StreamDrain(const aStream: IAsrStream; var aOut: TStreamOutcome);
+var
+  u: TAsrStreamUpdate;
+  ev: TAsrStreamEvent;
+begin
+  repeat
+    ev := aStream.Process(u);
+    if ev <> aseNone then
+      StreamRecord(u, aOut);
+  until ev in [aseNone, aseFinished];
+end;
+
+// aSamples at aRate through a stream: packets of aPacket samples (0: random
+// sizes up to 5000), Process after every aEvery samples fed (0: only after
+// Finish); the stream ends with aseFinished
+procedure StreamRunOn(const s: IAsrStream; const aSamples: TSingleDynArray;
+  aPacket, aEvery: PtrInt; var aSeed: cardinal; out aOut: TStreamOutcome);
+var
+  pos, cnt, since, guard, behind: PtrInt;
+begin
+  behind := 0;
+  Finalize(aOut);
+  FillCharFast(aOut, SizeOf(aOut), 0);
+  aOut.Finished := -1;
+  pos := 0;
+  since := 0;
+  while pos < length(aSamples) do
+  begin
+    cnt := aPacket;
+    if cnt = 0 then
+      cnt := NextStreamSeed(aSeed) mod 5000 + 1;
+    if cnt > length(aSamples) - pos then
+      cnt := length(aSamples) - pos;
+    if not s.Feed(@aSamples[pos], cnt) then
+    begin
+      inc(aOut.Refused);
+      inc(behind);
+      if behind > 100 then
+        raise EAsrError.Create('StreamRun: the backlog does not shrink');
+      StreamDrain(s, aOut); // behind: process, then feed again
+      continue;
+    end;
+    behind := 0;
+    inc(pos, cnt);
+    inc(since, cnt);
+    if (aEvery > 0) and (since >= aEvery) then
+    begin
+      since := 0;
+      StreamDrain(s, aOut);
+    end;
+  end;
+  s.Finish;
+  guard := 0;
+  repeat
+    StreamDrain(s, aOut);
+    inc(guard);
+  until (aOut.Finished >= 0) or (guard > 1000);
+  SetLength(aOut.Pieces, aOut.Count);
+end;
+
+procedure StreamRun(const aStreamer: IAsrStreamer; const aSamples: TSingleDynArray;
+  aRate: integer; const aOptions: TAsrStreamOptions; aPacket, aEvery: PtrInt;
+  var aSeed: cardinal; out aOut: TStreamOutcome);
+begin
+  StreamRunOn(aStreamer.OpenStream(aRate, aOptions), aSamples, aPacket, aEvery,
+    aSeed, aOut);
+end;
+
+type
+  // reaches the encoded window of a stream
+  TStreamAccess = class(TNativeAsrParakeetStream);
+
+procedure TTestInferParakeet.ParakeetStream;
+var
+  dir: TFileName;
+  asr: TNativeAsrParakeet;
+  intf: IAsrStreamer;
+  s: IAsrStream;
+  opt: TAsrStreamOptions;
+  aopt: TAsrOptions;
+  res: TAsrResult;
+  samples, audio, up, down: TSingleDynArray;
+  cases: PDocVariantData;
+  spoken: RawUtf8;
+  rate, channels: integer;
+  one, two, three, four: TStreamOutcome;
+  u: TAsrStreamUpdate;
+  seed: cardinal;
+  nan: cardinal;
+  i, k: PtrInt;
+  clip: RawUtf8;
+  peak: single;
+  ok: boolean;
+  ev: TAsrStreamEvent;
+  timer: TPrecisionTimer;
+  stream: TNativeAsrParakeetStream;
+  fe: TInferMelFrontEnd;
+  mel: TInferMelConfig;
+  feat, rows: TSingleDynArray;
+  frames, valid: PtrInt;
+
+  // true when OpenStream refuses opt with EAsrError
+  function OpenRefused(aRate: integer): boolean;
+  begin
+    result := false;
+    try
+      intf.OpenStream(aRate, opt);
+    except
+      on EAsrError do
+        result := true;
+    end;
+  end;
+
+  // true when Feed raises EAsrError
+  function FeedRefused(const aStream: IAsrStream; aSamples: PSingleArray;
+    aCount: PtrInt): boolean;
+  begin
+    result := false;
+    try
+      aStream.Feed(aSamples, aCount);
+    except
+      on EAsrError do
+        result := true;
+    end;
+  end;
+
+  // the stretches follow each other from 0 to the end of the audio
+  function Chained(const aOut: TStreamOutcome; aSeconds: double): boolean;
+  var
+    k: PtrInt;
+  begin
+    result := (aOut.Count > 0) and (aOut.Pieces[0].StartSeconds = 0) and
+      (aOut.Pieces[aOut.Count - 1].EndSeconds = aSeconds) and
+      (aOut.Finished = aOut.Count);
+    for k := 1 to aOut.Count - 1 do
+      if aOut.Pieces[k].StartSeconds <> aOut.Pieces[k - 1].EndSeconds then
+        result := false;
+  end;
+
+begin
+  dir := ModelFolder('Parakeet stream');
+  if dir = '' then
+    exit;
+  asr := TNativeAsrParakeet.Create(dir);
+  intf := asr; // reference counted from here
+  seed := 4242;
+  // the options refused
+  AsrStreamOptionsInit(opt);
+  Check(OpenRefused(0) and OpenRefused(-8000), 'rates refused');
+  opt.HopSeconds := 0.039; // 624 samples: less than half a row
+  Check(OpenRefused(16000), 'hop of no row');
+  opt.HopSeconds := 0.04; // 640 samples: half a row, rounded up
+  Check(not OpenRefused(16000), 'hop of half a row');
+  AsrStreamOptionsInit(opt);
+  opt.LeftSeconds := NanDouble;
+  Check(OpenRefused(16000), 'left NaN');
+  AsrStreamOptionsInit(opt);
+  opt.RightSeconds := -1;
+  Check(OpenRefused(16000), 'right -1');
+  AsrStreamOptionsInit(opt);
+  opt.Options.MaxNewTokens := -1;
+  Check(OpenRefused(16000), '-1 tokens');
+  AsrStreamOptionsInit(opt);
+  opt.MaxBacklogSeconds := 2.07; // hop 6 + right 19 + 1 rows = 2.08 s
+  Check(OpenRefused(16000), 'backlog too short');
+  opt.MaxBacklogSeconds := 2.09;
+  Check(not OpenRefused(16000), 'shortest backlog');
+  opt.MaxBacklogSeconds := 2.082; // at 8 kHz the resampler's delay is 4.5 ms
+  Check(not OpenRefused(16000) and OpenRefused(8000),
+    'the delay of the resampler in the floor');
+  opt.MaxBacklogSeconds := 3601;
+  Check(OpenRefused(16000), 'backlog of more than an hour');
+  AsrStreamOptionsInit(opt);
+  Check(OpenRefused(16000 * 65), 'a ratio the resampler refuses');
+  // Feed: the input refused, the backlog
+  AsrStreamOptionsInit(opt);
+  opt.MaxBacklogSeconds := 3;
+  s := intf.OpenStream(16000, opt);
+  SetLength(samples, 16000 * 4);
+  Check(FeedRefused(s, nil, 5) and FeedRefused(s, pointer(samples), -1),
+    'samples refused');
+  Check(FeedRefused(s, pointer(samples), 16000 * 3 + 1), 'a packet longer than ' +
+    'the backlog');
+  nan := $7fc00000;
+  samples[7] := PSingle(@nan)^;
+  Check(FeedRefused(s, pointer(samples), 10), 'NaN refused');
+  samples[7] := 0;
+  // taken while the backlog is below 3 s (the second packet passes it), then
+  // refused until Process commits
+  Check(s.Feed(pointer(samples), 32000) and s.Feed(pointer(samples), 16001) and
+    not s.Feed(pointer(samples), 1), 'the backlog reached');
+  s.Finish;
+  s.Finish; // a second Finish does nothing
+  Check(FeedRefused(s, pointer(samples), 10), 'Feed after Finish');
+  s := nil;
+  // no audio: aseFinished alone; silence: one stretch without text
+  s := intf.OpenStream(16000, opt);
+  s.Finish;
+  Check((s.Process(u) = aseFinished) and (u.StretchId = 0) and
+    (s.Process(u) = aseNone), 'no audio');
+  s := nil;
+  StreamRun(intf, samples, 16000, opt, 1600, 1600, seed, one);
+  CheckUtf8((one.Count = 1) and (one.Committed = '') and Chained(one, 4) and
+    one.Pieces[0].Complete, 'silence: %', [one.Stretches]);
+  for i := 0 to 1 do
+  begin
+    if i = 0 then
+      clip := 'de_short'
+    else
+      clip := 'de_long';
+    InferWavLoad(ClipFolder + Utf8ToString(clip) + '.wav', samples, rate,
+      channels);
+    InferResample(pointer(samples), length(samples), rate, 16000, audio);
+    // stream against offline: the window covers the clip, no commit before
+    // the end - the text of Transcribe in one piece
+    AsrOptionsInit(aopt);
+    aopt.PieceSeconds := 300;
+    asr.Transcribe(pointer(audio), length(audio), 16000, aopt, res);
+    AsrStreamOptionsInit(opt);
+    opt.LeftSeconds := 300;
+    opt.RightSeconds := 300;
+    opt.MaxBacklogSeconds := 700;
+    // the stream's last window is the whole clip: the rows of the offline
+    // features, bit for bit (the text alone would hide a small difference)
+    stream := TNativeAsrParakeetStream.Create(asr, 16000, 6, 3750, 3750, opt);
+    s := stream;
+    StreamRunOn(s, audio, 1600, 0, seed, one);
+    InferMelConfigParakeet(mel);
+    fe := TInferMelFrontEnd.Create(mel);
+    try
+      fe.Compute(pointer(audio), length(audio), feat, frames, valid);
+    finally
+      fe.Free;
+    end;
+    asr.Encoder.Encode(pointer(feat), frames, valid, rows);
+    CheckUtf8((TStreamAccess(stream).fRowsFirst = 0) and
+      (length(TStreamAccess(stream).fRows) = length(rows)) and
+      CompareMem(pointer(TStreamAccess(stream).fRows), pointer(rows),
+        length(rows) * SizeOf(single)), '% rows of the last window', [clip]);
+    s := nil;
+    CheckUtf8((one.Count = 1) and (one.Committed = res.Text) and
+      (one.Pieces[0].Text = res.Text) and (one.Pieces[0].Tokens = res.Tokens) and
+      one.Pieces[0].Complete and Chained(one, length(audio) / 16000),
+      '% stream against offline: "%" <> "%"', [clip, one.Committed, res.Text]);
+    // the same at 48 kHz: the resampler of the stream gives the samples of
+    // InferResample, the level rules leave them (their peak at most 1)
+    InferResample(pointer(audio), length(audio), 16000, 48000, up);
+    InferResample(pointer(up), length(up), 48000, 16000, down);
+    peak := 0;
+    for k := 0 to high(down) do
+      if Abs(down[k]) > peak then
+        peak := Abs(down[k]);
+    if CheckUtf8(peak <= 1, '% at 48 kHz: peak %', [clip, peak]) then
+    begin
+      asr.Transcribe(pointer(up), length(up), 48000, aopt, res);
+      StreamRun(intf, up, 48000, opt, 4801, 0, seed, two);
+      CheckUtf8((two.Count = 1) and (two.Committed = res.Text),
+        '% at 48 kHz: "%" <> "%"', [clip, two.Committed, res.Text]);
+    end;
+  end;
+  // de_long with the defaults: the same committed text, stretches and events
+  // whatever the packets and the rhythm of Process
+  AsrStreamOptionsInit(opt);
+  timer.Start;
+  StreamRun(intf, audio, 16000, opt, 1600, 1, seed, one); // after each packet
+  AddConsole(FormatString('Parakeet stream de_long, defaults, Process after ' +
+    'each packet: % for % s of audio, % updates, % stretches', [timer.Stop,
+    length(audio) / 16000, one.Updates, one.Count]));
+  StreamRun(intf, audio, 16000, opt, 640, 1, seed, two);
+  // the same events as long as every Process meets at most one update: up to
+  // the first stretch end (the next stretch may start with a backlog)
+  CheckUtf8(((one.Count > 1) or (one.Events = two.Events)) and
+    (one.Committed = two.Committed) and (one.Stretches = two.Stretches),
+    'packets of 1600 and 640, Process after each: %', [two.Stretches]);
+  if one.Count > 1 then
+    AddConsole('Parakeet stream de_long: stretches ended early, the events ' +
+      'were not compared');
+  StreamRun(intf, audio, 16000, opt, 0, 16000, seed, three); // random, 1 s
+  opt.MaxBacklogSeconds := 3600;
+  StreamRun(intf, audio, 16000, opt, 0, 0, seed, four); // only at the end
+  CheckUtf8((one.Committed = three.Committed) and
+    (one.Stretches = three.Stretches) and (one.Committed = four.Committed) and
+    (one.Stretches = four.Stretches) and Chained(one, length(audio) / 16000),
+    'random packets: % / %', [three.Stretches, four.Stretches]);
+  ok := (one.Committed = AsrJoin(one.Pieces, '')) and (one.Committed <> '') and
+    (one.MaxBacklog <= 10) and (one.Refused = 0);
+  CheckUtf8(ok, 'the stretches joined: "%" (backlog % s, % refused)',
+    [one.Committed, one.MaxBacklog, one.Refused]);
+  // tentative text shown; the first word of the last one committed after it
+  i := PosEx(' ', TrimU(one.LastTentative) + ' ');
+  CheckUtf8((one.Tentatives > 0) and (one.LastTentative <> '') and
+    (PosEx(' ' + copy(TrimU(one.LastTentative), 1, i - 1),
+      ' ' + copy(one.Committed, one.LastTentativeAt + 1, MaxInt)) > 0),
+    '% tentative texts, the last "%"', [one.Tentatives, one.LastTentative]);
+  // progress at the backlog's floor and with packets almost as long as the
+  // backlog: Process only when Feed refuses - the same text
+  AsrStreamOptionsInit(opt);
+  opt.MaxBacklogSeconds := 2.09;
+  StreamRun(intf, audio, 16000, opt, 1600, 0, seed, two);
+  opt.MaxBacklogSeconds := 10;
+  StreamRun(intf, audio, 16000, opt, 6 * 16000, 0, seed, three);
+  CheckUtf8((two.Committed = one.Committed) and (two.Refused > 0) and
+    (three.Committed = one.Committed) and (three.Refused > 0),
+    'at the backlog: % and % refusals', [two.Refused, three.Refused]);
+  // the floor in samples, no double rounding: hop 1 + right 1 + 1 rows
+  AsrStreamOptionsInit(opt);
+  opt.HopSeconds := 0.08;
+  opt.RightSeconds := 0.08;
+  opt.MaxBacklogSeconds := 0.2399;
+  Check(OpenRefused(16000), 'below the floor of 0.24 s');
+  opt.MaxBacklogSeconds := 0.24;
+  Check(not OpenRefused(16000), 'the floor of 0.24 s');
+  // a stretch waiting for its cut: no checkpoint run made one (Right of 0 to
+  // 3 rows, 1 to 4 tokens a stretch, de_long), so the search's end is set by
+  // hand before the update at row 18: ended (a stopped search does nothing),
+  // its last row 25 - the cut at 26, past e; then NextRow at the cut, as a
+  // duration jump leaves it. While waiting CommitEnd = min(NextRow, e) moves
+  // on with e (24 at the update at 24), at 30 the stretch ends at 26 and the
+  // next one goes on to the end of the audio
+  AsrStreamOptionsInit(opt);
+  stream := TNativeAsrParakeetStream.Create(asr, 16000, 6, 50, 1, opt);
+  s := stream;
+  Finalize(four);
+  FillCharFast(four, SizeOf(four), 0);
+  four.Finished := -1;
+  i := 0;
+  k := 0; // 0 before the end set, 1 waiting, 2 the update at 24 seen, 3 cut
+  ok := true;
+  while four.Finished < 0 do
+  begin
+    if i < length(audio) then
+    begin
+      if not s.Feed(@audio[i], MinPtrInt(1600, length(audio) - i)) then
+        ok := false; // Process after each packet: never behind
+      inc(i, 1600);
+      if i >= length(audio) then
+        s.Finish;
+    end;
+    if (k = 0) and (TStreamAccess(stream).fNextHop = 18) and
+       (TStreamAccess(stream).fState.NextRow < 17) then
+    begin
+      TStreamAccess(stream).fState.Stop := pstEnd;
+      TStreamAccess(stream).fState.LastRow := 25;
+    end;
+    repeat
+      ev := s.Process(u);
+      if ev <> aseNone then
+        StreamRecord(u, four);
+      if (k = 0) and (TStreamAccess(stream).fStop = pssWaiting) then
+      begin
+        if (TStreamAccess(stream).fCut <> 26) or (ev <> aseUpdate) or
+           (u.CommittedSeconds > 18 * 0.08 + 1e-9) then
+          ok := false;
+        TStreamAccess(stream).fState.NextRow := 26;
+        k := 1;
+      end
+      else if (k = 1) and (ev = aseUpdate) then
+      begin
+        if (TStreamAccess(stream).fStop <> pssWaiting) or
+           (Abs(u.CommittedSeconds - 24 * 0.08) > 1e-9) or
+           (u.BacklogSeconds > i / 16000 - 24 * 0.08 + 1e-9) then
+          ok := false;
+        k := 2;
+      end
+      else if (k = 2) and (ev = aseStretchEnd) then
+      begin
+        if (four.Count <> 1) or
+           (Abs(four.Pieces[0].EndSeconds - 26 * 0.08) > 1e-9) or
+           (Abs(u.CommittedSeconds - 26 * 0.08) > 1e-9) then
+          ok := false;
+        k := 3;
+      end;
+    until ev in [aseNone, aseFinished];
+  end;
+  s := nil;
+  CheckUtf8(ok and (k = 3) and Chained(four, length(audio) / 16000) and
+    (four.Committed = AsrJoin(four.Pieces, '')) and (four.Count >= 2),
+    'a stretch waiting for its cut: step %, %', [k, four.Stretches]);
+  spoken := '';
+  if KnownCases(cases) then
+    for i := 0 to cases^.Count - 1 do
+      if _Safe(cases^.Values[i])^.U['name'] = 'de_long' then
+        spoken := _Safe(cases^.Values[i])^.U['spoken'];
+  AddConsole(FormatString('Parakeet stream de_long: % (word errors against ' +
+    'the spoken text: %)', [one.Committed, WordErrors(one.Committed, spoken)]));
+  // the token limit ends stretches: each of at most 3 tokens, the next one
+  // goes on from its CutFloor, the text still joined
+  AsrStreamOptionsInit(opt);
+  opt.Options.MaxNewTokens := 3;
+  StreamRun(intf, audio, 16000, opt, 1600, 1600, seed, one);
+  // the same stretches whatever the packets and the rhythm of Process: the
+  // next stretch takes the audio heard after its cut
+  StreamRun(intf, audio, 16000, opt, 0, 16000, seed, two);
+  opt.MaxBacklogSeconds := 3600;
+  StreamRun(intf, audio, 16000, opt, 0, 0, seed, three);
+  CheckUtf8((two.Stretches = one.Stretches) and (two.Committed = one.Committed) and
+    (three.Stretches = one.Stretches) and (three.Committed = one.Committed),
+    'stretch ends in other rhythms: % / %', [two.Stretches, three.Stretches]);
+  ok := (one.Count > 3) and Chained(one, length(audio) / 16000) and
+    (one.Committed = AsrJoin(one.Pieces, ''));
+  k := 0;
+  for i := 0 to one.Count - 1 do
+  begin
+    if one.Pieces[i].Tokens > 3 then
+      ok := false;
+    if not one.Pieces[i].Complete then
+      inc(k);
+  end;
+  CheckUtf8(ok and (k > 0), 'three tokens per stretch: %', [one.Stretches]);
 end;
 
 

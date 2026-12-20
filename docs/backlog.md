@@ -108,7 +108,18 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   ("4 neunundachtz9,90" statt "489,90", vermutlich an Commit-Grenzen, noch nicht belegt);
   Qualitätsgrenze bei den Startwerten noch nicht gezeigt (`de_long` 4 Wortfehler gegen 0
   offline, meist Zahlschreibweise).
-  Nächster Schritt: L2 (Audio rein, Fenster, Commit/vorläufig, Text raus, `IAsrStream`).
+  L2 erledigt (2026-12-18): der Strom hinter `IAsrStream`/`IAsrStreamer`
+  (`TNativeAsrParakeet.OpenStream`), Resampler mit Zustand, laufende Pegelregel,
+  Log-Mel im Strom (bitgleich zu offline), Fenster, Commit/vorläufig, Text raus, Demo
+  `demos/asr/dictate`; geprüft gegen offline (Text, Tokens, Encoder-Zeilen bitgleich),
+  Determinismus über Paketgrößen und Process-Rhythmus, Token-Grenze; der committete Text
+  auf `de_dictation` gleich der L0b-Simulation, Zeichen für Zeichen (mit
+  `--max-tokens 2000`). M5 Pro: 0,76 s
+  Rechenzeit je Audiosekunde, Commit-Verzögerung je Update im Mittel 1,84 s, max 1,92 s.
+  Bis L3 endet eine Strecke nur an einem Endtoken, am Zeilenbudget oder am Tokenlimit: mit
+  `MaxNewTokens` 512 endet die erste auf `de_dictation` nach 99,7 s mitten im Wort
+  ("Euro net").
+  Nächster Schritt: L3 (Pausenregel, längste Strecke, Leerlauf, begrenzter Speicher).
   Nutzerentscheidungen (2026-12-16): Ziele ~1 s / ~2,5 s bestätigt; Gerät oder Server je
   nach Einsatz; erst 1-2 gleichzeitige Diktate; L6 ja, nach Messungen; neue Testaufnahme
   ja (aufgenommen 2026-12-17). GPU-Encoder (A5 Schritt 2) wird voraussichtlich mit L4 nötig;
