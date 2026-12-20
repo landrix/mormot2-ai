@@ -160,6 +160,9 @@ type
     /// a live transcription of mono audio at aSampleRate (IAsrStreamer)
     // - our rules for the options: Hop, Left and Right rounded to rows of 80
     // ms (the nearest sample first, then halves up), each at least one row;
+    // PauseSeconds and MinSpeechSeconds to frames of 10 ms, at least one;
+    // PreRollSeconds to samples; MaxStretchSeconds to rows, longer than
+    // Right;
     // MaxBacklogSeconds (rounded to the nearest input sample) at least Hop +
     // Right plus one row and the resampler's delay
     // (TInferResampler.DelaySeconds); all finite and at most an hour;
@@ -183,26 +186,39 @@ type
     pssOpen, pssWaiting, pssEnded);
 
   /// a live transcription by TNativeAsrParakeet (IAsrStream) - our rules of
-  // docs/native-asr-live.md, slice L2
+  // docs/native-asr-live.md, slices L2 and L3
   // - audio in: TInferResampler to 16 kHz, then the running peak rule
-  // (InferAudioLimitPeakRunning); features: TInferMelStream per stretch
+  // (InferAudioLimitPeakRunning); every 10-ms frame judged by TAsrQuiet;
+  // features: TInferMelStream per stretch
+  // - idle: no stretch open; one opens at the frame that completes
+  // MinSpeechSeconds of frames that are not quiet, at the row boundary at or
+  // before PreRollSeconds ahead of the first of them (not before the stream
+  // start or the end of the last stretch)
   // - every Hop rows of a stretch an update: the window of rows
   // [CommitEnd - Left, e) normalised by its own statistics and encoded; the
   // search committed up to e - Right (TParakeetGreedy.Resume), a copy of it
   // searched on to e for the tentative text
-  // - a committed search that ends (the end token, the per-row budget, the
-  // token limit) ends the stretch at its CutFloor, once e reaches it; the
-  // next stretch starts there with its own frames and a new search; Finish
-  // ends the last stretch at the end of the audio after a final search with
-  // the length bound of an offline pass
-  // - the pause and longest-stretch rules (L3) are not part of it: without
-  // such an end the session is one stretch, and its memory grows with it
+  // - a stretch ends: when its committed search ends (the end token, the
+  // per-row budget, the token limit) at its CutFloor, the next one opening
+  // there; after PauseSeconds of quiet frames at the row boundary nearest the
+  // middle of the pause (at least CutFloor), the stream turning idle; at the
+  // first update at MaxStretchSeconds or more at the quietest row boundary
+  // of [CutFloor, e - 1] (at least CutFloor), the next one opening there; a
+  // cut past e waits for the update that reaches it; the cuts of the pause
+  // and longest-stretch rules commit the rest by a final search over the
+  // frames of the stretch's own audio, as offline; Finish ends the open
+  // stretch at the end of the audio
+  // - memory: the audio of the open stretch (bounded by MaxStretchSeconds,
+  // a search end or a pause), in idle the audio a stretch could still start in
   TNativeAsrParakeetStream = class(TInterfacedObject, IAsrStream)
   protected
     fOwner: TNativeAsrParakeet;
     fOwnerRef: IAsrTranscriber;  // the model lives as long as the stream
     fRate: integer;
     fHop, fLeft, fRight: PtrInt; // rows
+    fMaxStretch: PtrInt;         // rows
+    fPauseFrames, fSpeechFrames: PtrInt; // 10-ms frames
+    fPreRoll: Int64;             // samples at 16 kHz
     fMaxBacklog: Int64;          // in input samples
     fLanguage: RawUtf8;
     fNoSpaces: boolean;
@@ -220,6 +236,19 @@ type
     fAudio: TSingleDynArray;
     fAudioFirst, fHeard: Int64;
     fCommitted: Int64;           // the end of the committed audio, in samples
+    // the 10-ms frames of the audio heard: fEnergy[0] and fQuietFrame[0] are
+    // frame fAudioFirst div ASR_QUIET_FRAME of the session
+    fQuiet: TAsrQuiet;
+    fEnergy: TDoubleDynArray;
+    fQuietFrame: TBooleanDynArray;
+    fFrames: Int64;              // the frames judged
+    // idle: no stretch open; the frame the idle rule looks at next, the
+    // frames that are not quiet before it in a row, the end of the last
+    // stretch (a session row)
+    fIdle: boolean;
+    fScan: Int64;
+    fRun: PtrInt;
+    fLastEnd: Int64;
     // the open stretch: its first row in the session, its frames, its search
     fStart: Int64;
     fMel: TInferMelStream;
@@ -233,7 +262,11 @@ type
     fText: RawUtf8;              // the stretch's committed text handed out
     fNextHop: PtrInt;            // e of the next update (stretch rows)
     fCommitEnd: PtrInt;          // stretch rows
+    fPauseScan: Int64;           // the next frame the pause rule looks at
+    fQuietRun: PtrInt;           // quiet frames before it in a row
     fCut: PtrInt;                // pssWaiting: where the stretch ends
+    fCutFinal, fCutIdle: boolean; // pssWaiting: a final search at the cut,
+                                 // the stream idle after it (a pause)
     fStop: TParakeetStretchStop;
     fComplete: boolean;
     fStretchId: integer;
@@ -243,18 +276,28 @@ type
     fRows: TSingleDynArray;
     fRowsEnd, fRowsFirst, fRowsCount: PtrInt;
     procedure TakeInput;
+    function FrameQuiet(aFrame: Int64): boolean;
+    function ScanIdle: boolean;
+    function ScanPause(aEnd: PtrInt): PtrInt;
+    function Quietest(aFirst, aLast: PtrInt): PtrInt;
     procedure OpenStretch(aStart: Int64);
-    function Encode(aEnd: PtrInt; aFinal: boolean): boolean;
+    procedure GoIdle(aEnd: Int64);
+    function Encode(aMel: TInferMelStream; aEnd: PtrInt; aFinal: boolean): boolean;
     procedure AppendIds;
     procedure Commit(var aDelta: RawUtf8);
     function Update(aEnd: PtrInt; var aUpdate: TAsrStreamUpdate): boolean;
+    procedure Cut(aCut: PtrInt; aFinal, aIdle: boolean;
+      var aUpdate: TAsrStreamUpdate);
     procedure Tentative(var aUpdate: TAsrStreamUpdate);
     procedure EndStretch(aEndSample: Int64; var aUpdate: TAsrStreamUpdate);
+    procedure FinalSearch(aMel: TInferMelStream; var aUpdate: TAsrStreamUpdate);
     procedure Final(var aUpdate: TAsrStreamUpdate);
     procedure Trim;
     procedure Positions(var aUpdate: TAsrStreamUpdate);
   public
     /// called by TNativeAsrParakeet.OpenStream, the options checked there
+    // (Hop, Left and Right in rows as rounded there; the other lengths are
+    // rounded here, as OpenStream checks them)
     constructor Create(aOwner: TNativeAsrParakeet; aSampleRate: integer;
       aHop, aLeft, aRight: PtrInt; const aOptions: TAsrStreamOptions); reintroduce;
     destructor Destroy; override;
@@ -274,6 +317,14 @@ const
   // them): 8 frames of 160 samples, 80 ms
   STREAM_ROW_FRAMES = 8;
   STREAM_ROW_SAMPLES = 1280;
+
+// seconds to units of aUnit samples at 16 kHz: the nearest sample, then
+// halves up (in integers, so that 8.04 s gives 101 rows whatever the double
+// rounding)
+function StreamUnits(aSeconds: double; aUnit: PtrInt): Int64;
+begin
+  result := (Round(aSeconds * ASR_RATE) + aUnit div 2) div aUnit;
+end;
 
 
 // the checks and the input rules shared by both transcribers: aAudio the
@@ -660,18 +711,17 @@ var
   backlog, floor: Int64;
   rs: TInferResampler;
 
-  // seconds to rows of 80 ms: the nearest sample, then halves up (in
-  // integers, so that 8.04 s gives 101 rows whatever the double rounding)
-  function Rows(aSeconds: double; const aName: RawUtf8): PtrInt;
+  // seconds to units of aUnit samples (StreamUnits), at least aLeast of them
+  function Units(aSeconds: double; aUnit, aLeast: PtrInt;
+    const aName: RawUtf8): PtrInt;
   begin
     if not AsrFinite(aSeconds) then // not formatted: no float load of a NaN
       EAsrError.RaiseUtf8('%.OpenStream: % not finite', [self, aName]);
     if (aSeconds < 0) or (aSeconds > 3600) then
       EAsrError.RaiseUtf8('%.OpenStream: % of % s', [self, aName, aSeconds]);
-    result := (Round(aSeconds * ASR_RATE) + STREAM_ROW_SAMPLES div 2) div
-      STREAM_ROW_SAMPLES;
-    if result < 1 then
-      EAsrError.RaiseUtf8('%.OpenStream: % of % s is less than a row',
+    result := StreamUnits(aSeconds, aUnit);
+    if result < aLeast then
+      EAsrError.RaiseUtf8('%.OpenStream: % of % s is too short',
         [self, aName, aSeconds]);
   end;
 
@@ -684,9 +734,16 @@ begin
      (fEncoder.RowCount(STREAM_ROW_FRAMES + 1) <> 2) or
      (fFrontEnd.Config.Hop * STREAM_ROW_FRAMES <> STREAM_ROW_SAMPLES) then
     EAsrError.RaiseUtf8('%.OpenStream: rows of another length', [self]);
-  hop := Rows(aOptions.HopSeconds, 'hop');
-  left := Rows(aOptions.LeftSeconds, 'left context');
-  right := Rows(aOptions.RightSeconds, 'right context');
+  hop := Units(aOptions.HopSeconds, STREAM_ROW_SAMPLES, 1, 'hop');
+  left := Units(aOptions.LeftSeconds, STREAM_ROW_SAMPLES, 1, 'left context');
+  right := Units(aOptions.RightSeconds, STREAM_ROW_SAMPLES, 1, 'right context');
+  // the stretch rules: a pause and the sound that opens a stretch of a frame
+  // or more, the pre-roll of any length, the longest stretch past Right
+  Units(aOptions.PauseSeconds, ASR_QUIET_FRAME, 1, 'pause');
+  Units(aOptions.MinSpeechSeconds, ASR_QUIET_FRAME, 1, 'speech');
+  Units(aOptions.PreRollSeconds, 1, 0, 'pre-roll');
+  Units(aOptions.MaxStretchSeconds, STREAM_ROW_SAMPLES, right + 1,
+    'longest stretch'); // longer than Right
   if not AsrFinite(aOptions.MaxBacklogSeconds) then
     EAsrError.RaiseUtf8('%.OpenStream: backlog not finite', [self]);
   delay := 0; // Delphi does not see that the except branch always raises
@@ -749,10 +806,15 @@ begin
   fHop := aHop;
   fLeft := aLeft;
   fRight := aRight;
+  fMaxStretch := StreamUnits(aOptions.MaxStretchSeconds, STREAM_ROW_SAMPLES);
+  fPauseFrames := StreamUnits(aOptions.PauseSeconds, ASR_QUIET_FRAME);
+  fSpeechFrames := StreamUnits(aOptions.MinSpeechSeconds, ASR_QUIET_FRAME);
+  fPreRoll := Round(aOptions.PreRollSeconds * ASR_RATE);
   fMaxBacklog := Round(aOptions.MaxBacklogSeconds * aSampleRate);
   fLanguage := aOptions.Options.Language;
   fNoSpaces := AsrNoSpaces(fLanguage);
   fResampler := TInferResampler.Create(aSampleRate, ASR_RATE);
+  fQuiet := TAsrQuiet.Create;
   fSearch := TParakeetSearch.Create(aOwner.fDecoder);
   // the stream's rules: the per-row budget, and the tokens that give text
   // counted per stretch as TextIds counts them offline
@@ -766,13 +828,16 @@ begin
   if maxNew = 0 then
     maxNew := ASR_MAX_NEW_TOKENS;
   fRules.MaxNewTokens := maxNew;
-  OpenStretch(0);
+  // the stream starts idle
+  fIdle := true;
+  fStop := pssEnded;
 end;
 
 destructor TNativeAsrParakeetStream.Destroy;
 begin
   fMel.Free;
   fSearch.Free;
+  fQuiet.Free;
   fResampler.Free;
   fLock.Done;
   inherited Destroy;
@@ -837,8 +902,9 @@ end;
 procedure TNativeAsrParakeetStream.TakeInput;
 var
   input, output: TSingleDynArray;
-  n, count, first: PtrInt;
+  n, count, first, f: PtrInt;
   finishing: boolean;
+  e: double;
 begin
   fLock.Lock;
   try
@@ -868,8 +934,122 @@ begin
     SetLength(fAudio, NextGrow(first + count));
   MoveFast(output[0], fAudio[first], count * SizeOf(single));
   inc(fHeard, count);
+  // every whole frame judged once, in order (the partial last one of the
+  // audio is not)
+  while (fFrames + 1) * ASR_QUIET_FRAME <= fHeard do
+  begin
+    f := fFrames - fAudioFirst div ASR_QUIET_FRAME;
+    if f >= length(fEnergy) then
+    begin
+      SetLength(fEnergy, NextGrow(f + 1));
+      SetLength(fQuietFrame, length(fEnergy));
+    end;
+    e := AsrFrameEnergy(@fAudio[fFrames * ASR_QUIET_FRAME - fAudioFirst],
+      ASR_QUIET_FRAME);
+    fEnergy[f] := e;
+    fQuietFrame[f] := fQuiet.Quiet(e);
+    inc(fFrames);
+  end;
   // the open stretch hears every new sample (it starts at or before them)
-  fMel.Feed(pointer(output), count);
+  if not fIdle then
+    fMel.Feed(pointer(output), count);
+end;
+
+function TNativeAsrParakeetStream.FrameQuiet(aFrame: Int64): boolean;
+begin
+  result := fQuietFrame[aFrame - fAudioFirst div ASR_QUIET_FRAME];
+end;
+
+// the idle rule over the frames judged: true when a stretch opened
+function TNativeAsrParakeetStream.ScanIdle: boolean;
+var
+  f, first, row: Int64;
+begin
+  result := false;
+  while fScan < fFrames do
+  begin
+    f := fScan;
+    inc(fScan);
+    if FrameQuiet(f) then
+      fRun := 0
+    else
+    begin
+      inc(fRun);
+      if fRun >= fSpeechFrames then
+      begin
+        // the row boundary at or before PreRoll ahead of the first of them
+        first := (f - fRun + 1) * ASR_QUIET_FRAME - fPreRoll;
+        if first < 0 then
+          row := 0
+        else
+          row := first div STREAM_ROW_SAMPLES;
+        if row < fLastEnd then
+          row := fLastEnd;
+        first := f - fRun + 1; // the first frame of the sound
+        fRun := 0;
+        fIdle := false;
+        OpenStretch(row);
+        // a pause is looked for after the sound starts, not in the pre-roll
+        fPauseScan := first;
+        result := true;
+        exit;
+      end;
+    end;
+  end;
+end;
+
+// the pause rule over the frames of the stretch before row aEnd: the row
+// (of the stretch) nearest the middle of the first pause, -1 for none
+function TNativeAsrParakeetStream.ScanPause(aEnd: PtrInt): PtrInt;
+var
+  limit, f, twice: Int64;
+begin
+  result := -1;
+  limit := (fStart + aEnd) * STREAM_ROW_FRAMES;
+  if limit > fFrames then
+    limit := fFrames; // cannot happen: an update has heard its rows
+  while fPauseScan < limit do
+  begin
+    f := fPauseScan;
+    inc(fPauseScan);
+    if not FrameQuiet(f) then
+      fQuietRun := 0
+    else
+    begin
+      inc(fQuietRun);
+      if fQuietRun >= fPauseFrames then
+      begin
+        // twice the middle sample of the pause, then the nearest row
+        // boundary (halves up)
+        twice := 2 * (f - fQuietRun + 1) * ASR_QUIET_FRAME +
+          Int64(fPauseFrames) * ASR_QUIET_FRAME;
+        result := (twice + STREAM_ROW_SAMPLES) div (2 * STREAM_ROW_SAMPLES) -
+          fStart;
+        exit;
+      end;
+    end;
+  end;
+end;
+
+// the quietest row boundary of [aFirst, aLast] of the stretch (aFirst >= 1):
+// the least energy of the four frames around it, of equal ones the latest
+function TNativeAsrParakeetStream.Quietest(aFirst, aLast: PtrInt): PtrInt;
+var
+  b, f: PtrInt;
+  sum, best: double;
+begin
+  result := aFirst;
+  best := 0;
+  for b := aFirst to aLast do
+  begin
+    f := (fStart + b) * STREAM_ROW_FRAMES - 2 - fAudioFirst div ASR_QUIET_FRAME;
+    sum := fEnergy[f] + fEnergy[f + 1] + fEnergy[f + 2] + fEnergy[f + 3];
+    if (b = aFirst) or (sum <= best) then
+    begin
+      result := b;
+      best := sum;
+    end;
+  end;
 end;
 
 procedure TNativeAsrParakeetStream.OpenStretch(aStart: Int64);
@@ -890,24 +1070,44 @@ begin
   fText := '';
   fNextHop := fHop;
   fCommitEnd := 0;
+  fPauseScan := aStart * STREAM_ROW_FRAMES;
+  fQuietRun := 0;
   fCut := 0;
+  fCutFinal := false;
+  fCutIdle := false;
   fStop := pssOpen;
   fComplete := true;
   fRows := nil;
   fRowsEnd := -1;
-  // the audio heard after the stretch start (the cut of the last stretch):
-  // its own frames, zeros before its start as offline
+  // the audio heard after the stretch start: its own frames, zeros before
+  // its start as offline
   from := aStart * STREAM_ROW_SAMPLES;
   if fHeard > from then
     fMel.Feed(@fAudio[from - fAudioFirst], fHeard - from);
-  fCommitted := from;
+  if from > fCommitted then
+    fCommitted := from;
   Trim; // the audio before the new stretch is not read again
 end;
 
-// the window [CommitEnd - Left, aEnd) encoded into fRows; aFinal: up to the
-// end of the finished stretch, with its padding frame - false when the
+// the stretch ended at session row aEnd by a pause: idle from there
+procedure TNativeAsrParakeetStream.GoIdle(aEnd: Int64);
+begin
+  FreeAndNil(fMel);
+  fIdle := true;
+  fStop := pssEnded;
+  fLastEnd := aEnd;
+  fScan := aEnd * STREAM_ROW_FRAMES;
+  fRun := 0;
+  fRows := nil;
+  fRowsEnd := -1;
+  Trim;
+end;
+
+// the window [CommitEnd - Left, aEnd) of aMel encoded into fRows; aFinal: up
+// to the end of the finished stretch, with its padding frame - false when the
 // window holds no valid frame
-function TNativeAsrParakeetStream.Encode(aEnd: PtrInt; aFinal: boolean): boolean;
+function TNativeAsrParakeetStream.Encode(aMel: TInferMelStream; aEnd: PtrInt;
+  aFinal: boolean): boolean;
 var
   ws, first, frames, valid: PtrInt;
   feat: TSingleDynArray;
@@ -919,8 +1119,8 @@ begin
   first := ws * STREAM_ROW_FRAMES;
   if aFinal then
   begin
-    frames := fMel.Frames - first;
-    valid := fMel.Valid - first;
+    frames := aMel.Frames - first;
+    valid := aMel.Valid - first;
   end
   else
   begin
@@ -929,12 +1129,14 @@ begin
   end;
   if valid <= 0 then
     exit;
-  InferNemoNormalize(fMel.Row(first), valid, frames,
+  InferNemoNormalize(aMel.Row(first), valid, frames,
     fOwner.fFrontEnd.Config.MelBins, feat);
   fOwner.fEncoder.Encode(pointer(feat), frames, valid, fRows);
   fRowsFirst := ws;
   fRowsCount := fOwner.fEncoder.RowCount(valid);
   fRowsEnd := aEnd;
+  if aFinal then
+    fRowsEnd := -1; // not the window of an update
   result := true;
 end;
 
@@ -980,16 +1182,16 @@ end;
 function TNativeAsrParakeetStream.Update(aEnd: PtrInt;
   var aUpdate: TAsrStreamUpdate): boolean;
 var
-  cut: PtrInt;
+  c, floor: PtrInt;
+  pause: boolean;
 begin
   result := false;
   if fStop = pssWaiting then
   begin
-    // the search ended and its cut lay past the heard rows: it falls now
+    // the cut lay past the heard rows: it falls now
     if aEnd >= fCut then
     begin
-      EndStretch((fStart + fCut) * STREAM_ROW_SAMPLES, aUpdate);
-      OpenStretch(fStart + fCut);
+      Cut(fCut, fCutFinal, fCutIdle, aUpdate);
       result := true;
     end
     else
@@ -1004,27 +1206,28 @@ begin
   if fState.NextRow < aEnd - fRight then
   begin
     // the committed search on to e - Right, pausing there
-    Encode(aEnd, false);
+    Encode(fMel, aEnd, false);
     fSearch.SetRows(pointer(fRows), fRowsFirst, fRowsCount);
     fSearch.Resume(fState, aEnd - fRight, false, fRules, fSteps);
     Commit(aUpdate.Committed);
     if fState.Stop in [pstEnd, pstBudget, pstTokens] then
     begin
-      // the stretch ends at CutFloor, once e reaches it
+      // the stretch ends at CutFloor, once e reaches it; the next opens there
       fComplete := fState.Stop = pstEnd;
-      cut := ParakeetCutFloor(fState);
+      c := ParakeetCutFloor(fState);
       fCommitEnd := fState.NextRow;
       if fCommitEnd > aEnd then
         fCommitEnd := aEnd;
-      if cut <= aEnd then
+      if c <= aEnd then
       begin
-        EndStretch((fStart + cut) * STREAM_ROW_SAMPLES, aUpdate);
-        OpenStretch(fStart + cut);
+        Cut(c, false, false, aUpdate);
         result := true;
       end
       else
       begin
-        fCut := cut;
+        fCut := c;
+        fCutFinal := false;
+        fCutIdle := false;
         fStop := pssWaiting;
       end;
       exit;
@@ -1034,7 +1237,66 @@ begin
   fCommitEnd := fState.NextRow;
   if fCommitEnd > aEnd then
     fCommitEnd := aEnd;
+  // the pause rule, else the longest-stretch rule: a cut at CutFloor or later
+  c := ScanPause(aEnd);
+  pause := c >= 0;
+  if pause or (aEnd >= fMaxStretch) then
+  begin
+    floor := ParakeetCutFloor(fState);
+    if not pause then
+      if floor <= aEnd - 1 then
+        c := Quietest(floor, aEnd - 1)
+      else
+        c := floor;
+    if c < floor then
+      c := floor;
+    if c <= aEnd then
+    begin
+      Cut(c, true, pause, aUpdate);
+      result := true;
+      exit;
+    end;
+    fCut := c;
+    fCutFinal := true;
+    fCutIdle := pause;
+    fStop := pssWaiting;
+  end;
   Trim;
+end;
+
+// the open stretch ends at its row aCut: aFinal - the final search over the
+// frames of its own audio first, as offline; then idle (aIdle) or the next
+// stretch at once
+procedure TNativeAsrParakeetStream.Cut(aCut: PtrInt; aFinal, aIdle: boolean;
+  var aUpdate: TAsrStreamUpdate);
+var
+  mel: TInferMelStream;
+  endRow, n: Int64;
+begin
+  endRow := fStart + aCut;
+  if aFinal then
+  begin
+    mel := TInferMelStream.Create(fOwner.fFrontEnd);
+    try
+      n := endRow * STREAM_ROW_SAMPLES;
+      if n > fHeard then
+        n := fHeard; // cannot happen: the cut is at most e
+      n := n - fStart * STREAM_ROW_SAMPLES;
+      if n > 0 then
+      begin
+        mel.Feed(@fAudio[fStart * STREAM_ROW_SAMPLES - fAudioFirst], n);
+        mel.Finish;
+        FinalSearch(mel, aUpdate);
+      end;
+    finally
+      mel.Free;
+    end;
+  end;
+  EndStretch(endRow * STREAM_ROW_SAMPLES, aUpdate);
+  if aIdle then
+    GoIdle(endRow)
+  else
+    OpenStretch(endRow);
 end;
 
 // the tentative text after the update at fNextHop - fHop: a copy of the
@@ -1053,7 +1315,7 @@ begin
   e := fNextHop - fHop;
   if (fStop <> pssOpen) or (fState.NextRow >= e) then
     exit;
-  if (fRowsEnd <> e) and not Encode(e, false) then
+  if (fRowsEnd <> e) and not Encode(fMel, e, false) then
     exit;
   state := fState;
   steps.Count := 0;
@@ -1102,69 +1364,102 @@ begin
     fGaveText := true;
   inc(fStretchId);
   fStop := pssEnded;
-  fCommitted := aEndSample;
+  if aEndSample > fCommitted then
+    fCommitted := aEndSample;
 end;
 
-// the end of the audio: the final search over the rest of the open stretch,
-// with the bound of an offline pass over its frames, then its end
-procedure TNativeAsrParakeetStream.Final(var aUpdate: TAsrStreamUpdate);
+// the final search over the rest of the open stretch on aMel (finished: the
+// frames of the stretch's audio as offline), with the bound of an offline
+// pass over its frames - nothing when the stretch's search already ended
+procedure TNativeAsrParakeetStream.FinalSearch(aMel: TInferMelStream;
+  var aUpdate: TAsrStreamUpdate);
 var
   rules: TParakeetRules;
   stop: PtrInt;
 begin
-  if fMel.Received = 0 then
-    exit; // no audio in the stretch: no stretch end
+  if (aMel.Valid <= 0) or not (fState.Stop in [pstNone, pstPaused]) or
+     not Encode(aMel, 0, true) then
+    exit;
+  rules := fRules;
+  rules.RowBudget := 0;
+  rules.MaxLength := fOwner.fDecoder.Config.MaxSymbols *
+    fOwner.fEncoder.RowCount(aMel.Frames);
+  stop := fOwner.fEncoder.RowCount(aMel.Valid);
+  fSearch.SetRows(pointer(fRows), fRowsFirst, fRowsCount);
+  fSearch.Resume(fState, stop, true, rules, fSteps);
+  Commit(aUpdate.Committed);
+  // as offline: the length bound or the token limit before the end
+  if fState.Stop in [pstBudget, pstTokens] then
+    fComplete := false;
+end;
+
+// the end of the audio: the open stretch (a waiting cut included) ends at
+// the end of the audio, after the final search over the rest of it
+procedure TNativeAsrParakeetStream.Final(var aUpdate: TAsrStreamUpdate);
+begin
+  if fIdle or (fMel.Received = 0) then
+    exit; // no stretch, or no audio in it: no stretch end
   fMel.Finish;
-  if (fStop = pssOpen) and (fMel.Valid > 0) and
-     (fState.Stop in [pstNone, pstPaused]) and Encode(0, true) then
-  begin
-    rules := fRules;
-    rules.RowBudget := 0;
-    rules.MaxLength := fOwner.fDecoder.Config.MaxSymbols *
-      fOwner.fEncoder.RowCount(fMel.Frames);
-    stop := fOwner.fEncoder.RowCount(fMel.Valid);
-    fSearch.SetRows(pointer(fRows), fRowsFirst, fRowsCount);
-    fSearch.Resume(fState, stop, true, rules, fSteps);
-    Commit(aUpdate.Committed);
-    // as offline: the length bound or the token limit before the end
-    if fState.Stop in [pstBudget, pstTokens] then
-      fComplete := false;
-  end;
+  FinalSearch(fMel, aUpdate);
   EndStretch(fHeard, aUpdate);
 end;
 
-// the audio and the frames no later update reads released
+// the audio, the frames and the features no later step reads released
 procedure TNativeAsrParakeetStream.Trim;
 var
   ws: PtrInt;
   keep: Int64;
-  drop: PtrInt;
+  drop, frames: PtrInt;
 begin
-  ws := fCommitEnd - fLeft;
-  if ws < 0 then
-    ws := 0;
-  fMel.Drop(ws * STREAM_ROW_FRAMES);
-  // a stretch ends at CutFloor >= NextRow >= CommitEnd: the next one reads
-  // its audio from there
-  keep := (fStart + fCommitEnd) * STREAM_ROW_SAMPLES;
+  if fIdle then
+  begin
+    // the audio a stretch could still start in: PreRoll and a row before
+    // the frames that are not quiet in a row so far
+    keep := (fScan - fRun) * ASR_QUIET_FRAME - fPreRoll - STREAM_ROW_SAMPLES;
+    if keep < fLastEnd * STREAM_ROW_SAMPLES then
+      keep := fLastEnd * STREAM_ROW_SAMPLES;
+  end
+  else
+  begin
+    ws := fCommitEnd - fLeft;
+    if ws < 0 then
+      ws := 0;
+    fMel.Drop(ws * STREAM_ROW_FRAMES);
+    // the whole stretch: a cut runs its final search over its own audio
+    keep := fStart * STREAM_ROW_SAMPLES;
+  end;
+  keep := (keep div ASR_QUIET_FRAME) * ASR_QUIET_FRAME; // whole frames
   drop := keep - fAudioFirst;
   if drop < ASR_RATE then
     exit; // move once a second's worth can go
   if fHeard > keep then
     MoveFast(fAudio[drop], fAudio[0], (fHeard - keep) * SizeOf(single));
+  frames := fFrames - keep div ASR_QUIET_FRAME;
+  if frames > 0 then
+  begin
+    MoveFast(fEnergy[drop div ASR_QUIET_FRAME], fEnergy[0],
+      frames * SizeOf(double));
+    MoveFast(fQuietFrame[drop div ASR_QUIET_FRAME], fQuietFrame[0],
+      frames * SizeOf(boolean));
+  end;
   fAudioFirst := keep;
 end;
 
 procedure TNativeAsrParakeetStream.Positions(var aUpdate: TAsrStreamUpdate);
 var
-  fed: Int64;
+  fed, v: Int64;
 begin
-  if fStop <> pssEnded then // open, or its cut waiting: CommitEnd moved on
-  begin
-    fCommitted := Int64(fStart + fCommitEnd) * STREAM_ROW_SAMPLES;
-    if fCommitted > fHeard then
-      fCommitted := fHeard;
-  end;
+  // idle: the frames judged by the idle rule; an open stretch (or its cut
+  // waiting): CommitEnd - never back
+  v := fCommitted;
+  if fIdle then
+    v := fScan * ASR_QUIET_FRAME
+  else if fStop <> pssEnded then
+    v := (fStart + fCommitEnd) * STREAM_ROW_SAMPLES;
+  if v > fHeard then
+    v := fHeard;
+  if v > fCommitted then
+    fCommitted := v;
   fLock.Lock;
   try
     fCommittedSample := fCommitted; // what Feed counts its backlog from
@@ -1196,19 +1491,31 @@ begin
     updates := 0;
     fOwner.fLock.Lock;
     try
-      // every update due, in audio order, up to a stretch end (none once the
-      // last stretch has ended)
-      while (fStop <> pssEnded) and not fMel.Finished and
-            (fMel.Frames >= fNextHop * STREAM_ROW_FRAMES) do
-      begin
-        inc(fNextHop, fHop);
-        inc(updates);
-        if Update(fNextHop - fHop, aUpdate) then
+      // in audio order: the idle rule over the frames judged, then every
+      // update due of the stretch it opens, up to a stretch end
+      repeat
+        if fIdle then
         begin
-          result := aseStretchEnd;
+          if not ScanIdle then
+          begin
+            Trim; // a long silence keeps only the audio a stretch can start in
+            break;
+          end;
+        end
+        else if (fStop <> pssEnded) and not fMel.Finished and
+                (fMel.Frames >= fNextHop * STREAM_ROW_FRAMES) then
+        begin
+          inc(fNextHop, fHop);
+          inc(updates);
+          if Update(fNextHop - fHop, aUpdate) then
+          begin
+            result := aseStretchEnd;
+            break;
+          end;
+        end
+        else
           break;
-        end;
-      end;
+      until false;
       if result = aseNone then
         if updates > 0 then
         begin
@@ -1230,7 +1537,8 @@ begin
               fFinalDone := true;
               Final(aUpdate);
               if fStop = pssEnded then
-                result := aseStretchEnd;
+                if not fIdle then
+                  result := aseStretchEnd;
             end;
           if (result = aseNone) and fFinalDone then
           begin

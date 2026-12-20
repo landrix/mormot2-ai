@@ -12,6 +12,17 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Stretches of the live dictation stream** (backlog B30, slice L3): the stream starts
+  idle and opens a stretch at sound (`TAsrQuiet`, `AsrFrameEnergy`: quiet 10-ms frames
+  below -60 dBFS or 10 times the noise estimate), ends it in the middle of a pause and
+  turns idle, cuts a stretch that reaches `MaxStretchSeconds` at its quietest row
+  boundary; the audio kept is bounded by the longest stretch. New options
+  `PauseSeconds`, `MinSpeechSeconds`, `PreRollSeconds`, `MaxStretchSeconds` (defaults
+  0.8, 0.2, 0.3, 30 s). Checked against the rules written apart in the test, the text of
+  each stretch against `Transcribe` on its audio; an hour of audio keeps the memory and
+  lag of 160 s. `demos/asr/dictate` takes the new options, `--loop`/`--gap` for long
+  sessions and `--flood`; details in [docs/native-asr-live.md](docs/native-asr-live.md).
+
 - **Live dictation stream** (backlog B30, slice L2): `IAsrStream` and `IAsrStreamer` in
   `mormot.ai.asr` (`TAsrStreamOptions`, `TAsrStreamUpdate`, `AsrStreamOptionsInit`);
   `TNativeAsrParakeet.OpenStream` gives a `TNativeAsrParakeetStream`: audio in packets,
@@ -23,10 +34,9 @@ the full reports of the inference engine are in
   packet sizes and rhythm of `Process`, and against the simulation of L0b (the same text
   on `de_dictation` with a token limit of 2,000 per stretch). Demo `demos/asr/dictate` (a
   WAV file in real time or as fast as it goes, with the commit lag); details in
-  [docs/native-asr-live.md](docs/native-asr-live.md). Pause and longest-stretch rules
-  follow with L3: until then a stretch ends only at an end token, the per-row budget or the token limit, and
-  with the default limit of 512 tokens `de_dictation` ends its first stretch after 99.7 s
-  inside a word.
+  [docs/native-asr-live.md](docs/native-asr-live.md). (In L2 a stretch ended only at an
+  end token, the per-row budget or the token limit; L3 added the pause and longest-stretch
+  rules.)
 
 - **Stream search in the window measurements** (backlog B30, slice L0b):
   `demos/asr/window-bench` decodes the windows as the stream will, with the resumable

@@ -17,6 +17,7 @@ unit mormot.ai.asr;
     - TAsrOptions, TAsrPiece, TAsrResult: what a transcription takes and gives
     - IAsrTranscriber: the interface of a speech recognition engine
     - IAsrStream, IAsrStreamer: live dictation (streaming)
+    - TAsrQuiet: quiet frames of a stream (its pause and idle rules)
     - AsrSplit, AsrJoin: long audio in pieces, their texts as one
 
   *****************************************************************************
@@ -46,6 +47,31 @@ const
   ASR_STREAM_RIGHT = 1.5;
   /// the default most audio a stream holds fed but not committed, in seconds
   ASR_STREAM_BACKLOG = 10;
+  /// the default quiet time that ends a stretch of a stream, in seconds
+  ASR_STREAM_PAUSE = 0.8;
+  /// the default time of sound that opens a stretch, in seconds
+  ASR_STREAM_MIN_SPEECH = 0.2;
+  /// the default audio a stretch starts with before its sound, in seconds
+  // - our rule; other values move the row grid of the stretch and with it
+  // where the windowed search loses words (docs/native-asr-live.md, L3)
+  ASR_STREAM_PRE_ROLL = 0.3;
+  /// the default longest stretch of a stream without a pause, in seconds
+  ASR_STREAM_MAX_STRETCH = 30;
+
+  /// the samples of a quiet-rule frame at 16 kHz (10 ms)
+  ASR_QUIET_FRAME = 160;
+  /// a frame is quiet below this energy whatever the noise: the sum of squares
+  // of a frame at a mean power of -60 dBFS (160 * 1e-6) - our rule, chosen on
+  // the clips of tests/data/asr (their room noise lies near -70 dBFS)
+  ASR_QUIET_FLOOR = 1.6e-4;
+  /// a frame is quiet below this factor times the noise: 10 dB (our rule)
+  ASR_QUIET_FACTOR = 10;
+  /// the frames the noise is estimated over: the last 10 s
+  ASR_QUIET_HISTORY = 1000;
+  /// fewer earlier frames than this (1 s) give no noise estimate: the noise
+  // then counts as 0, so that only the floor decides (sound in the first
+  // frames opens a stretch at once)
+  ASR_QUIET_MIN_HISTORY = 100;
 
 type
   /// raised by the speech recognition
@@ -136,6 +162,16 @@ type
     /// the most audio fed but not committed: once it is reached, Feed refuses
     // packets until Process has committed more (IAsrStream.Feed)
     MaxBacklogSeconds: double;
+    /// the quiet time that ends a stretch (the stream idle after it)
+    PauseSeconds: double;
+    /// the time of sound (frames that are not quiet, in a row) that opens a
+    // stretch
+    MinSpeechSeconds: double;
+    /// the audio a stretch starts with before its sound
+    PreRollSeconds: double;
+    /// the longest stretch without a pause: cut at its quietest moment, the
+    // next stretch opening there at once
+    MaxStretchSeconds: double;
   end;
 
   /// what IAsrStream.Process gives
@@ -171,8 +207,10 @@ type
     // - may run on another thread than Process (a short lock on the input)
     // - all or nothing: false, nothing taken, while the audio fed but not
     // committed is MaxBacklogSeconds or more (a packet taken may pass it);
-    // Process then has an update to make, so that the backlog shrinks - the
-    // consumer calls Process and feeds the packet again; EAsrError for a
+    // Process, called until it gives aseNone, then commits enough that the
+    // backlog drops below the limit (by updates, or while idle by judging
+    // frames, which gives no event; one call alone may stop at a stretch
+    // end) - the consumer does so and feeds the packet again; EAsrError for a
     // packet longer than MaxBacklogSeconds itself, samples that are not
     // finite, or a call after Finish
     function Feed(aSamples: PSingleArray; aCount: PtrInt): boolean;
@@ -196,6 +234,38 @@ type
     function OpenStream(aSampleRate: integer;
       const aOptions: TAsrStreamOptions): IAsrStream;
   end;
+
+type
+  /// which frames of a stream are quiet - our rule (docs/native-asr-live.md,
+  // Stretches): a frame is quiet when its energy (AsrFrameEnergy of
+  // ASR_QUIET_FRAME samples at 16 kHz) is below
+  // max(ASR_QUIET_FLOOR, ASR_QUIET_FACTOR * noise); the noise is the 10th
+  // percentile of the energies of the frames before it, at most the last
+  // ASR_QUIET_HISTORY of them (the value of rank count div 10 of them sorted,
+  // counted from 0), 0 while fewer than ASR_QUIET_MIN_HISTORY came before
+  // - the frames in order, one call each: the answer depends only on the
+  // frames before, so any packets of audio give the same answers
+  // - not thread-safe
+  TAsrQuiet = class
+  protected
+    fRing, fSorted: TDoubleDynArray;
+    fCount, fNext: PtrInt;
+    fFrames: Int64;
+    function Find(aValue: double): PtrInt;
+  public
+    constructor Create;
+    /// the noise the next frame is judged against
+    function Noise: double;
+    /// true when a frame of this energy is quiet; the frame then counts for
+    // the noise of the next ones
+    function Quiet(aEnergy: double): boolean;
+    /// the frames judged so far
+    property Frames: Int64
+      read fFrames;
+  end;
+
+/// the energy of a frame: the sum of the squares of its samples, in double
+function AsrFrameEnergy(aSamples: PSingleArray; aCount: PtrInt): double;
 
 /// the default options: language detected, no context, default lengths
 procedure AsrOptionsInit(out aOptions: TAsrOptions);
@@ -245,6 +315,10 @@ begin
   aOptions.LeftSeconds := ASR_STREAM_LEFT;
   aOptions.RightSeconds := ASR_STREAM_RIGHT;
   aOptions.MaxBacklogSeconds := ASR_STREAM_BACKLOG;
+  aOptions.PauseSeconds := ASR_STREAM_PAUSE;
+  aOptions.MinSpeechSeconds := ASR_STREAM_MIN_SPEECH;
+  aOptions.PreRollSeconds := ASR_STREAM_PRE_ROLL;
+  aOptions.MaxStretchSeconds := ASR_STREAM_MAX_STRETCH;
 end;
 
 function AsrSplit(aSamples: PSingleArray; aCount, aMaxSamples, aWindow: PtrInt;
@@ -317,6 +391,88 @@ begin
   end;
   SetLength(result, n);
 end;
+
+function AsrFrameEnergy(aSamples: PSingleArray; aCount: PtrInt): double;
+var
+  i: PtrInt;
+  x: double;
+begin
+  result := 0;
+  for i := 0 to aCount - 1 do
+  begin
+    x := aSamples^[i];
+    result := result + x * x;
+  end;
+end;
+
+
+{ TAsrQuiet }
+
+constructor TAsrQuiet.Create;
+begin
+  inherited Create;
+  SetLength(fRing, ASR_QUIET_HISTORY);
+  SetLength(fSorted, ASR_QUIET_HISTORY);
+end;
+
+// the first index of fSorted[0 .. fCount - 1] whose value is aValue or more
+function TAsrQuiet.Find(aValue: double): PtrInt;
+var
+  lo, hi, mid: PtrInt;
+begin
+  lo := 0;
+  hi := fCount;
+  while lo < hi do
+  begin
+    mid := (lo + hi) shr 1;
+    if fSorted[mid] < aValue then
+      lo := mid + 1
+    else
+      hi := mid;
+  end;
+  result := lo;
+end;
+
+function TAsrQuiet.Noise: double;
+begin
+  if fCount < ASR_QUIET_MIN_HISTORY then
+    result := 0
+  else
+    result := fSorted[fCount div 10];
+end;
+
+function TAsrQuiet.Quiet(aEnergy: double): boolean;
+var
+  limit: double;
+  i: PtrInt;
+begin
+  if not AsrFinite(aEnergy) or (aEnergy < 0) then
+    EAsrError.RaiseUtf8('%.Quiet: an energy that is not finite or negative',
+      [self]);
+  limit := ASR_QUIET_FACTOR * Noise;
+  if limit < ASR_QUIET_FLOOR then
+    limit := ASR_QUIET_FLOOR;
+  result := aEnergy < limit;
+  // the frame joins the history; the oldest one leaves once it is full
+  if fCount = ASR_QUIET_HISTORY then
+  begin
+    i := Find(fRing[fNext]); // an equal value: any of them goes
+    if i < fCount - 1 then
+      MoveFast(fSorted[i + 1], fSorted[i], (fCount - 1 - i) * SizeOf(double));
+    dec(fCount);
+  end;
+  fRing[fNext] := aEnergy;
+  inc(fNext);
+  if fNext = ASR_QUIET_HISTORY then
+    fNext := 0;
+  i := Find(aEnergy);
+  if i < fCount then
+    MoveFast(fSorted[i], fSorted[i + 1], (fCount - i) * SizeOf(double));
+  fSorted[i] := aEnergy;
+  inc(fCount);
+  inc(fFrames);
+end;
+
 
 function AsrFinite(const aValue: double): boolean;
 begin

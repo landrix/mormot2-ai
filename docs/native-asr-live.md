@@ -3,8 +3,8 @@
 Status: 2026-12-16, concept, reviewed in five rounds (Claude, Codex; findings worked in);
 L0a measured (see Measurements); L1 built (2026-12-17, the resumable search below); L0b
 measured (2026-12-17, starting values kept, quality bound not shown yet); L2 built
-(2026-12-18: the stream behind `IAsrStream`; until L3 a stretch ends only at an end
-token, the per-row budget or the token limit - see "Built in L2"). Decided by the user: live dictation
+(2026-12-18: the stream behind `IAsrStream` - see "Built in L2"); L3 built (2026-12-20:
+idle, pause and longest stretch - see "Built in L3"). Decided by the user: live dictation
 comes. Builds on
 [native-asr.md](native-asr.md) (Qwen3-ASR and Parakeet TDT behind `IAsrTranscriber`,
 both checked against transformers, Parakeet v3 also against NeMo).
@@ -268,8 +268,11 @@ search past the heard rows), the cut waits for the update at which `e` reaches
 
 - **Quiet frames**: 10-ms frames of energy (sum of squares, as `AsrSplit`); a frame is
   quiet below `max(Floor, NoiseFactor * noise)`, where `noise` is the 10th percentile of
-  the frame energies heard so far, at most the last 10 s (`Floor` is an absolute floor,
-  so digital silence counts as quiet, also in the first frames).
+  the frame energies heard so far, at most the last 10 s, and 0 before 1 s of them
+  (`Floor` is an absolute floor, so digital silence counts as quiet, also in the first
+  frames). Built: `Floor` 1.6e-4 per frame (a mean square of 1e-6, -60 dBFS),
+  `NoiseFactor` 10 (10 dB) - chosen on the clips: their room noise lies near -70 dBFS,
+  their speech near -35 dBFS, and the pauses of `de_dictation` are found.
 - **Idle**: the stream starts idle; no stretch is open, and only the audio a stretch
   could still start in is kept: `PreRoll` (e.g. 0.3 s) plus `MinSpeechSeconds` (e.g.
   0.2 s) plus one row. The idle rule runs frame by frame over all heard audio (not per
@@ -277,18 +280,24 @@ search past the heard rows), the cut waits for the update at which `e` reaches
   consecutive non-quiet frames, starting at the row boundary at or before `PreRoll`
   ahead of the first of them - but not before the start of the stream or the end of the
   previous stretch. Long silence keeps the stream idle: no stretches, no events, no
-  cost.
-- **Pause**: an open stretch ends after `PauseSeconds` (e.g. 0.8 s) of quiet frames, at
-  the row boundary nearest the middle of the pause, or at `CutFloor` if that lies later
+  cost. After a pause the idle rule judges the frames from the cut on again.
+- **Pause**: an open stretch ends after `PauseSeconds` (e.g. 0.8 s) of quiet frames in a
+  row after the sound that opened it (the pre-roll is not looked at; a stretch opened at
+  once after a longest-stretch cut is looked at from its start), at the row boundary
+  nearest the middle of the pause (halves up), or at `CutFloor` if that lies later
   (the search may already have passed the middle: a long `Right` makes that rarer, a
   jump of up to four rows and a pause noticed up to one `Hop` late make it possible);
   the stream turns idle.
 - **Longest stretch**: on the first update at which the open stretch is `MaxStretchSeconds`
   (e.g. 30 s) long or longer without a pause, it ends at the quietest row boundary of
-  `[CutFloor, e]` (ties: the latest, as `AsrSplit`); the next stretch opens there at
-  once.
+  `[CutFloor, e - 1]` - by the energy of the four frames around it, two either side;
+  `e` itself is left out, as the frames after it may not be heard yet (ties: the latest);
+  at `CutFloor` when `CutFloor > e - 1`. The next stretch opens there at once.
 - A cut `c` is fixed when it is decided; the final search (above) then commits the rest
-  of the stretch (its right context is the pause or what was heard), the search state is
+  of the stretch (its right context is the pause or what was heard) - for a pause or a
+  longest-stretch cut over frames computed afresh from the stretch's own audio up to
+  `c`, as offline (a cut at the end of a committed search has nothing left to search,
+  as in L2) - the search state is
   reset, and the next stretch starts with no left context from the old one. The audio
   after the cut is kept for it.
 - `Finish` ends the open stretch at the end of the audio, whatever `CutFloor` is (a
@@ -298,8 +307,8 @@ search past the heard rows), the cut waits for the update at which `e` reaches
 - The vad head of Parakeet Ultra stays unused (native-asr.md, B4): its wiring has no
   oracle.
 
-The stream keeps the audio from `CommitEnd - Left` of the open stretch on, the frames it
-still needs, the tokens of the open stretch and the idle audio above: memory is bounded
+The stream keeps the audio of the open stretch from its start (built so in L3: a pause or
+longest-stretch cut searches its own audio again), the frames from `CommitEnd - Left` on, the tokens of the open stretch and the idle audio above: memory is bounded
 by the longest stretch, not by the session. (With L6 on, the whole audio of the open
 stretch is kept, and that of the stretches waiting for their second pass, at most
 `MaxPendingRevisions` of them; when more end, the oldest waiting one gets no second
@@ -553,6 +562,127 @@ measured per update to the end of the committed audio; L0b measured per token fr
 end of its row, so the numbers are not the same quantity.) The tentative lag per token is
 measured by `window-bench` (L0b), whose committed text the stream reproduces.
 
+## Built in L3 (2026-12-20)
+
+The stretch rules above in `TNativeAsrParakeetStream`, the quiet rule in `TAsrQuiet`
+(`mormot.ai.asr`, with `AsrFrameEnergy`); the defaults `PauseSeconds` 0.8,
+`MinSpeechSeconds` 0.2, `PreRollSeconds` 0.3, `MaxStretchSeconds` 30.
+
+- **Idle**: the stream starts idle. `Process` judges every whole 10-ms frame once, in
+  order (the partial last frame of the audio is not); while idle it runs the idle rule
+  and keeps the audio from `PreRoll` and a row before the current run of non-quiet frames
+  on (not before the last end), released in steps of a second. Silence gives no events;
+  `CommittedSeconds` is the end of the frames judged. Since a stretch starts `PreRoll`
+  before its sound, rounded down to a row boundary (up to a row more), its `StartSeconds` may lie before an earlier
+  `CommittedSeconds` - the audio there gave no text before. `CommittedSeconds` never moves
+  back, so in the first updates of such a stretch it stays ahead of `CommitEnd` (and the
+  commit lag measured from it is that much shorter) until `CommitEnd` passes it.
+- **Open stretch**: its audio is kept from its start (a pause or longest-stretch cut runs
+  the final search over it), so memory is bounded by `MaxStretchSeconds`, a hop and the
+  second of the release step and a packet; when it opens, it holds its pre-roll and all
+  audio heard since its sound began - plus the input not yet taken by `Process`, at most
+  `MaxBacklogSeconds` and a packet (a stream far behind takes it all at once into the
+  open stretch). The rules run in each update after its committed search, a
+  pause first: a cut at or before `e` falls in that update, a later one waits as in L2.
+- **Order in an update**: the committed search; if it ends, the stretch ends at
+  `CutFloor` (L2); else the pause rule over the frames up to `e`, else the
+  longest-stretch rule. A pause turns the stream idle, the other ends open the next
+  stretch at once.
+- `Finish` while idle gives no stretch end; a run of non-quiet frames shorter than
+  `MinSpeechSeconds` at the end opens none.
+
+Checks (`tests/test.infer.asr.pas` `Quiet`, `tests/test.infer.parakeet.pas`
+`ParakeetStretches` and the adapted `ParakeetStream`, v3 and Ultra):
+
+- `TAsrQuiet` against a recomputation from scratch (insertion sort over the history) on
+  3,500 frames of silence, ties, sound and values around the floor; the floor alone
+  before 100 frames; a negative energy refused.
+- The options refused: pause and speech of less than half a frame, a negative or not
+  finite pre-roll, a longest stretch not past `Right`, lengths over an hour.
+- Bursts of noise (amplitude 0.1) between digital silence, against the rules written
+  apart in the test (`RuleStretches`, itself checked against boundaries worked out by
+  hand): a stretch from the pre-roll to the middle of the pause, a gap shorter than the
+  pause inside a stretch, a burst shorter than `MinSpeechSeconds` giving none, a burst
+  in the first 100 ms, a pre-roll longer than the pause (the second stretch starts at the
+  first one's end); the same stretches for packets of 1,600 samples, random packets
+  with `Process` every second and everything fed first.
+- A minute of silence: no stretch, `Feed` never refuses at a backlog of 3 s, the audio
+  kept below the pre-roll, the speech rule, a row and a second.
+- `de_long` with 2 s of silence after it, `Left` and `Right` 300 s (no committed search
+  before a cut): with the default pause one stretch (0.80 to 17.52 s), with a pause of
+  0.4 s two (0.80 to 13.12 s, 13.12 to 17.28 s, the second at the first one's end) -
+  the boundaries of the rules, and the text and tokens of each stretch those of
+  `Transcribe` on its own audio (hop 1.2 s); with the pause of 0.4 s the same stretches
+  with a hop of 0.48 s.
+- The longest stretch (4 s, no pause, from row 0) on `de_long`: each cut at the update at
+  54 rows, every later boundary up to `e - 1` louder than the cut and none from `e - 16`
+  on (where `CutFloor` lies at the latest with `Right` 19 rows: the search steps only from
+  rows before `e - 19`, at most four rows a step) quieter, the cut not before `e - 19`
+  (the committed search paused there, so `CutFloor` is not earlier); the boundaries
+  `e - 19` to `e - 17` before the cut are not checked, as `CutFloor` may lie among them. The next stretch
+  at the cut, at least four stretches and the audio kept below the stretch, a hop, a row,
+  the release second and a packet (seen: six stretches, at most 68,800 samples, 4.3 s).
+- The L2 checks run with a pre-roll back to the start and no pause where they need one
+  stretch from row 0 (stream against offline, the waiting cut, the token limit); silence
+  now gives `aseFinished` alone.
+- Counterproofs (each fails the test): no release of audio while idle (960,000 samples
+  kept), the pause looked for from the stretch start, the longest-stretch cut at
+  `CutFloor`, the middle of the pause rounded down; a stretch starting before the last end
+  reads audio already released (an access violation in the test).
+
+## Measurements (L3, 2026-12-20)
+
+`demos/asr/dictate` (M5 Pro, FPC, CPU, defaults, packets of 20 ms; new options `--pause`,
+`--min-speech`, `--pre-roll`, `--max-stretch`, `--backlog`, `--loop n --gap s` - the file n
+times with digital silence after each, the audio not held in memory - and `--flood`, which
+feeds until `Feed` refuses and only then calls `Process`); peak memory from
+`/usr/bin/time -l`:
+
+| Session | audio | `Process` per audio s | commit lag mean / 90 % / max | stretches | refused | peak memory |
+|---|---|---|---|---|---|---|
+| `de_dictation` | 160.34 s | 0.57 s | 1.67 / 1.91 / 1.92 s | 12 | 0 | 5.09 GB |
+| 3 times, gaps of 4 s | 493.02 s | 0.57 s | 1.68 / 1.91 / 1.91 s | 34 | 0 | 5.09 GB |
+| the same, `--flood` | 493.02 s | 0.58 s | 4.72 / 8.14 / 9.39 s | 34 | 58 | 5.09 GB |
+| 22 times, gaps of 4 s | 3,615.51 s | 0.58 s | 1.68 / 1.91 / 1.92 s | 243 | 0 | 5.09 GB |
+
+- **Long session**: an hour keeps the memory and the lag of 160 s; `Process` per audio
+  second stays the same (pauses and gaps cost nothing while idle).
+- **Behind**: with `--flood` `Feed` refused 58 packets; the backlog `Process` reported
+  was at most 8.08 s - measured after its commits, so before them it reached the limit
+  (`Feed` takes a packet while the backlog is below 10 s: at most 10 s and a packet). The
+  committed text is the same as fed in real time, character for character (refused
+  packets are fed again, so no audio is lost).
+- **Stretches on `de_dictation`**: the 11 pauses of the rules (as `RuleStretches`
+  computes them) and one longest-stretch cut inside the stretch from 45.6 to 89.4 s.
+- **Pre-roll** (`de_dictation`; word edits against the spoken text, 269 words, and against
+  the offline pass of `transcribe`, which itself has 100 against the spoken text; on
+  `de_long` 4 or 6 edits of 39 for every value):
+
+| `PreRollSeconds` | against spoken | against offline | "Baustellenbericht" | "zwölf Pressfittings, Bogen 90 Grad" | "Gefälle" | "24 Stunden" | end of `de_long` |
+|---|---|---|---|---|---|---|---|
+| 0.3 | 85 | 63 | lost | kept | lost | garbled | kept |
+| 0.5 | 87 | 54 | kept | lost | kept | kept | lost |
+| 0.75 | 99 | 59 | kept | lost | lost | garbled | kept |
+| 1 | 88 | 53 | kept | lost | kept | garbled | lost |
+| 1.5 | 86 | 57 | kept | lost | kept | garbled | kept |
+
+  (Spot checks of words the offline pass has, not a full count; "garbled" is e.g.
+  "vierdzwierst"; the end of `de_long` is "ab 7.30 Uhr durchgeführt werden", lost as
+  "ab sieben.".) The pre-roll moves the row grid of the stretch, and with it every window.
+  Words are lost where the windowed search commits an end of a sentence or skips a word
+  start that the offline pass keeps: at 0.3 s the first committed search reads a window
+  of 1.92 s that starts right before "Baustellenbericht"; at 0.5 s on `de_long` later
+  windows commit "ab sieben." after an earlier tentative "ab 7.30 Uhr durchgeführt", and
+  the search gives no token for the rest. `Transcribe` on the audio of these stretches
+  keeps the words. The losses move with the grid and no value avoids them; the default
+  stays 0.3 s, the value of the concept, since no other value is better on both clips.
+  These losses are part of the open quality bound below, not of the stretch rules.
+
+- The quality bound is still not shown: against the spoken text the stream (85 to 99) is
+  even nearer than the offline pass (100), because both mostly differ in number forms -
+  but the stream loses words the offline pass has (above), and the number breaking of L0b
+  ("vier hundert neunundachtzig,90") remains.
+
 ## API
 
 In `mormot.ai.asr` next to `IAsrTranscriber`, in the style of the unit (no generics, no
@@ -565,7 +695,7 @@ type
                                        // PieceSeconds is not used by a stream
     HopSeconds: double;                // default 0.5 (0.48 after rounding)
     LeftSeconds, RightSeconds: double; // defaults 4 and 1.5 (L0a)
-    PauseSeconds, MinSpeechSeconds, PreRollSeconds: double;
+    PauseSeconds, MinSpeechSeconds, PreRollSeconds: double; // 0.8, 0.2, 0.3
     MaxStretchSeconds: double;         // default 30
     MaxBacklogSeconds: double;         // audio fed but not committed; default 10
     MaxPendingRevisions: integer;      // L6 only: stretches waiting for the
@@ -624,7 +754,9 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
   `MaxStretchSeconds`, `MaxBacklogSeconds` at least `Hop + Right` plus one row and the
   resampler delay (compared in samples); EAsrError otherwise.
 - `CommittedSeconds` is the end of `CommitEnd`, at most the audio heard (the last row of
-  a stretch may reach past the end of the audio).
+  a stretch may reach past the end of the audio); while idle the end of the frames judged.
+  It never moves back: a stretch that opens with its pre-roll before it leaves it ahead of
+  `CommitEnd` until `CommitEnd` passes it (L3).
 - **What is deterministic**: the committed text (all `Committed` joined), the stretch
   ends and their positions, and the final text are the same for any packet sizes and
   any rhythm of `Process` calls (as long as `Feed` never refuses). How the commits are
@@ -639,15 +771,21 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
 - `TNativeAsrParakeet` implements `IAsrStreamer`, found with `Supports`;
   `TNativeAsrQwen3` does not.
 - Built in L2 with the fields `Options`, `HopSeconds`, `LeftSeconds`, `RightSeconds` and
-  `MaxBacklogSeconds` (defaults 0.5, 4, 1.5 and 10 s); the other fields come with the slices
-  that use them (see "Built in L2"). `Hop`, `Left` and `Right` are rounded to the nearest sample, then to rows
+  `MaxBacklogSeconds` (defaults 0.5, 4, 1.5 and 10 s), in L3 with `PauseSeconds`,
+  `MinSpeechSeconds`, `PreRollSeconds` and `MaxStretchSeconds` (defaults 0.8, 0.2, 0.3 and
+  30 s: pause and speech rounded to frames of 10 ms, halves up, at least one; the pre-roll
+  to samples, 0 allowed; the longest stretch to rows, more than `Right`);
+  `MaxPendingRevisions` comes with L6. `Hop`, `Left` and `Right` are rounded to the nearest sample, then to rows
   (halves up), `MaxBacklogSeconds` to the nearest input sample only; every length at most
   an hour. The backlog floor is `Hop + Right` plus one row plus the resampler's delay
   (`TInferResampler.DelaySeconds`: 0 at 16 kHz input, about 2.2 ms from 48 kHz, 4.5 ms
   from 8 kHz), compared in samples. Once every update due is made, less
   than `Hop + Right` rows and 40 samples plus that delay are not committed: below the
-  floor, so a `Feed` refused (the backlog reached) always leaves `Process` an update to
-  make - whatever the packet size, as long as it is not longer than the backlog. A
+  floor, so after a `Feed` refused (the backlog reached) `Process`, called until it gives
+  `aseNone`, commits enough for the packet to be taken - by updates, or while idle (L3) by
+  judging frames, which moves `CommittedSeconds` without an event; a single call may stop
+  at a stretch end first - whatever the packet size, as long as it is not longer than the
+  backlog. A
   stretch that waits for its cut has committed up to `e` (its `NextRow` is past `e`),
   so the same bound holds.
 - A demo `demos/asr/dictate` feeds a WAV file in real time or as fast as possible and

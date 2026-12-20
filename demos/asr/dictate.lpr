@@ -4,21 +4,30 @@
 //   the audio (--realtime), and prints what the stream gives: the committed
 //   text as it grows, the tentative text after it, the stretch ends
 //
-//   usage: dictate [--realtime] [--hop s] [--left s] [--right s]
-//          [--max-tokens n] [--quiet] <model folder> <file.wav> [language]
+//   usage: dictate [--realtime | --flood] [--hop s] [--left s] [--right s]
+//          [--pause s] [--min-speech s] [--pre-roll s] [--max-stretch s]
+//          [--backlog s] [--max-tokens n] [--loop n] [--gap s] [--quiet]
+//          <model folder> <file.wav> [language]
 //   - --realtime: a packet every 20 ms of wall time, Process after each - the
 //     time the stream needs shows as lag; without it, the next packet as soon
 //     as Process is done (Process after each packet as well)
-//   - --hop, --left, --right: the stream's options in seconds (defaults 0.5,
-//     4 and 1.5, rounded to rows of 80 ms)
+//   - --flood: packets fed until Feed refuses one, then Process until nothing
+//     is due - the stream always behind, its backlog at the limit
+//   - --hop, --left, --right, --pause, --min-speech, --pre-roll,
+//     --max-stretch, --backlog: the stream's options in seconds (defaults
+//     0.5, 4, 1.5, 0.8, 0.2, 0.3, 30 and 10; see AsrStreamOptionsInit)
 //   - --max-tokens: the most tokens giving text per stretch (default 512);
 //     a stretch that reaches it ends there, maybe within a word
+//   - --loop n: the file n times in a row (default 1), with --gap s seconds
+//     of digital silence after each (default 0) - a long session without the
+//     audio in memory
 //   - --quiet: no line per event, only the result
 //   - model folder: nvidia/parakeet-tdt-0.6b-v3 (config.json,
 //     generation_config.json, model.safetensors, tokenizer.json)
 //   - language: reported as given (Parakeet is not told the language)
 //   e.g.   dictate vendor/models/parakeet-tdt-0.6b-v3 tests/data/asr/de_dictation.wav
 //          dictate --realtime vendor/models/parakeet-tdt-0.6b-v3 tests/data/asr/de_long.wav
+//          dictate --quiet --loop 22 --gap 4 vendor/models/parakeet-tdt-0.6b-v3 tests/data/asr/de_dictation.wav
 //
 // - what it reports per update: how far the end of the committed audio lies
 //   behind the audio (the commit lag) - with --realtime behind the wall time
@@ -51,7 +60,9 @@ const
 
 var
   Args: array of string;
-  Realtime, Quiet: boolean;
+  Realtime, Flood, Quiet: boolean;
+  Loops: integer;
+  GapSeconds: double;
   Options: TAsrStreamOptions;
   BadOption: RawUtf8;
 
@@ -69,16 +80,22 @@ var
   value: double;
 begin
   AsrStreamOptionsInit(Options);
+  Loops := 1;
+  GapSeconds := 0;
   first := 1;
   while (first <= ParamCount) and (copy(ParamStr(first), 1, 2) = '--') do
   begin
     opt := LowerCaseU(StringToUtf8(copy(ParamStr(first), 3, MaxInt)));
     if opt = 'realtime' then
       Realtime := true
+    else if opt = 'flood' then
+      Flood := true
     else if opt = 'quiet' then
       Quiet := true
     else if ((opt = 'hop') or (opt = 'left') or (opt = 'right') or
-             (opt = 'max-tokens')) and (first < ParamCount) then
+             (opt = 'pause') or (opt = 'min-speech') or (opt = 'pre-roll') or
+             (opt = 'max-stretch') or (opt = 'backlog') or (opt = 'gap') or
+             (opt = 'max-tokens') or (opt = 'loop')) and (first < ParamCount) then
     begin
       inc(first);
       value := GetExtended(pointer(StringToUtf8(ParamStr(first))), err);
@@ -88,20 +105,38 @@ begin
         Options.HopSeconds := value
       else if opt = 'left' then
         Options.LeftSeconds := value
-      else if opt = 'max-tokens' then
+      else if opt = 'right' then
+        Options.RightSeconds := value
+      else if opt = 'pause' then
+        Options.PauseSeconds := value
+      else if opt = 'min-speech' then
+        Options.MinSpeechSeconds := value
+      else if opt = 'pre-roll' then
+        Options.PreRollSeconds := value
+      else if opt = 'max-stretch' then
+        Options.MaxStretchSeconds := value
+      else if opt = 'backlog' then
+        Options.MaxBacklogSeconds := value
+      else if opt = 'gap' then
       begin
-        if (value < 1) or (value > MaxInt) or (value <> Int(value)) then
+        if (value < 0) or (value > 3600) then
           BadOption := StringToUtf8(ParamStr(first - 1) + ' ' + ParamStr(first))
         else
-          Options.Options.MaxNewTokens := Trunc(value);
+          GapSeconds := value;
       end
+      else if (value < 1) or (value > MaxInt) or (value <> Int(value)) then
+        BadOption := StringToUtf8(ParamStr(first - 1) + ' ' + ParamStr(first))
+      else if opt = 'loop' then
+        Loops := Trunc(value)
       else
-        Options.RightSeconds := value;
+        Options.Options.MaxNewTokens := Trunc(value);
     end
     else if BadOption = '' then
       BadOption := StringToUtf8(ParamStr(first));
     inc(first);
   end;
+  if Realtime and Flood and (BadOption = '') then
+    BadOption := '--realtime with --flood';
   SetLength(Args, ParamCount - first + 1);
   for i := first to ParamCount do
     Args[i - first] := ParamStr(i);
@@ -127,7 +162,7 @@ begin
     exit;
   end;
   v := copy(aValues, 0, aCount);
-  for i := 1 to aCount - 1 do // insertion sort: a few hundred values
+  for i := 1 to aCount - 1 do // insertion sort: some thousand values
   begin
     t := v[i];
     j := i - 1;
@@ -153,24 +188,28 @@ var
   stream: IAsrStream;
   u: TAsrStreamUpdate;
   ev: TAsrStreamEvent;
-  samples: TSingleDynArray;
+  samples, buf: TSingleDynArray;
   rate, channels: integer;
-  packet, pos, cnt: PtrInt;
+  packet, cnt, i, at: PtrInt;
+  pos, total, period, gap: Int64;
   lags: TLags;
   text: RawUtf8;
-  timer, total: TPrecisionTimer;
+  timer, wall: TPrecisionTimer;
   start: Int64;
-  busy, fedSeconds, took: double;
+  busy, fedSeconds, took, maxBacklog: double;
   note: RawUtf8;
-  finished: boolean;
+  finished, behind: boolean;
+  refused, stretches: PtrInt;
 begin
   ReadArgs;
   if (length(Args) < 2) or (BadOption <> '') then
   begin
     if BadOption <> '' then
       ConsoleWrite('unexpected option %', [BadOption]);
-    ConsoleWrite('usage: dictate [--realtime] [--hop s] [--left s] [--right s] ' +
-      '[--max-tokens n] [--quiet] <model folder> <file.wav> [language]');
+    ConsoleWrite('usage: dictate [--realtime | --flood] [--hop s] [--left s] ' +
+      '[--right s] [--pause s] [--min-speech s] [--pre-roll s] ' +
+      '[--max-stretch s] [--backlog s] [--max-tokens n] [--loop n] [--gap s] ' +
+      '[--quiet] <model folder> <file.wav> [language]');
     ExitCode := 2;
     exit;
   end;
@@ -185,38 +224,66 @@ begin
   packet := rate * PACKET_MS div 1000;
   if packet < 1 then
     packet := 1;
-  if samples = nil then
+  SetLength(buf, packet);
+  // the session: the file and the gap after it, Loops times
+  gap := Round(GapSeconds * rate);
+  period := length(samples) + gap;
+  total := period * Loops;
+  if total = 0 then
     stream.Finish; // no audio: only the end
   lags.Count := 0;
   text := '';
   busy := 0;
+  maxBacklog := 0;
+  refused := 0;
+  stretches := 0;
   pos := 0;
   finished := false;
-  total.Start;
+  wall.Start;
   start := GetTickCount64;
   repeat
-    if pos < length(samples) then
+    behind := false;
+    if pos < total then
     begin
       cnt := packet;
-      if cnt > length(samples) - pos then
-        cnt := length(samples) - pos;
+      if cnt > total - pos then
+        cnt := PtrInt(total - pos);
+      // the packet out of the session: samples of the file or of the gap
+      for i := 0 to cnt - 1 do
+      begin
+        at := PtrInt((pos + i) mod period);
+        if at < length(samples) then
+          buf[i] := samples[at]
+        else
+          buf[i] := 0;
+      end;
       if Realtime then
         // the packet is captured when its last sample is: wait for that
-        while GetTickCount64 - start < Int64(pos + cnt) * 1000 div rate do
+        while GetTickCount64 - start < (pos + cnt) * 1000 div rate do
           SleepHiRes(1);
-      if stream.Feed(@samples[pos], cnt) then
+      if stream.Feed(pointer(buf), cnt) then
         inc(pos, cnt)
-      else if not Quiet then
-        ConsoleWrite('  (the stream is behind: the packet waits)', ccYellow);
-      if pos >= length(samples) then
+      else
+      begin
+        inc(refused);
+        behind := true;
+        if not Quiet then
+          ConsoleWrite('  (the stream is behind: the packet waits)', ccYellow);
+      end;
+      if pos >= total then
         stream.Finish;
     end;
+    // with --flood, Process only once Feed refuses (or all is fed)
+    if Flood and not behind and (pos < total) then
+      continue;
     fedSeconds := pos / rate;
     repeat
       timer.Start;
       ev := stream.Process(u);
       took := timer.StopInMicroSec / 1e6;
       busy := busy + took;
+      if u.BacklogSeconds > maxBacklog then
+        maxBacklog := u.BacklogSeconds;
       case ev of
         aseUpdate:
           begin
@@ -242,6 +309,7 @@ begin
         aseStretchEnd:
           begin
             text := text + u.Committed;
+            inc(stretches);
             note := '';
             if not u.Stretch.Complete then
               note := ', not complete';
@@ -259,11 +327,13 @@ begin
   ConsoleWrite(text, ccWhite);
   ConsoleWrite('');
   ConsoleWrite('% s of audio in % (Process % s: % s per second of audio), ' +
-    '% updates', [Sec(length(samples) / rate), total.Stop, Sec(busy),
-    Sec(busy / (length(samples) / rate + 1e-9)), lags.Count]);
+    '% updates, % stretches', [Sec(total / rate), wall.Stop, Sec(busy),
+    Sec(busy / (total / rate + 1e-9)), lags.Count, stretches]);
   ConsoleWrite('lag of the committed text: %', [Spread(lags.Commit, lags.Count)]);
   ConsoleWrite('time of Process per update: %', [Spread(lags.Busy,
     lags.Count)]);
+  ConsoleWrite('backlog at most % s, % packets refused', [Sec(maxBacklog),
+    refused]);
   stream := nil; // the stream before the transcriber it holds
   intf := nil;
 end;

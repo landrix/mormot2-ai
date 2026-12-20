@@ -113,10 +113,17 @@ type
     procedure ParakeetTranscribe;
     /// slice L2: IAsrStream (TNativeAsrParakeetStream) on the clips: the
     // options and input refused, the backlog, no audio and silence, the text of
-    // Transcribe when no commit runs before the end (16 and 48 kHz), the same
-    // text and stretches for any packets and rhythm of Process, the token
-    // limit ending stretches
+    // Transcribe when no commit runs before the end (16 and 48 kHz, one stretch
+    // from row 0), the same text and stretches for any packets and rhythm of
+    // Process, the token limit ending stretches
     procedure ParakeetStream;
+    /// slice L3: the stretches of IAsrStream - the options refused, bursts of
+    // noise and speech against the idle and pause rules written apart (the
+    // pre-roll, a gap shorter than the pause, a burst shorter than the speech
+    // rule, sound in the first 100 ms), the text of a stretch as Transcribe on
+    // its audio, the longest stretch at its quietest boundary, the audio kept
+    // bounded in silence and in long speech
+    procedure ParakeetStretches;
     /// slice B4: the tokens of a piece (TParakeetText.TextIds) on scripted
     // steps and a small tokenizer (no model): the end token and the control
     // tokens give no text, an added digit does, the token limit, the length bound of the search
@@ -1828,6 +1835,20 @@ var
         result := false;
   end;
 
+  // the stretches follow each other, with or without a gap, all ended
+  function Ordered(const aOut: TStreamOutcome; aSeconds: double): boolean;
+  var
+    k: PtrInt;
+  begin
+    result := (aOut.Count > 0) and (aOut.Finished = aOut.Count) and
+      (aOut.Pieces[aOut.Count - 1].EndSeconds <= aSeconds);
+    for k := 0 to aOut.Count - 1 do
+      if (aOut.Pieces[k].EndSeconds <= aOut.Pieces[k].StartSeconds) or
+         ((k > 0) and
+          (aOut.Pieces[k].StartSeconds < aOut.Pieces[k - 1].EndSeconds)) then
+        result := false;
+  end;
+
 begin
   dir := ModelFolder('Parakeet stream');
   if dir = '' then
@@ -1884,15 +1905,15 @@ begin
   s.Finish; // a second Finish does nothing
   Check(FeedRefused(s, pointer(samples), 10), 'Feed after Finish');
   s := nil;
-  // no audio: aseFinished alone; silence: one stretch without text
+  // no audio: aseFinished alone; silence the same: the stream stays idle
   s := intf.OpenStream(16000, opt);
   s.Finish;
   Check((s.Process(u) = aseFinished) and (u.StretchId = 0) and
     (s.Process(u) = aseNone), 'no audio');
   s := nil;
   StreamRun(intf, samples, 16000, opt, 1600, 1600, seed, one);
-  CheckUtf8((one.Count = 1) and (one.Committed = '') and Chained(one, 4) and
-    one.Pieces[0].Complete, 'silence: %', [one.Stretches]);
+  CheckUtf8((one.Count = 0) and (one.Committed = '') and (one.Finished = 0),
+    'silence: %', [one.Stretches]);
   for i := 0 to 1 do
   begin
     if i = 0 then
@@ -1911,6 +1932,11 @@ begin
     opt.LeftSeconds := 300;
     opt.RightSeconds := 300;
     opt.MaxBacklogSeconds := 700;
+    // one stretch from row 0: a pre-roll back to the start, no pause, no
+    // longest stretch
+    opt.PreRollSeconds := 3600;
+    opt.PauseSeconds := 300;
+    opt.MaxStretchSeconds := 600;
     // the stream's last window is the whole clip: the rows of the offline
     // features, bit for bit (the text alone would hide a small difference)
     stream := TNativeAsrParakeetStream.Create(asr, 16000, 6, 3750, 3750, opt);
@@ -1971,7 +1997,7 @@ begin
   StreamRun(intf, audio, 16000, opt, 0, 0, seed, four); // only at the end
   CheckUtf8((one.Committed = three.Committed) and
     (one.Stretches = three.Stretches) and (one.Committed = four.Committed) and
-    (one.Stretches = four.Stretches) and Chained(one, length(audio) / 16000),
+    (one.Stretches = four.Stretches) and Ordered(one, length(audio) / 16000),
     'random packets: % / %', [three.Stretches, four.Stretches]);
   ok := (one.Committed = AsrJoin(one.Pieces, '')) and (one.Committed <> '') and
     (one.MaxBacklog <= 10) and (one.Refused = 0);
@@ -2001,7 +2027,8 @@ begin
   Check(OpenRefused(16000), 'below the floor of 0.24 s');
   opt.MaxBacklogSeconds := 0.24;
   Check(not OpenRefused(16000), 'the floor of 0.24 s');
-  // a stretch waiting for its cut: no checkpoint run made one (Right of 0 to
+  // a stretch waiting for its cut (from row 0, no pause): no checkpoint run
+  // made one (Right of 0 to
   // 3 rows, 1 to 4 tokens a stretch, de_long), so the search's end is set by
   // hand before the update at row 18: ended (a stopped search does nothing),
   // its last row 25 - the cut at 26, past e; then NextRow at the cut, as a
@@ -2009,6 +2036,8 @@ begin
   // on with e (24 at the update at 24), at 30 the stretch ends at 26 and the
   // next one goes on to the end of the audio
   AsrStreamOptionsInit(opt);
+  opt.PreRollSeconds := 3600;
+  opt.PauseSeconds := 300;
   stream := TNativeAsrParakeetStream.Create(asr, 16000, 6, 50, 1, opt);
   s := stream;
   Finalize(four);
@@ -2075,8 +2104,10 @@ begin
   AddConsole(FormatString('Parakeet stream de_long: % (word errors against ' +
     'the spoken text: %)', [one.Committed, WordErrors(one.Committed, spoken)]));
   // the token limit ends stretches: each of at most 3 tokens, the next one
-  // goes on from its CutFloor, the text still joined
+  // goes on from its CutFloor, the text still joined (from row 0, no pause)
   AsrStreamOptionsInit(opt);
+  opt.PreRollSeconds := 3600;
+  opt.PauseSeconds := 300;
   opt.Options.MaxNewTokens := 3;
   StreamRun(intf, audio, 16000, opt, 1600, 1600, seed, one);
   // the same stretches whatever the packets and the rhythm of Process: the
@@ -2098,6 +2129,458 @@ begin
       inc(k);
   end;
   CheckUtf8(ok and (k > 0), 'three tokens per stretch: %', [one.Stretches]);
+end;
+
+
+type
+  /// a stretch of the idle and pause rules in rows of 1280 samples (Stop -1:
+  // to the end of the audio)
+  TRuleStretch = record
+    Start, Stop: Int64;
+  end;
+  TRuleStretchDynArray = array of TRuleStretch;
+
+// the energy and the quiet judgement of every whole 10-ms frame of aAudio
+// (16 kHz), by TAsrQuiet in order
+procedure QuietFrames(const aAudio: TSingleDynArray; out aEnergy: TDoubleDynArray;
+  out aQuiet: TBooleanDynArray);
+var
+  q: TAsrQuiet;
+  f: PtrInt;
+begin
+  SetLength(aEnergy, length(aAudio) div ASR_QUIET_FRAME);
+  SetLength(aQuiet, length(aEnergy));
+  q := TAsrQuiet.Create;
+  try
+    for f := 0 to high(aEnergy) do
+    begin
+      aEnergy[f] := AsrFrameEnergy(@aAudio[f * ASR_QUIET_FRAME], ASR_QUIET_FRAME);
+      aQuiet[f] := q.Quiet(aEnergy[f]);
+    end;
+  finally
+    q.Free;
+  end;
+end;
+
+// the stretches of the idle and the pause rules over aQuiet, written apart
+// from the stream: a stretch opens once aSpeech frames in a row are not quiet,
+// at the row boundary at or before aPreRoll samples ahead of the first of them
+// (not before the last end); it ends at the row boundary nearest the middle of
+// the first aPause quiet frames in a row after its sound starts (halves up),
+// then the frames after that boundary are scanned again
+// - the stream may also cut at CutFloor or later and at the longest stretch:
+// the checks below choose options where neither happens
+function RuleStretches(const aQuiet: TBooleanDynArray;
+  aPause, aSpeech, aPreRoll: PtrInt): TRuleStretchDynArray;
+var
+  n, scan, run, f, first, last: PtrInt;
+  start, lastEnd, cut: Int64;
+begin
+  result := nil;
+  n := 0;
+  scan := 0;
+  lastEnd := 0;
+  repeat
+    run := 0;
+    first := -1;
+    for f := scan to high(aQuiet) do
+    begin
+      if aQuiet[f] then
+        run := 0
+      else
+        inc(run);
+      if run = aSpeech then
+      begin
+        first := f - run + 1;
+        break;
+      end;
+    end;
+    if first < 0 then
+      break; // idle to the end
+    start := Int64(first) * ASR_QUIET_FRAME - aPreRoll;
+    if start < 0 then
+      start := 0
+    else
+      start := start div 1280;
+    if start < lastEnd then
+      start := lastEnd;
+    cut := -1;
+    run := 0;
+    for f := first to high(aQuiet) do
+    begin
+      if aQuiet[f] then
+        inc(run)
+      else
+        run := 0;
+      if run = aPause then
+      begin
+        last := f - run + 1; // the first quiet frame of the pause
+        cut := (2 * Int64(last) * ASR_QUIET_FRAME + Int64(aPause) *
+          ASR_QUIET_FRAME + 1280) div 2560;
+        break;
+      end;
+    end;
+    SetLength(result, n + 1);
+    result[n].Start := start;
+    result[n].Stop := cut;
+    inc(n);
+    if cut < 0 then
+      break;
+    lastEnd := cut;
+    scan := cut * 8;
+  until false;
+end;
+
+// the stretches of a rule as text: start and end in seconds
+function RuleText(const aRule: TRuleStretchDynArray; aSeconds: double): RawUtf8;
+var
+  k: PtrInt;
+  stop: double;
+begin
+  result := '';
+  for k := 0 to high(aRule) do
+  begin
+    stop := aSeconds;
+    if aRule[k].Stop >= 0 then
+      stop := aRule[k].Stop * 0.08;
+    result := FormatUtf8('%% %'#10, [result, aRule[k].Start * 0.08, stop]);
+  end;
+end;
+
+// true when the stream gave the stretches of the rule, each ended, in order
+function RuleMet(const aOut: TStreamOutcome; const aRule: TRuleStretchDynArray;
+  aSeconds: double): boolean;
+var
+  k: PtrInt;
+  stop: double;
+begin
+  result := (aOut.Count = length(aRule)) and (aOut.Finished = aOut.Count);
+  if result then
+    for k := 0 to aOut.Count - 1 do
+    begin
+      stop := aSeconds;
+      if aRule[k].Stop >= 0 then
+        stop := aRule[k].Stop * 0.08;
+      if (Abs(aOut.Pieces[k].StartSeconds - aRule[k].Start * 0.08) > 1e-9) or
+         (Abs(aOut.Pieces[k].EndSeconds - stop) > 1e-9) then
+        result := false;
+    end;
+end;
+
+// the stretches of a stream as text: start and end in seconds
+function OutcomeText(const aOut: TStreamOutcome): RawUtf8;
+var
+  k: PtrInt;
+begin
+  result := '';
+  for k := 0 to aOut.Count - 1 do
+    result := FormatUtf8('%% %'#10, [result, aOut.Pieces[k].StartSeconds,
+      aOut.Pieces[k].EndSeconds]);
+end;
+
+// aSeconds of white noise (amplitude 0.1) from aAt seconds into aAudio
+procedure StreamBurst(var aAudio: TSingleDynArray; aAt, aSeconds: double;
+  var aSeed: cardinal);
+var
+  i: PtrInt;
+begin
+  for i := Round(aAt * 16000) to Round((aAt + aSeconds) * 16000) - 1 do
+    aAudio[i] := (integer(NextStreamSeed(aSeed) shr 16) - 32768) / 327680;
+end;
+
+procedure TTestInferParakeet.ParakeetStretches;
+var
+  dir: TFileName;
+  asr: TNativeAsrParakeet;
+  intf: IAsrStreamer;
+  opt: TAsrStreamOptions;
+  aopt: TAsrOptions;
+  res: TAsrResult;
+  samples, audio, burst, both: TSingleDynArray;
+  energy: TDoubleDynArray;
+  quiet: TBooleanDynArray;
+  rule: TRuleStretchDynArray;
+  rate, channels: integer;
+  one, two, three: TStreamOutcome;
+  seed: cardinal;
+  i, k, b, e, f, len: PtrInt;
+  start, stop: Int64;
+  kept: Int64;
+  peak, sum, best, seconds: double;
+  ok: boolean;
+  bad: RawUtf8;
+
+  // true when OpenStream refuses opt with EAsrError
+  function OpenRefused: boolean;
+  begin
+    result := false;
+    try
+      intf.OpenStream(16000, opt);
+    except
+      on EAsrError do
+        result := true;
+    end;
+  end;
+
+  // aAudio through a stream of hop 6, left 50 and right 19 rows (the
+  // defaults) in packets of 1600 samples, Process after each: the most audio
+  // the stream kept at once
+  function KeptRun(const aAudio: TSingleDynArray; out aOut: TStreamOutcome): Int64;
+  var
+    st: TNativeAsrParakeetStream;
+    s: IAsrStream;
+    pos, n, guard: PtrInt;
+    held: Int64;
+  begin
+    result := 0;
+    st := TNativeAsrParakeetStream.Create(asr, 16000, 6, 50, 19, opt);
+    s := st;
+    Finalize(aOut);
+    FillCharFast(aOut, SizeOf(aOut), 0);
+    aOut.Finished := -1;
+    pos := 0;
+    guard := 0;
+    while pos < length(aAudio) do
+    begin
+      n := MinPtrInt(1600, length(aAudio) - pos);
+      if s.Feed(@aAudio[pos], n) then
+      begin
+        inc(pos, n);
+        guard := 0;
+      end
+      else
+      begin
+        inc(aOut.Refused);
+        inc(guard);
+        if guard > 100 then
+          raise EAsrError.Create('KeptRun: the backlog does not shrink');
+      end;
+      StreamDrain(s, aOut);
+      held := TStreamAccess(st).fHeard - TStreamAccess(st).fAudioFirst;
+      if held > result then
+        result := held;
+    end;
+    s.Finish;
+    guard := 0;
+    repeat
+      StreamDrain(s, aOut);
+      inc(guard);
+    until (aOut.Finished >= 0) or (guard > 1000);
+    SetLength(aOut.Pieces, aOut.Count);
+  end;
+
+  // the energy of the four frames around row boundary aRow of the session
+  function Around(aRow: PtrInt): double;
+  var
+    g: PtrInt;
+  begin
+    g := aRow * 8 - 2;
+    result := energy[g] + energy[g + 1] + energy[g + 2] + energy[g + 3];
+  end;
+
+begin
+  dir := ModelFolder('Parakeet stretches');
+  if dir = '' then
+    exit;
+  asr := TNativeAsrParakeet.Create(dir);
+  intf := asr; // reference counted from here
+  seed := 777;
+  // the options refused: a pause and the sound of less than half a frame,
+  // a negative or not finite pre-roll, a longest stretch not past Right
+  AsrStreamOptionsInit(opt);
+  opt.PauseSeconds := 0.004; // 64 samples: less than half a frame
+  Check(OpenRefused, 'pause of no frame');
+  opt.PauseSeconds := 0.005; // 80 samples: half a frame, rounded up
+  Check(not OpenRefused, 'pause of half a frame');
+  AsrStreamOptionsInit(opt);
+  opt.MinSpeechSeconds := 0.004;
+  Check(OpenRefused, 'speech of no frame');
+  opt.MinSpeechSeconds := NanDouble;
+  Check(OpenRefused, 'speech NaN');
+  AsrStreamOptionsInit(opt);
+  opt.PreRollSeconds := -0.001;
+  Check(OpenRefused, 'pre-roll -0.001');
+  opt.PreRollSeconds := 0;
+  Check(not OpenRefused, 'no pre-roll');
+  opt.PreRollSeconds := 3601;
+  Check(OpenRefused, 'pre-roll of more than an hour');
+  opt.PreRollSeconds := NanDouble;
+  Check(OpenRefused, 'pre-roll NaN');
+  AsrStreamOptionsInit(opt);
+  opt.MaxStretchSeconds := 1.55; // 19 rows: not past Right of 19
+  Check(OpenRefused, 'longest stretch of Right');
+  opt.MaxStretchSeconds := 1.56; // 20 rows
+  Check(not OpenRefused, 'longest stretch a row past Right');
+  opt.MaxStretchSeconds := 3601;
+  Check(OpenRefused, 'longest stretch of more than an hour');
+  // bursts of noise between silences: the stretches of the rules - a
+  // stretch from the pre-roll before a burst to the middle of the pause after
+  // it, a gap shorter than the pause inside a stretch, a burst shorter than
+  // the speech rule giving none; then a burst in the first 100 ms (no noise
+  // estimate yet: the floor alone) - with the pre-roll of 0.3 s the
+  // boundaries below were worked out for
+  AsrStreamOptionsInit(opt);
+  opt.PreRollSeconds := 0.3;
+  SetLength(burst, 16000 * 81 div 10);
+  StreamBurst(burst, 1.0, 1.5, seed);
+  StreamBurst(burst, 3.7, 0.5, seed);
+  StreamBurst(burst, 4.5, 0.5, seed);
+  StreamBurst(burst, 7.0, 0.1, seed);
+  QuietFrames(burst, energy, quiet);
+  rule := RuleStretches(quiet, 80, 20, 4800);
+  // the rule itself, against the boundaries worked out by hand: 8.75 rows
+  // down to 8, the middle 36.25 rows to 36; 42.5 down to 42, the middle
+  // 67.5 rows up to 68
+  CheckUtf8((length(rule) = 2) and (rule[0].Start = 8) and (rule[0].Stop = 36) and
+    (rule[1].Start = 42) and (rule[1].Stop = 68), 'the rule on the bursts: %',
+    [RuleText(rule, 8.1)]);
+  StreamRun(intf, burst, 16000, opt, 1600, 1600, seed, one);
+  CheckUtf8(RuleMet(one, rule, 8.1), 'bursts: % against the rule %',
+    [OutcomeText(one), RuleText(rule, 8.1)]);
+  // the same stretches whatever the packets and the rhythm of Process
+  StreamRun(intf, burst, 16000, opt, 0, 16000, seed, two);
+  opt.MaxBacklogSeconds := 3600;
+  StreamRun(intf, burst, 16000, opt, 0, 0, seed, three);
+  CheckUtf8((two.Stretches = one.Stretches) and (three.Stretches = one.Stretches),
+    'bursts in other rhythms: % / %', [two.Stretches, three.Stretches]);
+  // a pre-roll longer than the pause: no pause is looked for before the sound
+  // starts; the second stretch starts at the first's end (33.75 rows down to
+  // 33, before it)
+  AsrStreamOptionsInit(opt);
+  opt.PreRollSeconds := 1;
+  rule := RuleStretches(quiet, 80, 20, 16000);
+  StreamRun(intf, burst, 16000, opt, 1600, 1600, seed, one);
+  CheckUtf8((length(rule) = 2) and (rule[0].Start = 0) and (rule[0].Stop = 36) and
+    (rule[1].Start = 36) and (rule[1].Stop = 68) and RuleMet(one, rule, 8.1),
+    'bursts, pre-roll 1 s: % against the rule %', [OutcomeText(one),
+    RuleText(rule, 8.1)]);
+  AsrStreamOptionsInit(opt);
+  opt.PreRollSeconds := 0.3;
+  SetLength(both, 16000 * 3);
+  StreamBurst(both, 0, 1.0, seed);
+  QuietFrames(both, energy, quiet);
+  rule := RuleStretches(quiet, 80, 20, 4800);
+  StreamRun(intf, both, 16000, opt, 1600, 1600, seed, one);
+  CheckUtf8((length(rule) = 1) and (rule[0].Start = 0) and (rule[0].Stop = 18) and
+    RuleMet(one, rule, 3), 'a burst from the start: % against the rule %',
+    [OutcomeText(one), RuleText(rule, 3)]);
+  // a minute of silence: no stretch, never behind, the audio kept bounded by
+  // the pre-roll, the speech rule, a row and the second Trim waits for
+  SetLength(samples, 16000 * 60);
+  AsrStreamOptionsInit(opt);
+  opt.MaxBacklogSeconds := 3;
+  kept := KeptRun(samples, one);
+  CheckUtf8((one.Count = 0) and (one.Finished = 0) and (one.Refused = 0) and
+    (kept <= Round(opt.PreRollSeconds * 16000) + 3200 + 1280 + 16000 + 1600 +
+      160),
+    'a minute of silence: % stretches, % refused, % samples kept',
+    [one.Count, one.Refused, kept]);
+  // de_long with two seconds of silence after it
+  InferWavLoad(ClipFolder + 'de_long.wav', samples, rate, channels);
+  InferResample(pointer(samples), length(samples), rate, 16000, audio);
+  len := length(audio);
+  SetLength(audio, len + 32000);
+  FillCharFast(audio[len], 32000 * SizeOf(single), 0);
+  seconds := length(audio) / 16000;
+  peak := 0;
+  for k := 0 to high(audio) do
+    if Abs(audio[k]) > peak then
+      peak := Abs(audio[k]);
+  if not CheckUtf8(peak <= 1, 'de_long: peak %', [peak]) then
+    exit; // the level rule would change the frames the rule below reads
+  QuietFrames(audio, energy, quiet);
+  // the pause rule on speech: Right and Left cover the clip, so no committed
+  // search runs before a cut - every stretch ends at its pause, and its text is
+  // the text of Transcribe on its own audio (the final search reads the frames
+  // of the stretch's audio)
+  AsrOptionsInit(aopt);
+  aopt.PieceSeconds := 300;
+  for i := 0 to 1 do
+  begin
+    AsrStreamOptionsInit(opt);
+    opt.HopSeconds := 1.2;
+    opt.LeftSeconds := 300;
+    opt.RightSeconds := 300;
+    opt.MaxStretchSeconds := 600;
+    opt.MaxBacklogSeconds := 700;
+    if i = 1 then
+      opt.PauseSeconds := 0.4; // two stretches, the second from the first's end
+    rule := RuleStretches(quiet, Round(opt.PauseSeconds * 100),
+      20, Round(opt.PreRollSeconds * 16000));
+    StreamRun(intf, audio, 16000, opt, 1600, 1600, seed, one);
+    ok := RuleMet(one, rule, seconds) and (length(rule) = i + 1);
+    CheckUtf8(ok, 'de_long, pause % s: % against the rule %',
+      [opt.PauseSeconds, OutcomeText(one), RuleText(rule, seconds)]);
+    if ok then
+      for k := 0 to one.Count - 1 do
+      begin
+        start := Round(one.Pieces[k].StartSeconds * 16000);
+        stop := Round(one.Pieces[k].EndSeconds * 16000);
+        asr.Transcribe(@audio[start], stop - start, 16000, aopt, res);
+        CheckUtf8((one.Pieces[k].Text = res.Text) and
+          (one.Pieces[k].Tokens = res.Tokens) and one.Pieces[k].Complete,
+          'de_long, pause % s, stretch %: "%" <> "%"', [opt.PauseSeconds, k,
+          one.Pieces[k].Text, res.Text]);
+      end;
+    if i = 1 then
+    begin
+      // the cut does not depend on the update that finds the pause
+      opt.HopSeconds := 0.48;
+      StreamRun(intf, audio, 16000, opt, 0, 16000, seed, two);
+      CheckUtf8(two.Stretches = one.Stretches, 'de_long, pause 0.4 s, hop ' +
+        '0.48 s: %', [two.Stretches]);
+    end;
+  end;
+  AddConsole(FormatString('Parakeet stretches de_long, pause 0.4 s: %',
+    [one.Stretches]));
+  // the longest stretch: no pause, the stretch from row 0 - each cut at the
+  // update at e = 54 rows (the first hop past 50), at the quietest row
+  // boundary: below every later one up to e - 1 (the earlier ones may lie
+  // below CutFloor); the next stretch opens at once, the audio kept bounded
+  // by the stretch, a hop, a row of margin, the second Trim waits for and a
+  // packet
+  AsrStreamOptionsInit(opt);
+  opt.PauseSeconds := 300;
+  opt.PreRollSeconds := 3600;
+  opt.MaxStretchSeconds := 4;
+  kept := KeptRun(audio, one);
+  ok := (one.Count >= 4) and (one.Finished = one.Count) and
+    (one.Pieces[0].StartSeconds = 0) and
+    (one.Pieces[one.Count - 1].EndSeconds = seconds) and
+    (kept <= (54 + 6 + 1) * 1280 + 16000 + 1600);
+  bad := '';
+  for k := 0 to one.Count - 2 do
+  begin
+    b := Round(one.Pieces[k].EndSeconds / 0.08);
+    e := Round(one.Pieces[k].StartSeconds / 0.08) + 54;
+    // the cut at or after CutFloor, which is at least e - Right (the committed
+    // search paused there)
+    if (one.Pieces[k + 1].StartSeconds <> one.Pieces[k].EndSeconds) or
+       (b >= e) or (b < e - 19) then
+      ok := false
+    else
+    begin
+      best := Around(b);
+      for f := b + 1 to e - 1 do
+      begin
+        sum := Around(f);
+        if sum <= best then
+          bad := FormatUtf8('% %:%', [bad, k, f]);
+      end;
+      // and not louder than the earlier boundaries from e - 16 on: CutFloor
+      // lies at or before them (the committed search steps only from rows
+      // before e - Right of 19 rows, a step jumps at most four rows, and the
+      // last token lies on a row it stepped from) - from e - 19 to e - 17 it
+      // may lie either side, so those are not compared
+      for f := e - 16 to b - 1 do
+        if Around(f) < best then
+          bad := FormatUtf8('% %<%', [bad, k, f]);
+    end;
+  end;
+  CheckUtf8(ok and (bad = ''), 'longest stretch of 4 s: % samples kept, ' +
+    'quieter later boundaries%, %', [kept, bad, one.Stretches]);
+  AddConsole(FormatString('Parakeet stretches de_long, longest 4 s: % ' +
+    'stretches, % samples kept at most: %', [one.Count, kept, one.Committed]));
 end;
 
 

@@ -140,6 +140,8 @@ type
     procedure Split;
     /// AsrJoin and AsrNoSpaces
     procedure Join;
+    /// TAsrQuiet against the rule computed anew for every frame
+    procedure Quiet;
   end;
 
   /// the text side of Qwen3-ASR against asr-qwen3-text (and the prompts and
@@ -1213,6 +1215,107 @@ begin
   Check(AsrFinite(0) and AsrFinite(-1e308) and not AsrFinite(NanDouble) and
     not AsrFinite(DoubleBits($7ff0000000000000)) and
     not AsrFinite(DoubleBits(Int64($fff0000000000000))), 'AsrFinite');
+end;
+
+procedure TTestAsrApi.Quiet;
+var
+  q: TAsrQuiet;
+  e, sorted: TDoubleDynArray;
+  s: TSingleDynArray;
+  i, j, k, n, first, bad, quiet: PtrInt;
+  seed: cardinal;
+  noise, limit, x: double;
+  raised: boolean;
+begin
+  // a sequence of levels with long stretches of equal values (ties), steps
+  // below and above the floor, and a silence of zeros
+  SetLength(e, 3500);
+  seed := 7;
+  for i := 0 to high(e) do
+  begin
+    seed := cardinal((Int64(seed) * 1664525 + 1013904223) and $ffffffff);
+    case (i div 250) mod 5 of
+      0: x := 0;                             // digital silence
+      1: x := 1e-5 * (seed and 7);           // below the floor, ties
+      2: x := 0.01 + (seed and $ffff) / 65536; // sound
+      3: x := 0.002;                         // constant: all equal
+    else
+      x := (seed and $ff) * 1e-4;            // around the floor
+    end;
+    e[i] := x;
+  end;
+  q := TAsrQuiet.Create;
+  try
+    bad := 0;
+    quiet := 0;
+    for i := 0 to high(e) do
+    begin
+      // the rule anew: the frames before, at most the last 1000, sorted
+      first := i - ASR_QUIET_HISTORY;
+      if first < 0 then
+        first := 0;
+      n := i - first;
+      SetLength(sorted, n);
+      for j := 0 to n - 1 do
+        sorted[j] := e[first + j];
+      for j := 1 to n - 1 do // insertion sort: small and plain
+      begin
+        x := sorted[j];
+        k := j - 1;
+        while (k >= 0) and (sorted[k] > x) do
+        begin
+          sorted[k + 1] := sorted[k];
+          dec(k);
+        end;
+        sorted[k + 1] := x;
+      end;
+      if n < ASR_QUIET_MIN_HISTORY then
+        noise := 0
+      else
+        noise := sorted[n div 10];
+      limit := ASR_QUIET_FACTOR * noise;
+      if limit < ASR_QUIET_FLOOR then
+        limit := ASR_QUIET_FLOOR;
+      if q.Noise <> noise then
+        inc(bad);
+      if q.Quiet(e[i]) <> (e[i] < limit) then
+        inc(bad);
+      if e[i] < limit then
+        inc(quiet);
+    end;
+    CheckUtf8((bad = 0) and (q.Frames = length(e)) and (quiet > 500) and
+      (quiet < length(e) - 500), '% frames differ from the rule, % quiet',
+      [bad, quiet]);
+    raised := false;
+    try
+      q.Quiet(-1);
+    except
+      on EAsrError do
+        raised := true;
+    end;
+    Check(raised, 'a negative energy');
+  finally
+    q.Free;
+  end;
+  // the first frames: no noise yet, the floor alone
+  q := TAsrQuiet.Create;
+  try
+    Check(not q.Quiet(ASR_QUIET_FLOOR) and q.Quiet(ASR_QUIET_FLOOR * 0.99),
+      'the floor');
+    for i := 1 to ASR_QUIET_MIN_HISTORY - 3 do
+      q.Quiet(1);
+    Check((q.Noise = 0) and not q.Quiet(1) and (q.Noise = 1) and q.Quiet(9),
+      'the noise from the 100th frame on');
+  finally
+    q.Free;
+  end;
+  SetLength(s, 4);
+  s[0] := 0.5;
+  s[1] := -0.5;
+  s[2] := 0.25;
+  s[3] := 0;
+  Check((AsrFrameEnergy(pointer(s), 4) = 0.5625) and
+    (AsrFrameEnergy(pointer(s), 0) = 0), 'the energy of a frame');
 end;
 
 procedure TTestAsrApi.Join;

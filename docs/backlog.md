@@ -116,10 +116,26 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   auf `de_dictation` gleich der L0b-Simulation, Zeichen für Zeichen (mit
   `--max-tokens 2000`). M5 Pro: 0,76 s
   Rechenzeit je Audiosekunde, Commit-Verzögerung je Update im Mittel 1,84 s, max 1,92 s.
-  Bis L3 endet eine Strecke nur an einem Endtoken, am Zeilenbudget oder am Tokenlimit: mit
-  `MaxNewTokens` 512 endet die erste auf `de_dictation` nach 99,7 s mitten im Wort
-  ("Euro net").
-  Nächster Schritt: L3 (Pausenregel, längste Strecke, Leerlauf, begrenzter Speicher).
+  L3 erledigt (2026-12-20): Strecken - Leerlauf (`TAsrQuiet`: 10-ms-Frames, Boden
+  -60 dBFS, Faktor 10 über dem 10-%-Rauschwert), Pausenregel (Schnitt in der Pausenmitte,
+  danach Leerlauf), längste Strecke (leiseste Zeilengrenze), PreRoll, begrenzter Speicher;
+  neue Optionen `PauseSeconds` 0,8, `MinSpeechSeconds` 0,2, `PreRollSeconds` 0,3,
+  `MaxStretchSeconds` 30. Geprüft gegen die im Test getrennt geschriebenen Regeln (Bursts,
+  `de_long`), Streckentext gleich `Transcribe` auf dem Streckenaudio, fünf Gegenproben.
+  Mac: eine Stunde Audio (`dictate --loop 22 --gap 4`) mit 5,09 GB Spitzenspeicher wie bei
+  160 s und unverändertem Lag (Mittel 1,68 s, max 1,92 s); `--flood` (Rückstau an der
+  Grenze, 58 abgelehnte Pakete) gibt denselben Text.
+  Offen: Qualitätsgrenze weiter nicht gezeigt. Der Strom verliert Wörter, die offline
+  stehen, und wo, hängt vom Zeilenraster ab (PreRoll 0,3 s: "Baustellenbericht",
+  "Gefälle"; 0,5 s: "zwölf Pressfittings, Bogen 90 Grad" und das Ende von `de_long` - ein
+  späteres Fenster schreibt "ab sieben." fest, danach kein Token mehr; kein Wert vermeidet
+  es). Zahlen brechen weiter ("vier
+  hundert neunundachtzig,90"). Nächster Schritt: untersuchen, warum ein Fenster ein
+  Satzende festschreibt, das ein früheres nicht hatte (Kandidaten: längeres `Right`,
+  Commit nicht über ein Satzzeichen, das erst das letzte Fenster bringt) - Messung vor
+  Entscheidung.
+  Nächster Schritt: L4 nur, wenn nötig (die CPU hält eine Sitzung in Echtzeit, 0,58 s je
+  Audiosekunde); sonst L5 (mehrere Ströme) - Nutzerentscheidung.
   Nutzerentscheidungen (2026-12-16): Ziele ~1 s / ~2,5 s bestätigt; Gerät oder Server je
   nach Einsatz; erst 1-2 gleichzeitige Diktate; L6 ja, nach Messungen; neue Testaufnahme
   ja (aufgenommen 2026-12-17). GPU-Encoder (A5 Schritt 2) wird voraussichtlich mit L4 nötig;
