@@ -157,6 +157,15 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   (Hop 1,04 s: 1,05 s), in Echtzeit mit Hop 1,04 s und 12 Threads wächst der Lag bis
   26,6 s - keine Live-Sitzung auf der CPU; dort braucht es L4 (Adreno) oder einen
   Server. Texte beim Standard-Hop wortgleich mit dem i9.
+  Für den Laptop (Einschätzung 2026-12-21, nicht gemessen): L4 brächte dort wohl wenig,
+  solange die Shader nicht auf die Adreno abgestimmt sind - beim Prefill ist die Adreno
+  mit unseren Shadern langsamer als die CPU (siehe "Adreno-Tempo" unten: 368 gegen 639
+  Tokens/s), und der Encoder ist dieselbe Art Arbeit; die Matrix-Einheiten aus B31
+  greifen dort nicht. Günstigerer Hebel: Der Parakeet-Encoder rechnet in F32 (es gibt
+  keine Q8_0-Option), ein Encoder in Q8_0 auf der CPU (NEON-Dotprod) könnte die
+  Zeit spürbar senken. Erst messen (Zeit und Text gegen F32 auf `de_dictation`), dann
+  entscheiden; L4 zuerst für RTX und Mac. Das Parakeet-Modell ist auf dem Laptop
+  wieder gelöscht (für die Messung von der RTX holen: `D:\Temp\ai-infer\vendor\models`).
   Nächster Schritt (Nutzerentscheidung): zwei gleichzeitige Diktate per `Hop` 1,04 s auf
   der CPU, oder L4 (Encoder auf der GPU) für zwei Sitzungen beim Standard-Hop.
   Revision am Abschnittsende gebaut (2026-12-21, Nutzerentscheidung; Details in
