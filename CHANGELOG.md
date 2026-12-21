@@ -391,6 +391,16 @@ the full reports of the inference engine are in
 
 ### Fixed
 
+- **Half floats of `addnorm` (`-DXHALF`) match `tohalf.comp` on the RX 9060 XT** (B31; PR #7
+  by flydev): one value of 4096 in check #15 of `HalfWritingKernelsMatchPlain`, a float
+  exactly halfway between two half floats, came out as the other neighbour. Each half float
+  is now converted from the bits of its float or'ed with a zero known only at run time
+  (`p.splits >> 31`), so from the value as stored in `y`; only the three `SPV_ADDNORM*_XH`
+  constants change (rebuilt with glslang 15.1.0, the plain builds are byte for byte the
+  same). The test prints the first differing values. Checked on the RX 9060 XT (Delphi 13,
+  FPC 3.2.3) by flydev, on the RTX 5090 (FPC 3.2.2 and Delphi 13, 63 assertions in the
+  check) and the M5 Pro (MoltenVK, no matrix units there, so no assertion in that check).
+
 - **Parakeet writes digits** (B30, B4): `TParakeetText` dropped every added token of
   `tokenizer.json`, the digits 0 to 9 among them (added tokens there, not special), so
   "15 mm" came out as " mm". Now only the control tokens (special, or reading `<...>`)

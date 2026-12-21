@@ -384,16 +384,8 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
     pp2048, 512 Gruppen kosten 20 % bei pp512.
   - `LAI_CM_HALF` und `LAI_FOLD_SUMS` helfen auch dort (etwa +5 % und +1,5 % bei pp512).
   - Token-Hashes auf beiden Builds gleich und gleich wie bei 0.1.0.
-  - **Offen: ein Test schlägt auf der RX 9060 XT fehl** (zweimal gleich):
-    `HalfWritingKernelsMatchPlain`, Fall #15, `addnorm` 2 × 2048 in Gruppen zu 64: „the half
-    floats“. Die floats sind bitgleich zum schlichten Build, nur die Halbfloats weichen von
-    dem ab, was `tohalf.comp` daraus macht; die übrigen Formen und Gruppengrößen bestehen.
-    flydevs Vermutung (nicht geprüft): eine andere Rundung des AMD-Compilers bei der
-    Umwandlung. Nächster Schritt: am Kernel vergleichen, wie `addnorm.comp` (`-DXHALF`) und
-    `tohalf.comp` nach f16 umwandeln (dieselbe Funktion, dieselbe Rundung?), und den Test
-    die abweichenden Werte ausgeben lassen; beheben über einen gemeinsamen Umwandlungsweg,
-    nicht über eine Toleranz. Prüfen kann es nur flydev (er baut einen Zugang zu seiner
-    Radeon auf Abruf).
+  - Der Fehlschlag von `HalfWritingKernelsMatchPlain` (Fall #15, `addnorm` 2 × 2048) auf der
+    RX 9060 XT ist mit PR #7 von flydev behoben (gemergt 2026-12-21), siehe CHANGELOG.
 - **Offen P3:** CUDA über Tensor-Core-`mma`.
 - **Messen:** pp512 gegen llama.cpp auf der RTX (Bench-Ordner `D:\Temp\ai-infer\flybench`
   mit `llama-bench.exe` b12977 und der Modelldatei). Eine AMD-Karte haben wir nicht; flydev
