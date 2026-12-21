@@ -95,7 +95,7 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   war gedrosselt gemessen), `Right` 0,48 s unbrauchbar, ab ~1 s nah am Offline-Text,
   Abweichungen meist Zahlenschreibweise (Normierung b/c mit echten Fehlern); Startwerte
   Hop 0,48 s, Left 4 s, Right 1,52 s, Normierung a.
-  Offen aus L0a: Snapdragon-Laptop (Modell fehlt dort). Neue Testaufnahme
+  Snapdragon-Laptop gemessen (2026-12-21, siehe L5 unten). Neue Testaufnahme
   `tests/data/asr/de_dictation.wav` (160 s, CC0, 2026-12-17) liegt vor.
   L1 erledigt (2026-12-17): fortsetzbare Suche (`TParakeetGreedy.Resume`,
   `TParakeetState`), die Offline-Suche läuft darüber; Prüfungen grün auf Mac FPC,
@@ -152,6 +152,11 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   i9 - eine Sitzung beim Standard-Hop (Lag 3,0 / 4,6 s), zwei kosten das Doppelte (223 s
   statt 110 s) und fallen in Echtzeit zurück (Lag bis 76 s), mit `Hop` 1,04 s halten zwei
   Schritt (Lag im Mittel 4,2 und 4,3 s, max 9,0 s); Texte der Sitzungen gleich.
+  Snapdragon X Elite (2026-12-21, FPC 3.3.1 aarch64-win64, CPU): Encoder etwa 2,5-mal so
+  langsam (0,13-0,16 s je Fenstersekunde); ein Strom braucht 1,79 s je Sekunde Audio
+  (Hop 1,04 s: 1,05 s), in Echtzeit mit Hop 1,04 s und 12 Threads wächst der Lag bis
+  26,6 s - keine Live-Sitzung auf der CPU; dort braucht es L4 (Adreno) oder einen
+  Server. Texte beim Standard-Hop wortgleich mit dem i9.
   Nächster Schritt (Nutzerentscheidung): zwei gleichzeitige Diktate per `Hop` 1,04 s auf
   der CPU, oder L4 (Encoder auf der GPU) für zwei Sitzungen beim Standard-Hop.
   Revision am Abschnittsende gebaut (2026-12-21, Nutzerentscheidung; Details in

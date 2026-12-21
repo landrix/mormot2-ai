@@ -335,12 +335,13 @@ switched off):
 | M5 Pro, FPC | 0.12 s | 0.24 s | 0.35 s | 0.47 s | 1.08 s |
 | i9, FPC | 0.13 s | 0.22 s | 0.32 s | 0.44 s | 1.11 s |
 | i9, Delphi 13 | 0.13 s | 0.24 s | 0.38 s | 0.51 s | 1.21 s |
+| Snapdragon X Elite, FPC 3.3.1 | 0.29 s | 0.51 s | 0.83 s | 1.14 s | 2.78 s |
 
-About 0.055 to 0.06 s per second of window on both machines (the M5 Pro gave 0.055 in
+About 0.055 to 0.06 s per second of window on the M5 Pro and the i9 (the M5 Pro gave 0.055 in
 an earlier run of the same build); the front end adds about 0.012 s per second (and is
 computed once per frame in a stream). An update costs `(Left + Hop + Right) * 0.06 s`,
 per second of audio that divided by `Hop`: with the starting values below (window 6 s,
-`Hop` 0.48 s) about 0.75 s per second of audio: one session per machine on the CPU,
+`Hop` 0.48 s) about 0.75 s per second of audio: one session per machine on the CPU of these two,
 since the encoder calls of all sessions are serialised. The simulation measures 0.64 s
 per second for these values on `de_long` (column `enc/s`, every update encoded; the
 windows near the start are shorter). Two sessions (decision 3) need about 1.5 s per
@@ -407,8 +408,9 @@ statistic, no state; b and c are kept for L0b). Lag by the design's worst case (
 about 0.83 s tentative and 2.35 s committed on the M5 Pro (window 6 s: 0.35 s encoder);
 measured per token in L0b (below). Two clips are too few
 to tune more finely; the new recording (decision 5, `de_dictation`, 160 s) is there for
-L0b and L3. Not
-measured yet: the Snapdragon laptop (the model is not on it).
+L0b and L3. The Snapdragon laptop (measured on 2026-12-21, row above) needs about 0.13 to
+0.16 s per second of window, two and a half times the others; see "Several streams" for
+what that means for a live session there.
 
 ## Measurements (L0b, 2026-12-17)
 
@@ -477,8 +479,8 @@ commit lag meets its target; the tentative lag only in the mean; the quality bou
 (Quality, above) is **not** shown: on `de_long` the stream has 4 word errors against the
 spoken text where the offline pass has none (bound: one more), mostly the form of numbers,
 which the bench does not report apart yet; on `de_dictation` 90 against 104. L2 and L3 have
-to show it with stretches and numbers counted apart. Not measured yet: the Snapdragon
-laptop.
+to show it with stretches and numbers counted apart. The Snapdragon laptop: see "Several
+streams".
 
 ## Built in L2 (2026-12-18)
 
@@ -851,6 +853,16 @@ every run, the committed text and the revisions (compared with the runs of one s
 An earlier measurement there, while simulator and emulator tests of other jobs ran (load
 average above 100), took 349 s once and 229 s later for the same run of two streams; it
 is left out.
+
+**The Snapdragon laptop** (Snapdragon X Elite X1E80100, 12 cores, on mains power, FPC
+3.3.1 aarch64-win64, CPU; measured on 2026-12-21 with the revision in place) does not
+serve a live session on the CPU. One stream as fast as it goes needs 1.79 s of `Process`
+per second of audio at the default hop (287 s for the 160 s of `de_dictation`; an update
+0.85 s, a stretch end 3.24 s in the mean), 1.05 s with `Hop` 1.04 s (168 s). In real
+time with `Hop` 1.04 s and all 12 threads (8 by default; 12 save about 5 % of the
+encoder time) the commit lag grows to 26.6 s (mean 13.3 s). At the default hop the
+committed text and the revisions are those of the i9, word for word. A live
+session there needs the encoder on its GPU (L4) or a server.
 
 **The lock.** `Process` holds the transcriber's lock for its updates and final searches.
 It is not what keeps two streams correct: the encoder computes in buffers of its own
