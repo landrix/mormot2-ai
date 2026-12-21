@@ -177,8 +177,10 @@ type
 
   /// what IAsrStream.Process gives
   // - aseNone: nothing due; aseUpdate: new committed and tentative text;
-  // aseStretchEnd: a stretch ended (its rest committed); aseRevision: a
-  // second pass over a stretch (not given yet); aseFinished: the stream ended
+  // aseStretchEnd: a stretch ended (its rest committed); aseRevision: the
+  // stretch of the last aseStretchEnd searched anew as a whole (an engine
+  // that gives it gives it by the next Process, for every stretch end);
+  // aseFinished: the stream ended
   TAsrStreamEvent = (aseNone, aseUpdate, aseStretchEnd, aseRevision, aseFinished);
 
   /// an event of a stream
@@ -194,7 +196,9 @@ type
     /// aseUpdate: the whole tentative text after the committed one: replace
     // the last one with it; empty in the other events
     Tentative: RawUtf8;
-    /// aseStretchEnd: the stretch with its whole text
+    /// aseStretchEnd: the stretch with its whole committed text; aseRevision:
+    // the same stretch with the text of the new search - offer it in place of
+    // the stretch's committed text
     Stretch: TAsrPiece;
     /// the audio processed, the end of the committed audio, and the audio fed
     // but not committed, in seconds
@@ -222,8 +226,8 @@ type
     // exception leaves the stream broken (every later call raises EAsrError)
     function Process(out aUpdate: TAsrStreamUpdate): TAsrStreamEvent;
     /// the end of the audio (same thread rules as Feed): the next Process
-    // calls give the rest, the last stretch end and then aseFinished; a
-    // second Finish does nothing
+    // calls give the rest, the last stretch end (and its revision) and then
+    // aseFinished; a second Finish does nothing
     procedure Finish;
   end;
 

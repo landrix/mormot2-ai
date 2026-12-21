@@ -7,7 +7,8 @@ measured (2026-12-17, starting values kept, quality bound not shown yet); L2 bui
 idle, pause and longest stretch - see "Built in L3"); word loss looked into (2026-12-20:
 `Right` 3 s, the final search over the whole stretch - see "Word loss"); L5 measured
 (2026-12-21, on the i9: one live session on the CPU, two with `Hop` 1.04 s - see
-"Several streams"). Decided by the
+"Several streams"); the revision at a stretch end built (2026-12-21, see "Revision").
+Decided by the
 user: live dictation
 comes. Builds on
 [native-asr.md](native-asr.md) (Qwen3-ASR and Parakeet TDT behind `IAsrTranscriber`,
@@ -22,9 +23,10 @@ a note, a measurement or a report on a phone or laptop, minutes long, with pause
 Two kinds of text:
 
 - **Tentative**: may still change; replaced on every update.
-- **Committed**: never changes again in the stream. (An optional second pass, L6, may
-  offer a better text for a finished stretch as a separate event; the consumer decides
-  whether to use it. The committed text itself stays as it was.)
+- **Committed**: never changes again in the stream. (After every stretch end the stream
+  offers the stretch searched anew as a whole, as a separate event (`aseRevision`, see
+  "Revision"); the consumer decides whether to use it. The committed text itself stays
+  as it was.)
 
 Lag, as the design gives it (worst case inside a stretch, without backlog; the opening of
 a stretch adds `MinSpeechSeconds`, see Units and clocks):
@@ -67,7 +69,7 @@ Parakeet TDT (v3 or Ultra) is the live engine:
 Qwen3-ASR stays the offline model. Its decoder generates the whole text of a piece
 autoregressively, so redoing it every few hundred milliseconds costs many times more, and
 its text has no frame per token. It may serve as an optional second pass per stretch
-(L6).
+(L6, in place of Parakeet's own revision).
 
 ## The problem: Parakeet is an offline model
 
@@ -316,8 +318,9 @@ search past the heard rows), the cut waits for the update at which `e` reaches
 
 The stream keeps the audio of the open stretch from its start (built so in L3: a pause or
 longest-stretch cut searches its own audio again), the frames from `CommitEnd - Left` on, the tokens of the open stretch and the idle audio above: memory is bounded
-by the longest stretch, not by the session. (With L6 on, the whole audio of the open
-stretch is kept, and that of the stretches waiting for their second pass, at most
+by the longest stretch, not by the session. (The revision of a stretch (see "Revision")
+runs at the stretch's end on its audio, so it keeps nothing longer. With L6 on,
+the whole audio of the stretches waiting for their second pass would be kept, at most
 `MaxPendingRevisions` of them; when more end, the oldest waiting one gets no second
 pass. The waiting revisions come before `aseFinished`.)
 
@@ -846,6 +849,60 @@ alone. Counterproof: the feature buffer of the window shared by the streams, wit
 lock, fails it (one session stops with an access violation in the run of v3; the run of
 Ultra passed - a race is not met every time).
 
+## Revision (2026-12-21)
+
+After the word-loss changes the stream still lost facts the offline pass of a stretch has.
+To count them, a script (not in the repository) looks for 42 facts of `de_dictation`
+(numbers, measures, prices, the phone number, dates, names), each in digit or word form;
+the word edits against the spoken text count a number written in digits as wrong, since
+the spoken text spells numbers out. Where they went: at a commit seam of the windows. A
+window commits the first part of a number and leaves the rest tentative; the next window
+reads the rest differently ("fünfundsechz" committed, the tentative text "~ig über";
+"Januar 20" committed, the tentative text "~27."; "Position drei" committed, the
+tentative text "~ Komma zwei"). The pass over the whole stretch has them.
+
+**Built**: after every stretch end the stream searches the stretch again from its first
+row over the rows of its own audio up to its end, encoded as one window from the first
+row - the rows of the final search, which is encoded so since "Word loss"; a stretch
+that ended at the end of a committed search has no final search and is encoded for it.
+The search runs as `Transcribe` runs on one piece: the offline length bound, the per-row
+budget off, `MaxNewTokens` of the stretch. The next `Process` gives it as `aseRevision`
+with the stretch's `StretchId`, its start and end, the text, tokens and completeness in
+`Stretch`, and no `Committed` text; then the stream goes on. The committed text is not
+changed: a consumer that wants the better text replaces the stretch's committed text with
+the revision. Every stretch end has its revision, also the last one before `aseFinished`.
+
+**Measured** (`dictate`, the i9, FPC, CPU, the defaults; facts of 42 and word edits on
+`de_dictation` against the spoken text, 269 words):
+
+| Text | v3 facts | v3 edits | Ultra facts | Ultra edits |
+|---|---|---|---|---|
+| committed by the stream | 39 | 76 | 40 | 92 |
+| revised (the revisions joined) | 41 | 70 | 40 | 93 |
+| `Transcribe` per stretch of the stream | 41 | 70 | 40 | 93 |
+| `Transcribe` in pieces of 30 s | 37 | 100 | 39 | 99 |
+
+The revised text equals the joined `Transcribe` of the stretches character for character
+(v3 1,702, Ultra 1,599 characters). With v3 the revision brings back "1,65 m", "Position
+3,2" and "9. Januar 2027"; "7.30 Uhr" is missing in both the revised and the offline
+text. With Ultra it keeps the count: it brings back "Herr Beispiel" and loses "9. Januar
+2027" (both offline too). On `de_dictation` the time of `Process` per stretch end stays as
+it was (1.18 s mean, 2.94 s at most with v3, against 1.19 s and 2.91 s before): after a
+final search the rows are those of that search, and the search over them is small next to
+the encoder. A stretch ended by its committed search (end token, per-row budget, token
+limit) has no final search: its revision encodes the stretch once more, which a stretch
+end did not cost before.
+
+Checks (`tests/test.infer.parakeet.pas` `ParakeetStream` and `ParakeetStretches`, v3 and
+Ultra): every stretch end is followed by one revision at the next `Process`, with the
+stretch's id and positions and no committed text; the revisions' text, tokens and
+completeness equal `Transcribe` on the audio of each stretch - on `de_long` with the
+defaults, with a token limit of three tokens per stretch, and
+with a longest stretch of 4 s. Counterproofs: the revision that gives the committed text
+fails the comparisons; the revision over the rows of the last window instead of the whole
+stretch fails earlier (the decoder refuses more rows than the stretch's frames give: the
+last window reaches past the cut).
+
 ## API
 
 In `mormot.ai.asr` next to `IAsrTranscriber`, in the style of the unit (no generics, no
@@ -862,8 +919,8 @@ type
     PauseSeconds, MinSpeechSeconds, PreRollSeconds: double; // 0.8, 0.2, 0.3
     MaxStretchSeconds: double;         // default 30
     MaxBacklogSeconds: double;         // audio fed but not committed; default 10
-    MaxPendingRevisions: integer;      // L6 only: stretches waiting for the
-                                       // second pass; default 2
+    MaxPendingRevisions: integer;      // L6 only (not built): stretches
+                                       // waiting for the second pass; default 2
   end;
 
   TAsrStreamEvent = (aseNone, aseUpdate, aseStretchEnd, aseRevision, aseFinished);
@@ -876,7 +933,8 @@ type
     Tentative: RawUtf8;                // aseUpdate: the whole tentative text now,
                                        // replace it; empty in the other events
     Stretch: TAsrPiece;                // aseStretchEnd: the stretch, its whole text;
-                                       // aseRevision (L6): the second-pass text
+                                       // aseRevision: the stretch searched anew as
+                                       // a whole (Committed empty)
     AudioSeconds, CommittedSeconds, BacklogSeconds: double;
   end;
 
@@ -892,13 +950,15 @@ type
     /// one event per call; call until aseNone - from one thread only
     // - aseUpdate covers every hop due (and heard) up to a stretch end: they
     // commit in audio order, the tentative search runs once, on the last
-    // - aseStretchEnd: Committed holds the rest of the stretch
+    // - aseStretchEnd: Committed holds the rest of the stretch; the next
+    // call gives its aseRevision
     // - aseNone when nothing is due (also while idle); after aseFinished
     // always aseNone; an exception leaves the stream broken (every later
     // call raises EAsrError)
     function Process(out aUpdate: TAsrStreamUpdate): TAsrStreamEvent;
     /// the end of the audio (same thread rules as Feed): the next Process
-    // calls give the rest, the last stretch end and then aseFinished; a
+    // calls give the rest, the last stretch end, its revision and then
+    // aseFinished; a
     // stream without audio gives aseFinished alone; a second Finish does
     // nothing
     procedure Finish;
@@ -968,8 +1028,9 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
 - A worker per stream (or a pool) that calls `Process`; the transport thread only calls
   `Feed` and must not run the model. When `Feed` answers false, the consumer tells the
   client that the server is behind (and drops or buffers audio itself).
-- The UI: committed text appended, tentative text replaced; an L6 revision
-  (`aseRevision`) offered for the stretch of its `StretchId`.
+- The UI: committed text appended, tentative text replaced; the revision
+  (`aseRevision`) offered for the stretch of its `StretchId` - in place of its committed
+  text, which the UI then has to know by stretch (`aseStretchEnd` gives it whole).
 
 ## Checks
 
@@ -1016,6 +1077,9 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
   lag.
 - **Several streams**: two streams on one transcriber at once, each in a thread of its
   own, give the text of a stream alone.
+- **Revision**: every stretch end is followed by its revision, with the stretch's id and
+  positions, before the next event; its text, tokens and completeness are those of
+  `Transcribe` on the stretch's audio.
 - New test audio: `tests/data/asr/de_dictation.wav` (recorded 2026-12-17, CC0 like the
   other clips), a site report of 160 s with numbers, measurements, prices, a phone number
   and dates, a self-correction ("vier Meter, nein, fünf Meter"), a filler ("äh"), a
@@ -1037,7 +1101,7 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
 | L3 | Stretches: pause rule, longest stretch, reset; bounded memory | stretch and long-session checks |
 | L4 | Encoder on Vulkan/CUDA - if L0a shows the CPU is not enough. New work: `TParakeetEncoder` refuses GPU backends today, and its attention passes temporary matrices as weights to `Linear`, which the address-keyed weight cache of the GPU backends does not allow; relative positions and scratch lifetimes on the device; own CPU/GPU bounds for the encoder rows (from B2), the TDT steps unchanged, and a check that the work really runs on the device | bounds met, window time measured |
 | L5 | Several streams on one transcriber; demo `dictate` | streams per machine measured |
-| L6 | Optional second pass with Qwen3-ASR per stretch, as `aseRevision`, with `MaxPendingRevisions` | only if L0/L2 show Parakeet's live text falls short |
+| L6 | Optional second pass with Qwen3-ASR per stretch, as `aseRevision` in place of Parakeet's revision, with `MaxPendingRevisions` | only if Parakeet's revision falls short |
 
 L0a to L3 run on the CPU; L4 is the first that needs the GPUs (RTX, Mac).
 

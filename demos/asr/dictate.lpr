@@ -32,6 +32,8 @@
 //   - --threads n: the threads the CPU backend computes on, the calling one
 //     included (default: two thirds of the cores)
 //   - --quiet: no line per event, only the result
+//   - the result: the committed text, then the revised text (the revision of
+//     every stretch, docs/native-asr-live.md) when it differs
 //   - on Windows the process opts out of power throttling (EcoQoS), unless
 //     the environment variable LAI_THROTTLE is set
 //   - model folder: nvidia/parakeet-tdt-0.6b-v3 (config.json,
@@ -205,6 +207,7 @@ type
     Count: PtrInt;
     Ends: TDoubleDynArray; // the time of Process per stretch end
     EndCount: PtrInt;
+    LastStretch: RawUtf8;  // the committed text of the last stretch end
   end;
 
   // one session: the file fed to a stream of its own, in a thread of its own
@@ -220,6 +223,8 @@ type
   public
     // what it gave and measured
     Text, Error: RawUtf8;
+    Revisions: TAsrPieceDynArray;
+    RevisionCount: PtrInt;
     Lags: TLags;
     Busy, MaxBacklog, AudioSeconds, WallSeconds: double;
     Refused, Stretches: PtrInt;
@@ -390,6 +395,7 @@ begin
               SetLength(Lags.Ends, NextGrow(Lags.EndCount));
             Lags.Ends[Lags.EndCount] := took;
             inc(Lags.EndCount);
+            Lags.LastStretch := u.Stretch.Text;
             note := '';
             if not u.Stretch.Complete then
               note := ', not complete';
@@ -398,11 +404,22 @@ begin
                 Sec(u.Stretch.StartSeconds), Sec(u.Stretch.EndSeconds),
                 u.Stretch.Tokens, note, u.Stretch.Text], ccCyan);
           end;
+        aseRevision:
+          begin
+            if RevisionCount >= length(Revisions) then
+              SetLength(Revisions, NextGrow(RevisionCount));
+            Revisions[RevisionCount] := u.Stretch;
+            inc(RevisionCount);
+            if fVerbose and (u.Stretch.Text <> Lags.LastStretch) then
+              ConsoleWrite('[stretch % revised] %', [u.StretchId,
+                u.Stretch.Text], ccLightGreen);
+          end;
         aseFinished:
           finished := true;
       end;
     until ev in [aseNone, aseFinished];
   until finished;
+  SetLength(Revisions, RevisionCount);
   WallSeconds := wall.StopInMicroSec / 1e6;
 end;
 
@@ -433,6 +450,7 @@ var
   timer: TPrecisionTimer;
   k: PtrInt;
   failed: boolean;
+  revised: RawUtf8;
 begin
   ReadArgs;
   if (length(Args) < 2) or (BadOption <> '') then
@@ -482,6 +500,13 @@ begin
       begin
         ConsoleWrite(sessions[k].Text, ccWhite);
         ConsoleWrite('');
+        revised := AsrJoin(sessions[k].Revisions, Options.Options.Language);
+        if revised <> sessions[k].Text then
+        begin
+          ConsoleWrite('revised:', ccLightGreen);
+          ConsoleWrite(revised, ccWhite);
+          ConsoleWrite('');
+        end;
       end
       else if sessions[k].Text = sessions[0].Text then
         ConsoleWrite('the text of session 0')

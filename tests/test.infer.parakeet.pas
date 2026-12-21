@@ -1650,6 +1650,10 @@ type
     Tentatives: PtrInt;   // updates with a tentative text
     LastTentative: RawUtf8;
     LastTentativeAt: PtrInt; // length of Committed at the last tentative
+    Revisions: TAsrPieceDynArray; // aseRevision, in order
+    RevisionCount: PtrInt;
+    LastEvent: TAsrStreamEvent;
+    Misplaced: PtrInt;    // aseRevision not right after the end of its stretch
   end;
 
 // a reproducible pseudo-random sequence (the numbers of Numerical Recipes)
@@ -1691,9 +1695,74 @@ begin
         aOut.Pieces[aOut.Count] := aUpdate.Stretch;
         inc(aOut.Count);
       end;
+    aseRevision:
+      begin
+        if (aOut.LastEvent <> aseStretchEnd) or (aOut.Count = 0) or
+           (aUpdate.StretchId <> aOut.Count - 1) or (aUpdate.Committed <> '') or
+           (aUpdate.Stretch.StartSeconds <> aOut.Pieces[aOut.Count - 1].StartSeconds) or
+           (aUpdate.Stretch.EndSeconds <> aOut.Pieces[aOut.Count - 1].EndSeconds) then
+          inc(aOut.Misplaced);
+        if aOut.RevisionCount >= length(aOut.Revisions) then
+          SetLength(aOut.Revisions, aOut.RevisionCount + 8);
+        aOut.Revisions[aOut.RevisionCount] := aUpdate.Stretch;
+        inc(aOut.RevisionCount);
+      end;
     aseFinished:
-      aOut.Finished := aUpdate.StretchId;
+      begin
+        aOut.Finished := aUpdate.StretchId;
+        if aOut.RevisionCount <> aOut.Count then
+          inc(aOut.Misplaced); // a stretch end without its revision
+      end;
   end;
+  if aUpdate.Event = aseStretchEnd then
+    if (aOut.LastEvent = aseStretchEnd) or
+       (aOut.RevisionCount <> aOut.Count - 1) then
+      inc(aOut.Misplaced); // the revision of the stretch before is missing
+  aOut.LastEvent := aUpdate.Event;
+end;
+
+// every revision of aOut against Transcribe on the audio of its stretch (one
+// piece, aMaxNew tokens at most): its text, tokens and completeness; '' when
+// all agree, else the first difference
+function RevisionsOffline(const aAsr: IAsrTranscriber;
+  const aAudio: TSingleDynArray; const aOut: TStreamOutcome;
+  aMaxNew: integer): RawUtf8;
+var
+  aopt: TAsrOptions;
+  res: TAsrResult;
+  k, start, stop: PtrInt;
+  r: ^TAsrPiece;
+begin
+  result := FormatUtf8('% revisions of % stretches, % misplaced',
+    [aOut.RevisionCount, aOut.Count, aOut.Misplaced]);
+  if (aOut.RevisionCount <> aOut.Count) or (aOut.Misplaced <> 0) then
+    exit;
+  AsrOptionsInit(aopt);
+  aopt.PieceSeconds := 300; // the longest piece: one for every stretch here
+  aopt.MaxNewTokens := aMaxNew;
+  for k := 0 to aOut.Count - 1 do
+  begin
+    r := @aOut.Revisions[k];
+    start := Round(r^.StartSeconds * 16000);
+    stop := Round(r^.EndSeconds * 16000);
+    if stop > start then
+      aAsr.Transcribe(@aAudio[start], stop - start, 16000, aopt, res)
+    else
+    begin
+      Finalize(res);
+      FillCharFast(res, SizeOf(res), 0);
+    end;
+    if (r^.Text <> res.Text) or (r^.Tokens <> res.Tokens) or
+       (length(res.Pieces) > 1) or
+       ((length(res.Pieces) = 1) and (r^.Complete <> res.Pieces[0].Complete)) then
+    begin
+      result := FormatUtf8('stretch % (% - % s): "%" % tokens <> "%" % tokens',
+        [k, r^.StartSeconds, r^.EndSeconds, r^.Text, r^.Tokens, res.Text,
+         res.Tokens]);
+      exit;
+    end;
+  end;
+  result := '';
 end;
 
 // Process until nothing is due
@@ -1705,7 +1774,9 @@ begin
   repeat
     ev := aStream.Process(u);
     if ev <> aseNone then
-      StreamRecord(u, aOut);
+      StreamRecord(u, aOut)
+    else if aOut.LastEvent = aseStretchEnd then
+      inc(aOut.Misplaced); // the revision is due at the next call
   until ev in [aseNone, aseFinished];
 end;
 
@@ -2044,6 +2115,10 @@ begin
     (one.MaxBacklog <= 10) and (one.Refused = 0);
   CheckUtf8(ok, 'the stretches joined: "%" (backlog % s, % refused)',
     [one.Committed, one.MaxBacklog, one.Refused]);
+  // every stretch end followed by its revision: the text of Transcribe on the
+  // stretch's audio as one piece (a stretch ended by the end of the audio)
+  clip := RevisionsOffline(intf, audio, one, 0);
+  CheckUtf8(clip = '', 'revisions of de_long, defaults: %', [clip]);
   // two streams on the transcriber at once, each in a thread of its own
   // (docs/native-asr-live.md, L5): the encoder and the searches take turns
   // on the transcriber's lock, Feed meets the other stream's Process - each
@@ -2156,7 +2231,9 @@ begin
     repeat
       ev := s.Process(u);
       if ev <> aseNone then
-        StreamRecord(u, four);
+        StreamRecord(u, four)
+      else if four.LastEvent = aseStretchEnd then
+        inc(four.Misplaced); // the revision is due at the next call
       if (k = 0) and (TStreamAccess(stream).fStop = pssWaiting) then
       begin
         if (TStreamAccess(stream).fCut <> 26) or (ev <> aseUpdate) or
@@ -2220,6 +2297,10 @@ begin
       inc(k);
   end;
   CheckUtf8(ok and (k > 0), 'three tokens per stretch: %', [one.Stretches]);
+  // the revisions of stretches ended by the token limit (no final search:
+  // the revision encodes the stretch itself), three tokens at most as offline
+  clip := RevisionsOffline(intf, audio, one, 3);
+  CheckUtf8(clip = '', 'revisions of three tokens per stretch: %', [clip]);
 end;
 
 
@@ -2670,6 +2751,9 @@ begin
   end;
   CheckUtf8(ok and (bad = ''), 'longest stretch of 4 s: % samples kept, ' +
     'quieter later boundaries%, %', [kept, bad, one.Stretches]);
+  // the revisions of longest-stretch cuts and of the end of the audio
+  bad := RevisionsOffline(intf, audio, one, 0);
+  CheckUtf8(bad = '', 'revisions of the longest stretch of 4 s: %', [bad]);
   AddConsole(FormatString('Parakeet stretches de_long, longest 4 s: % ' +
     'stretches, % samples kept at most: %', [one.Count, kept, one.Committed]));
 end;

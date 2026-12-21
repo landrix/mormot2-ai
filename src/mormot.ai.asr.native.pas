@@ -208,6 +208,10 @@ type
   // and longest-stretch rules commit the rest by a final search over the
   // frames of the stretch's own audio, as offline; Finish ends the open
   // stretch at the end of the audio
+  // - every stretch end is followed by aseRevision: the stretch searched anew
+  // from its first row on the frames of its own audio up to its end - the
+  // text of Transcribe on that audio, as one piece (docs/native-asr-live.md,
+  // Revision)
   // - memory: the audio of the open stretch (bounded by MaxStretchSeconds,
   // a search end or a pause), in idle the audio a stretch could still start in
   TNativeAsrParakeetStream = class(TInterfacedObject, IAsrStream)
@@ -275,6 +279,11 @@ type
     // the encoded window of the last update
     fRows: TSingleDynArray;
     fRowsEnd, fRowsFirst, fRowsCount: PtrInt;
+    fRowsWhole: boolean;         // fRows: the whole stretch (Encode aFinal)
+    // the revision of the last stretch end, given by the next Process
+    fRevision: TAsrPiece;
+    fRevisionId: integer;
+    fRevisionDue: boolean;
     procedure TakeInput;
     function FrameQuiet(aFrame: Int64): boolean;
     function ScanIdle: boolean;
@@ -292,6 +301,8 @@ type
     procedure EndStretch(aEndSample: Int64; var aUpdate: TAsrStreamUpdate);
     procedure FinalSearch(aMel: TInferMelStream; var aUpdate: TAsrStreamUpdate);
     procedure Final(var aUpdate: TAsrStreamUpdate);
+    procedure Revise(aMel: TInferMelStream; out aPiece: TAsrPiece);
+    procedure Revised(const aPiece: TAsrPiece; const aUpdate: TAsrStreamUpdate);
     procedure Trim;
     procedure Positions(var aUpdate: TAsrStreamUpdate);
   public
@@ -1079,6 +1090,7 @@ begin
   fComplete := true;
   fRows := nil;
   fRowsEnd := -1;
+  fRowsWhole := false;
   // the audio heard after the stretch start: its own frames, zeros before
   // its start as offline
   from := aStart * STREAM_ROW_SAMPLES;
@@ -1100,6 +1112,7 @@ begin
   fRun := 0;
   fRows := nil;
   fRowsEnd := -1;
+  fRowsWhole := false;
   Trim;
 end;
 
@@ -1137,6 +1150,7 @@ begin
   fRowsEnd := aEnd;
   if aFinal then
     fRowsEnd := -1; // not the window of an update
+  fRowsWhole := aFinal;
   result := true;
 end;
 
@@ -1272,27 +1286,30 @@ procedure TNativeAsrParakeetStream.Cut(aCut: PtrInt; aFinal, aIdle: boolean;
 var
   mel: TInferMelStream;
   endRow, n: Int64;
+  revision: TAsrPiece;
 begin
   endRow := fStart + aCut;
-  if aFinal then
-  begin
-    mel := TInferMelStream.Create(fOwner.fFrontEnd);
-    try
-      n := endRow * STREAM_ROW_SAMPLES;
-      if n > fHeard then
-        n := fHeard; // cannot happen: the cut is at most e
-      n := n - fStart * STREAM_ROW_SAMPLES;
-      if n > 0 then
-      begin
-        mel.Feed(@fAudio[fStart * STREAM_ROW_SAMPLES - fAudioFirst], n);
-        mel.Finish;
+  // the frames of the stretch's own audio up to the cut: the final search
+  // (aFinal) and the revision
+  mel := TInferMelStream.Create(fOwner.fFrontEnd);
+  try
+    n := endRow * STREAM_ROW_SAMPLES;
+    if n > fHeard then
+      n := fHeard; // cannot happen: the cut is at most e
+    n := n - fStart * STREAM_ROW_SAMPLES;
+    if n > 0 then
+    begin
+      mel.Feed(@fAudio[fStart * STREAM_ROW_SAMPLES - fAudioFirst], n);
+      mel.Finish;
+      if aFinal then
         FinalSearch(mel, aUpdate);
-      end;
-    finally
-      mel.Free;
     end;
+    Revise(mel, revision);
+  finally
+    mel.Free;
   end;
   EndStretch(endRow * STREAM_ROW_SAMPLES, aUpdate);
+  Revised(revision, aUpdate);
   if aIdle then
     GoIdle(endRow)
   else
@@ -1399,6 +1416,7 @@ procedure TNativeAsrParakeetStream.Final(var aUpdate: TAsrStreamUpdate);
 var
   mel: TInferMelStream;
   from: Int64;
+  revision: TAsrPiece;
 begin
   if fIdle or (fMel.Received = 0) then
     exit; // no stretch, or no audio in it: no stretch end
@@ -1410,10 +1428,51 @@ begin
     mel.Feed(@fAudio[from - fAudioFirst], fHeard - from);
     mel.Finish;
     FinalSearch(mel, aUpdate);
+    Revise(mel, revision);
   finally
     mel.Free;
   end;
   EndStretch(fHeard, aUpdate);
+  Revised(revision, aUpdate);
+end;
+
+// the revision of the ending stretch: the text of TNativeAsrParakeet.Piece
+// on the frames of aMel (finished: the stretch's own audio up to its end) -
+// the rows of the whole stretch (those of the final search when it encoded
+// them), decoded from the first row as offline; Language and the times are
+// set by Revised
+procedure TNativeAsrParakeetStream.Revise(aMel: TInferMelStream;
+  out aPiece: TAsrPiece);
+var
+  steps: TParakeetSteps;
+  ids: TIntegerDynArray;
+  nrows: PtrInt;
+begin
+  aPiece.Text := '';
+  aPiece.Tokens := 0;
+  aPiece.Complete := true;
+  if aMel.Valid < 1 then
+    exit; // less than one frame: no text, as offline
+  if not fRowsWhole and not Encode(aMel, 0, true) then
+    exit;
+  nrows := length(fRows) div fOwner.fDecoder.Config.DecoderHidden;
+  fOwner.fDecoder.Decode(pointer(fRows), nrows, aMel.Frames, steps);
+  aPiece.Complete := fOwner.fText.TextIds(steps, nrows,
+    fOwner.fDecoder.Config.Eos, fRules.MaxNewTokens, ids);
+  aPiece.Tokens := length(ids);
+  aPiece.Text := fOwner.fText.Decode(ids);
+end;
+
+// aPiece kept as the revision of the stretch aUpdate ended (EndStretch done)
+procedure TNativeAsrParakeetStream.Revised(const aPiece: TAsrPiece;
+  const aUpdate: TAsrStreamUpdate);
+begin
+  fRevision := aPiece;
+  fRevision.StartSeconds := aUpdate.Stretch.StartSeconds;
+  fRevision.EndSeconds := aUpdate.Stretch.EndSeconds;
+  fRevision.Language := aUpdate.Stretch.Language;
+  fRevisionId := aUpdate.StretchId;
+  fRevisionDue := true;
 end;
 
 // the audio, the frames and the features no later step reads released
@@ -1500,6 +1559,17 @@ begin
     exit;
   try
     TakeInput;
+    if fRevisionDue then
+    begin
+      // the revision of the last stretch end, before anything else
+      fRevisionDue := false;
+      aUpdate.StretchId := fRevisionId;
+      aUpdate.Stretch := fRevision;
+      Positions(aUpdate);
+      aUpdate.Event := aseRevision;
+      result := aseRevision;
+      exit;
+    end;
     updates := 0;
     fOwner.fLock.Lock;
     try

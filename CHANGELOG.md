@@ -23,6 +23,16 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **A revision at every stretch end of the live dictation stream** (backlog B30):
+  `IAsrStream` now gives `aseRevision` after every `aseStretchEnd` - the stretch searched
+  anew as a whole, the text of `Transcribe` on its audio; the committed text stays, a
+  consumer may replace the stretch's text with it. On `de_dictation` (Parakeet v3) 41
+  instead of 39 of 42 facts (numbers, measures, dates) come through, 70 instead of 76 word
+  edits against the spoken text; Ultra keeps its count. A stretch end with a final search
+  (pause, longest stretch, end of the audio) costs no more; one ended by its committed
+  search encodes the stretch once more for its revision.
+  `demos/asr/dictate` prints revised stretches and the revised text. Details in
+  [docs/native-asr-live.md](docs/native-asr-live.md) ("Revision").
 - **Several live dictation streams on one transcriber, measured** (backlog B30, slice L5):
   `demos/asr/dictate --streams n [--stagger s]` runs n sessions at once, each in a thread
   of its own with a stream of its own; `--threads n` sets the CPU backend's threads; on

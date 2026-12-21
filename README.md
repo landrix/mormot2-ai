@@ -709,7 +709,7 @@ Done:
   `IAsrTranscriber` as `TNativeAsrParakeet`, Parakeet Ultra too; live dictation behind
   `IAsrStream` (`TNativeAsrParakeet.OpenStream`, demo `demos/asr/dictate`; stretches cut
   at pauses, idle in silence, memory bounded over an hour, several streams on one
-  transcriber -
+  transcriber, a revision of every stretch as offline -
   [docs/native-asr-live.md](docs/native-asr-live.md), window
   measurements with `demos/asr/window-bench`).
 - ✓ **Telemetry and load governor** - energy and tokens per joule per phase from NVML,

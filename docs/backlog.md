@@ -152,6 +152,20 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   Mac nachholen.
   Nächster Schritt (Nutzerentscheidung): zwei gleichzeitige Diktate per `Hop` 1,04 s auf
   der CPU, oder L4 (Encoder auf der GPU) für zwei Sitzungen beim Standard-Hop.
+  Revision am Abschnittsende gebaut (2026-12-21, Nutzerentscheidung; Details in
+  `native-asr-live.md`, "Revision"): Zahlen brachen an Commit-Nähten der Fenster (ein Fenster
+  schreibt "fünfundsechz" fest, das nächste liest den Rest anders). Nach jedem
+  Abschnittsende sucht der Strom den Abschnitt neu über die Zeilen seiner Schlusssuche und
+  gibt das als `aseRevision` (Text gleich `Transcribe` auf dem Abschnittsaudio); der
+  festgeschriebene Text bleibt, der Verbraucher ersetzt ihn. `de_dictation` (RTX-i9): v3 41
+  statt 39 von 42 Fakten (Zahlen, Maße, Daten, Namen; Zählskript nicht im Repo), 70 statt
+  76 Wortfehler; Ultra 40 von 42 wie vorher (93 statt 92 Wortfehler). Kosten je
+  Abschnittsende mit Schlusssuche unverändert (1,18 s im Mittel, max 2,94 s); endet ein
+  Abschnitt mit seiner festgeschriebenen Suche (Ende-Token, Budget, Token-Grenze), kodiert die
+  Revision ihn einmal mehr. Prüfung: jede Revision gleich `Transcribe` (Vorgaben,
+  Token-Grenze 3, längste Strecke 4 s), zwei Gegenproben.
+  Offen: "7.30 Uhr" fehlt auch offline (v3); L6 (Qwen3 statt Parakeet als Revision) nur,
+  wenn die Revision nicht reicht.
   Nutzerentscheidungen (2026-12-16): Ziele ~1 s / ~2,5 s bestätigt; Gerät oder Server je
   nach Einsatz; erst 1-2 gleichzeitige Diktate; L6 ja, nach Messungen; neue Testaufnahme
   ja (aufgenommen 2026-12-17). GPU-Encoder (A5 Schritt 2) wird voraussichtlich mit L4 nötig;
