@@ -5033,13 +5033,16 @@ var
   end;
 
   // the aCount floats of aA and aB the same bit for bit; aH (if any) the half
-  // floats tohalf.comp makes of aA
+  // floats tohalf.comp makes of aA - where they differ, the first values are
+  // written to the console: the float, the half float of tohalf.comp and the
+  // kernel's (hex)
   procedure Same(aA, aB, aH: TInferVkBuffer; aCount: PtrInt; const aWhat: RawUtf8);
   var
     fa, fb: TSingleDynArray;
     h1, h2: TCardinalDynArray;
     hc: TInferVkBuffer;
     n8: cardinal;
+    v, bad: PtrInt;
   begin
     // tohalf.comp converts 8 values at a time
     CheckUtf8(aCount mod 8 = 0, '%: % values', [aWhat, aCount]);
@@ -5059,6 +5062,20 @@ var
       SetLength(h2, aCount div 2);
       fVk.Download(hc, 0, pointer(h1), aCount * 2);
       fVk.Download(aH, 0, pointer(h2), aCount * 2);
+      if not CompareMem(pointer(h1), pointer(h2), aCount * 2) then
+      begin
+        bad := 0;
+        for v := 0 to aCount - 1 do
+          if PWordArray(h1)^[v] <> PWordArray(h2)^[v] then
+          begin
+            if bad < 4 then
+              AddConsole('%: value % = % (%): tohalf.comp %, kernel %', [aWhat,
+                v, fa[v], IntToHex(PCardinal(@fa[v])^, 8),
+                IntToHex(PWordArray(h1)^[v], 4), IntToHex(PWordArray(h2)^[v], 4)]);
+            inc(bad);
+          end;
+        AddConsole('%: % of % half floats differ', [aWhat, bad, aCount]);
+      end;
       CheckUtf8(CompareMem(pointer(h1), pointer(h2), aCount * 2),
         '%: the half floats', [aWhat]);
     finally

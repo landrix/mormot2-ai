@@ -19,7 +19,10 @@
 // - XHALF (backlog B31 P2): y in half floats too, into yh (binding 4) as
 //   tohalf.comp writes them (packFloat2x16 of float16_t pairs) - the input of
 //   the next products on the matrix units, which then need no conversion; y
-//   itself is the same (cols even; built only for devices with shaderFloat16)
+//   itself is the same (cols even; built only for devices with shaderFloat16);
+//   each half float converted from the bits of its float in y, or'ed with a
+//   zero known only at run time: from y as stored, as tohalf.comp converts
+//   the floats it reads
 #version 450
 #ifdef XHALF
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -108,6 +111,10 @@ void main()
     barrier();
   }
   float inv = inversesqrt(partial[0] / float(p.cols) + p.eps);
+#ifdef XHALF
+  // 0 (splits is a count of partial sums), known only at run time
+  uint z = p.splits >> 31;
+#endif
   if (even)
     for (uint c = 2u * t; c < p.cols; c += 2u * uint(LOCAL))
     {
@@ -116,8 +123,11 @@ void main()
       y[base + c] = a0;
       y[base + c + 1u] = a1;
 #ifdef XHALF
-      // each pair as tohalf.comp packs it (XHALF needs cols even)
-      yh[(base + c) >> 1] = packFloat2x16(f16vec2(a0, a1));
+      // each pair as tohalf.comp packs it (XHALF needs cols even), from the
+      // bits of a0 and a1 as stored in y
+      yh[(base + c) >> 1] = packFloat2x16(f16vec2(
+        uintBitsToFloat(floatBitsToUint(a0) | z),
+        uintBitsToFloat(floatBitsToUint(a1) | z)));
 #endif
     }
   else
