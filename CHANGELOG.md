@@ -23,6 +23,13 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **Several live dictation streams on one transcriber, measured** (backlog B30, slice L5):
+  `demos/asr/dictate --streams n [--stagger s]` runs n sessions at once, each in a thread
+  of its own with a stream of its own; `--threads n` sets the CPU backend's threads; on
+  Windows the demo opts out of power throttling. A new check runs two streams at once and
+  compares each with a stream alone. On the i9 two streams cost twice one: one live session
+  on its CPU at the default hop, two with `Hop` 1.04 s. Details in
+  [docs/native-asr-live.md](docs/native-asr-live.md) ("Several streams").
 - **Stretches of the live dictation stream** (backlog B30, slice L3): the stream starts
   idle and opens a stretch at sound (`TAsrQuiet`, `AsrFrameEnergy`: quiet 10-ms frames
   below -60 dBFS or 10 times the noise estimate), ends it in the middle of a pause and

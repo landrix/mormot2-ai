@@ -139,8 +139,19 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   Parakeet Ultra verliert bei `de_long` mit den Vorgaben weiter "Uhr
   dreißig" (aus dem Testlog, nicht untersucht) - nächster Schritt nur nach
   Nutzerentscheidung.
-  Nächster Schritt: L4 nur, wenn nötig (die CPU hält eine Sitzung in Echtzeit, 0,70 s je
-  Audiosekunde); sonst L5 (mehrere Ströme) - Nutzerentscheidung.
+  L5 gemessen (2026-12-21, Details in `native-asr-live.md`, "Several streams"): `dictate
+  --streams n [--stagger s] [--threads n]`, jede Sitzung in eigenem Thread am selben
+  Transkriber; Test mit zwei Strömen gleichzeitig (Text gleich einem Strom allein,
+  Gegenprobe: geteilter Merkmalspuffer ohne Sperre scheitert). RTX-i9: zwei Ströme kosten
+  genau das Doppelte (203 s statt 102 s für 160 s Audio); in Echtzeit hält ein Rechner auf
+  der CPU eine Sitzung (Lag 3,0 / 4,6 s), zwei fallen zurück (Lag bis 58 s, versetzt bis
+  80 s); mit `Hop` 1,04 s halten zwei Schritt (Lag 3,5 / 7,4 s, 80 statt 76 Wortfehler,
+  vorläufiger Text in 1,04-s-Schritten). Die Sperre im Transkriber ist für die Korrektheit
+  nicht nötig (Encoder und Backend sind wiedereintrittsfähig), sie teilt den Thread-Pool zu.
+  Mac-Messung verworfen (fremde Simulator-/Emulator-Läufe, Load über 100) - bei ruhigem
+  Mac nachholen.
+  Nächster Schritt (Nutzerentscheidung): zwei gleichzeitige Diktate per `Hop` 1,04 s auf
+  der CPU, oder L4 (Encoder auf der GPU) für zwei Sitzungen beim Standard-Hop.
   Nutzerentscheidungen (2026-12-16): Ziele ~1 s / ~2,5 s bestätigt; Gerät oder Server je
   nach Einsatz; erst 1-2 gleichzeitige Diktate; L6 ja, nach Messungen; neue Testaufnahme
   ja (aufgenommen 2026-12-17). GPU-Encoder (A5 Schritt 2) wird voraussichtlich mit L4 nötig;

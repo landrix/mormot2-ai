@@ -5,7 +5,9 @@ L0a measured (see Measurements); L1 built (2026-12-17, the resumable search belo
 measured (2026-12-17, starting values kept, quality bound not shown yet); L2 built
 (2026-12-18: the stream behind `IAsrStream` - see "Built in L2"); L3 built (2026-12-20:
 idle, pause and longest stretch - see "Built in L3"); word loss looked into (2026-12-20:
-`Right` 3 s, the final search over the whole stretch - see "Word loss"). Decided by the
+`Right` 3 s, the final search over the whole stretch - see "Word loss"); L5 measured
+(2026-12-21, on the i9: one live session on the CPU, two with `Hop` 1.04 s - see
+"Several streams"). Decided by the
 user: live dictation
 comes. Builds on
 [native-asr.md](native-asr.md) (Qwen3-ASR and Parakeet TDT behind `IAsrTranscriber`,
@@ -341,7 +343,9 @@ per second for these values on `de_long` (column `enc/s`, every update encoded; 
 windows near the start are shorter). Two sessions (decision 3) need about 1.5 s per
 second and do not keep up; levers: a longer `Hop` (with `Hop` 1.04 s and a window of
 6.5 s about 0.38 s per second, but a tentative lag of about 1.4 s), Q8_0 encoder
-weights, or the encoder on the GPU (L4). (An earlier estimate of 1.86 s for the whole
+weights, or the encoder on the GPU (L4). L5 measured it ("Several streams"):
+two streams cost twice one and fall behind at the default hop; with `Hop` 1.04 s they keep up
+on the i9. (An earlier estimate of 1.86 s for the whole
 clip on the i9 came from a run slowed by Windows power throttling over SSH.)
 
 ## Measurements (L0a, 2026-12-16)
@@ -785,6 +789,63 @@ those of the stretch's own audio encoded offline, bit for bit, and its text that
 other runs with the defaults. Counterproof: the final search over a window from
 `CommitEnd - Left` fails it. The checks of the option floors follow the new default.
 
+## Several streams (L5, 2026-12-21)
+
+`demos/asr/dictate --streams n [--stagger s]` runs n sessions at once, each in a thread of
+its own with a stream of its own on the one transcriber; session k starts k times s seconds
+after the first. `--threads n` sets the threads of the CPU backend; on Windows `dictate`
+opts out of power throttling (EcoQoS) like `demos/infer/embed-bench`, since a process
+started over SSH is otherwise slowed down.
+
+**Measured** on the RTX machine (i9, 32 logical processors, FPC, CPU, default threads, the
+defaults of the stream, `de_dictation`, 160 s):
+
+| Run | Wall time | `Process` per second of audio | Commit lag mean / max |
+|---|---|---|---|
+| 1 stream, as fast as it goes | 102 s | 0.64 s | - |
+| 2 streams at once, as fast as they go | 203 / 204 s | 1.27 / 1.28 s | - |
+| 1 stream, real time | 161 s | 0.67 s | 2.99 / 4.56 s |
+| 2 streams, real time | 215 / 214 s | 1.32 / 1.32 s | 32.5 / 58.5 s, 31.8 / 58.1 s |
+| 2 streams, real time, the second 7 s later | 233 / 233 s | 1.42 / 1.44 s | 47.6 / 77.4 s, 53.4 / 80.4 s |
+| 1 stream, real time, `--hop 1.04` | 161 s | 0.37 s | 3.08 / 4.07 s |
+| 2 streams, real time, `--hop 1.04` | 161 / 162 s | 0.72 / 0.72 s | 3.51 / 7.26 s, 3.58 / 7.43 s |
+
+With two streams the time of `Process` includes the wait for the other stream's turn on
+the lock. Both sessions give the text of one alone in every run. Two streams cost twice
+one (the wall times as fast as they go): the streams take turns on the transcriber's lock,
+nothing is gained or lost by it. The i9 serves one live session on the CPU; two do not
+keep up in real time (their lag grows with the audio), as the estimate under "Cost" said.
+With `Hop` 1.04 s two streams keep up: the mean commit lag rises a little (3.5 s against
+3.0 s for one stream at the default hop), and a stretch end of one stream holds the
+other's updates up (lag up to 7.4 s); the tentative text then follows the audio in steps
+of 1.04 s instead of 0.48 s, and the text changes a little (on `de_dictation` 80 instead
+of 76 word edits against the spoken text, 17 edits between the two texts).
+In `dictate` a session feeds its next packet only after `Process` returned, so a stream
+that waits for the lock waits with its feed: its backlog stays low (3.52 s at most, 4.08 s
+with `Hop` 1.04 s, no packet refused) and the delay shows in the lag against the wall
+clock. A consumer that captures in a thread of its own fills the backlog instead, up to
+`MaxBacklogSeconds`, and then sees `Feed` refuse.
+
+The M5 Pro measured too, but other jobs ran on it at the same time (simulator and
+emulator tests, a load average above 100): the same run of two streams took 349 s once and
+229 s later, so its numbers are left out.
+
+**The lock.** `Process` holds the transcriber's lock for its updates and final searches.
+It is not what keeps two streams correct: the encoder computes in buffers of its own
+call, and the CPU backend runs a second caller's operation on that caller's thread alone
+while its pool serves another. Without the lock both streams still give their text
+(checked: the two-stream check below passes), but the second one computes on its own
+thread alone while the first holds the pool.
+The lock gives the pool to one stream at a time.
+
+Checks (`tests/test.infer.parakeet.pas` `ParakeetStream`, v3 and Ultra): two streams on the
+transcriber at once, each in a thread of its own, one with packets of 0.1 s, the other
+with random packets, `Process` once at least a second of audio was fed since the last,
+`de_long` with the defaults: each gives the committed text and the stretches of a stream
+alone. Counterproof: the feature buffer of the window shared by the streams, without the
+lock, fails it (one session stops with an access violation in the run of v3; the run of
+Ultra passed - a race is not met every time).
+
 ## API
 
 In `mormot.ai.asr` next to `IAsrTranscriber`, in the style of the unit (no generics, no
@@ -867,10 +928,11 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
   several hops. Parakeet reports the language as given and ignores the context,
   as in `Transcribe`; a 32-bit process is refused at `Create` as today.
 - Several streams of one transcriber share its weights; each stream holds a reference to
-  the transcriber, so the model lives as long as a stream. The encoder calls of all
-  streams are serialised by the transcriber's lock (today it locks a whole
-  `Transcribe`); L5 measures how many streams one machine serves and whether a batch of
-  windows from several streams pays off.
+  the transcriber, so the model lives as long as a stream. A stream's `Process` holds the
+  transcriber's lock for its updates and final searches (as `Transcribe` holds it for a
+  whole transcription), so the streams take turns on the CPU backend's thread pool. L5
+  measured it ("Several streams"): two streams cost twice one; a batch of windows from
+  several streams is not pursued (decision 3).
 - `TNativeAsrParakeet` implements `IAsrStreamer`, found with `Supports`;
   `TNativeAsrQwen3` does not.
 - Built in L2 with the fields `Options`, `HopSeconds`, `LeftSeconds`, `RightSeconds` and
@@ -893,7 +955,8 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
   stretch that waits for its cut has committed up to `e` (its `NextRow` is past `e`),
   so the same bound holds.
 - A demo `demos/asr/dictate` feeds a WAV file in real time or as fast as possible and
-  prints tentative and committed text with their lag; microphone capture is
+  prints tentative and committed text with their lag; for several sessions at once
+  (`--streams`) the committed text and the lag of each; microphone capture is
   platform-specific and stays out of the library.
 
 ## What a consumer provides (outside this library)
@@ -951,6 +1014,8 @@ procedure AsrStreamOptionsInit(out aOptions: TAsrStreamOptions);
 - **Long sessions**: an hour of audio (clips looped, with and without pauses, long
   silences, and fed faster than processed until `Feed` refuses) with bounded memory and
   lag.
+- **Several streams**: two streams on one transcriber at once, each in a thread of its
+  own, give the text of a stream alone.
 - New test audio: `tests/data/asr/de_dictation.wav` (recorded 2026-12-17, CC0 like the
   other clips), a site report of 160 s with numbers, measurements, prices, a phone number
   and dates, a self-correction ("vier Meter, nein, fünf Meter"), a filler ("äh"), a

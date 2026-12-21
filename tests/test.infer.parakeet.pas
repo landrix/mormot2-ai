@@ -17,6 +17,7 @@ interface
 
 uses
   sysutils,
+  classes,
   mormot.core.base,
   mormot.core.os,
   mormot.core.unicode,
@@ -1768,6 +1769,45 @@ type
   // reaches the encoded window of a stream
   TStreamAccess = class(TNativeAsrParakeetStream);
 
+  // one stream run in a thread of its own (StreamRunOn): several of them on
+  // one transcriber at once
+  TStreamThread = class(TThread)
+  protected
+    fStream: IAsrStream;
+    fSamples: TSingleDynArray;
+    fPacket, fEvery: PtrInt;
+    fSeed: cardinal;
+    procedure Execute; override;
+  public
+    Outcome: TStreamOutcome;
+    Error: RawUtf8;
+    constructor Create(const aStream: IAsrStream;
+      const aSamples: TSingleDynArray; aPacket, aEvery: PtrInt;
+      aSeed: cardinal); reintroduce;
+  end;
+
+constructor TStreamThread.Create(const aStream: IAsrStream;
+  const aSamples: TSingleDynArray; aPacket, aEvery: PtrInt; aSeed: cardinal);
+begin
+  fStream := aStream;
+  fSamples := aSamples;
+  fPacket := aPacket;
+  fEvery := aEvery;
+  fSeed := aSeed;
+  inherited Create(false); // runs once constructed (Delphi 7 has no Start)
+end;
+
+procedure TStreamThread.Execute;
+begin
+  try
+    StreamRunOn(fStream, fSamples, fPacket, fEvery, fSeed, Outcome);
+  except
+    on E: Exception do
+      Error := FormatUtf8('%: %', [E.ClassName, E.Message]);
+  end;
+  fStream := nil; // released in this thread
+end;
+
 procedure TTestInferParakeet.ParakeetStream;
 var
   dir: TFileName;
@@ -1796,6 +1836,7 @@ var
   mel: TInferMelConfig;
   feat, rows: TSingleDynArray;
   frames, valid: PtrInt;
+  threads: array[0..1] of TStreamThread;
 
   // true when OpenStream refuses opt with EAsrError
   function OpenRefused(aRate: integer): boolean;
@@ -2003,6 +2044,29 @@ begin
     (one.MaxBacklog <= 10) and (one.Refused = 0);
   CheckUtf8(ok, 'the stretches joined: "%" (backlog % s, % refused)',
     [one.Committed, one.MaxBacklog, one.Refused]);
+  // two streams on the transcriber at once, each in a thread of its own
+  // (docs/native-asr-live.md, L5): the encoder and the searches take turns
+  // on the transcriber's lock, Feed meets the other stream's Process - each
+  // gives the committed text and the stretches of a stream alone, one with
+  // random packets
+  AsrStreamOptionsInit(opt);
+  for k := 0 to 1 do
+    threads[k] := TStreamThread.Create(intf.OpenStream(16000, opt), audio,
+      1600 * (1 - k), 16000, seed + cardinal(k));
+  try
+    for k := 0 to 1 do
+      threads[k].WaitFor;
+    for k := 0 to 1 do
+      CheckUtf8((threads[k].Error = '') and
+        (threads[k].Outcome.Committed = one.Committed) and
+        (threads[k].Outcome.Stretches = one.Stretches) and
+        (threads[k].Outcome.Finished >= 0),
+        'two streams at once, stream %: % "%"', [k, threads[k].Error,
+        threads[k].Outcome.Committed]);
+  finally
+    for k := 0 to 1 do
+      threads[k].Free;
+  end;
   // the final search over the whole stretch, as offline: de_long gives one
   // stretch, ended by the end of the audio - the rows of its final search
   // those of the stretch's own audio encoded offline, bit for bit
