@@ -148,8 +148,10 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   80 s); mit `Hop` 1,04 s halten zwei Schritt (Lag 3,5 / 7,4 s, 80 statt 76 Wortfehler,
   vorläufiger Text in 1,04-s-Schritten). Die Sperre im Transkriber ist für die Korrektheit
   nicht nötig (Encoder und Backend sind wiedereintrittsfähig), sie teilt den Thread-Pool zu.
-  Mac-Messung verworfen (fremde Simulator-/Emulator-Läufe, Load über 100) - bei ruhigem
-  Mac nachholen.
+  Mac-Messung bei ruhigem Mac nachgeholt (2026-12-21, M5 Pro, mit Revision): wie der
+  i9 - eine Sitzung beim Standard-Hop (Lag 3,0 / 4,6 s), zwei kosten das Doppelte (223 s
+  statt 110 s) und fallen in Echtzeit zurück (Lag bis 76 s), mit `Hop` 1,04 s halten zwei
+  Schritt (Lag im Mittel 4,2 und 4,3 s, max 9,0 s); Texte der Sitzungen gleich.
   Nächster Schritt (Nutzerentscheidung): zwei gleichzeitige Diktate per `Hop` 1,04 s auf
   der CPU, oder L4 (Encoder auf der GPU) für zwei Sitzungen beim Standard-Hop.
   Revision am Abschnittsende gebaut (2026-12-21, Nutzerentscheidung; Details in

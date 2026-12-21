@@ -829,9 +829,28 @@ with `Hop` 1.04 s, no packet refused) and the delay shows in the lag against the
 clock. A consumer that captures in a thread of its own fills the backlog instead, up to
 `MaxBacklogSeconds`, and then sees `Feed` refuse.
 
-The M5 Pro measured too, but other jobs ran on it at the same time (simulator and
-emulator tests, a load average above 100): the same run of two streams took 349 s once and
-229 s later, so its numbers are left out.
+**Measured** on the M5 Pro (FPC, CPU, default threads, the defaults of the stream,
+`de_dictation`; measured again on 2026-12-21 with nothing else running, with the revision
+of the next section in place; on the i9 a stretch end costs about the same with it, see
+there):
+
+| Run | Wall time | `Process` per second of audio | Commit lag mean / max |
+|---|---|---|---|
+| 1 stream, as fast as it goes | 110 s | 0.68 s | - |
+| 2 streams at once, as fast as they go | 223 / 224 s | 1.39 / 1.40 s | - |
+| 1 stream, real time | 161 s | 0.71 s | 3.01 / 4.61 s |
+| 2 streams, real time | 235 / 233 s | 1.45 / 1.44 s | 41.3 / 75.5 s, 41.1 / 75.1 s |
+| 2 streams, real time, the second 7 s later | 225 / 225 s | 1.37 / 1.40 s | 34.5 / 67.4 s, 38.7 / 68.7 s |
+| 1 stream, real time, `--hop 1.04` | 161 s | 0.42 s | 3.10 / 4.08 s |
+| 2 streams, real time, `--hop 1.04` | 162 / 162 s | 0.83 / 0.83 s | 4.23 / 8.76 s, 4.33 / 8.96 s |
+
+The M5 Pro behaves as the i9: it serves one live session at the default hop, two cost
+twice one, and two keep up with `Hop` 1.04 s, with a little more lag than on the i9
+(mean 4.2 and 4.3 s, up to 9.0 s). Again both sessions give the text of one alone in
+every run, the committed text and the revisions (compared with the runs of one stream).
+An earlier measurement there, while simulator and emulator tests of other jobs ran (load
+average above 100), took 349 s once and 229 s later for the same run of two streams; it
+is left out.
 
 **The lock.** `Process` holds the transcriber's lock for its updates and final searches.
 It is not what keeps two streams correct: the encoder computes in buffers of its own
