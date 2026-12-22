@@ -1,0 +1,101 @@
+{
+  "access_programs": null,
+  "background": false,
+  "billing": {
+    "payer": "developer"
+  },
+  "completed_at": 1797960358,
+  "created_at": 1797960357,
+  "error": null,
+  "frequency_penalty": 0.0,
+  "id": "resp_0c9b6bdd75b2a758006b2ab2a515e887d2a1173fdb0839e62c",
+  "image": {
+    "context_compression": "disabled"
+  },
+  "incomplete_details": null,
+  "input_transformations": [],
+  "instructions": " Rule 1: a fixture line that stays the same on every call, so the provider can cache it. Rule 2: a fixture line that stays the same on every call, so the provider can cache it. Rule 3: a fixture line that stays the same on every call, so the provider can cache it. Rule 4: a fixture line that stays the same on every call, so the provider can cache it. Rule 5: a fixture line that stays the same on every call, so the provider can cache it. Rule 6: a fixture line that stays the same on every call, so the provider can cache it. Rule 7: a fixture line that stays the same on every call, so the provider can cache it. Rule 8: a fixture line that stays the same on every call, so the provider can cache it. Rule 9: a fixture line that stays the same on every call, so the provider can cache it. Rule 10: a fixture line that stays the same on every call, so the provider can cache it. Rule 11: a fixture line that stays the same on every call, so the provider can cache it. Rule 12: a fixture line that stays the same on every call, so the provider can cache it. Rule 13: a fixture line that stays the same on every call, so the provider can cache it. Rule 14: a fixture line that stays the same on every call, so the provider can cache it. Rule 15: a fixture line that stays the same on every call, so the provider can cache it. Rule 16: a fixture line that stays the same on every call, so the provider can cache it. Rule 17: a fixture line that stays the same on every call, so the provider can cache it. Rule 18: a fixture line that stays the same on every call, so the provider can cache it. Rule 19: a fixture line that stays the same on every call, so the provider can cache it. Rule 20: a fixture line that stays the same on every call, so the provider can cache it. Rule 21: a fixture line that stays the same on every call, so the provider can cache it. Rule 22: a fixture line that stays the same on every call, so the provider can cache it. Rule 23: a fixture line that stays the same on every call, so the provider can cache it. Rule 24: a fixture line that stays the same on every call, so the provider can cache it. Rule 25: a fixture line that stays the same on every call, so the provider can cache it. Rule 26: a fixture line that stays the same on every call, so the provider can cache it. Rule 27: a fixture line that stays the same on every call, so the provider can cache it. Rule 28: a fixture line that stays the same on every call, so the provider can cache it. Rule 29: a fixture line that stays the same on every call, so the provider can cache it. Rule 30: a fixture line that stays the same on every call, so the provider can cache it. Rule 31: a fixture line that stays the same on every call, so the provider can cache it. Rule 32: a fixture line that stays the same on every call, so the provider can cache it. Rule 33: a fixture line that stays the same on every call, so the provider can cache it. Rule 34: a fixture line that stays the same on every call, so the provider can cache it. Rule 35: a fixture line that stays the same on every call, so the provider can cache it. Rule 36: a fixture line that stays the same on every call, so the provider can cache it. Rule 37: a fixture line that stays the same on every call, so the provider can cache it. Rule 38: a fixture line that stays the same on every call, so the provider can cache it. Rule 39: a fixture line that stays the same on every call, so the provider can cache it. Rule 40: a fixture line that stays the same on every call, so the provider can cache it. Rule 41: a fixture line that stays the same on every call, so the provider can cache it. Rule 42: a fixture line that stays the same on every call, so the provider can cache it. Rule 43: a fixture line that stays the same on every call, so the provider can cache it. Rule 44: a fixture line that stays the same on every call, so the provider can cache it. Rule 45: a fixture line that stays the same on every call, so the provider can cache it. Rule 46: a fixture line that stays the same on every call, so the provider can cache it. Rule 47: a fixture line that stays the same on every call, so the provider can cache it. Rule 48: a fixture line that stays the same on every call, so the provider can cache it. Rule 49: a fixture line that stays the same on every call, so the provider can cache it. Rule 50: a fixture line that stays the same on every call, so the provider can cache it. Rule 51: a fixture line that stays the same on every call, so the provider can cache it. Rule 52: a fixture line that stays the same on every call, so the provider can cache it. Rule 53: a fixture line that stays the same on every call, so the provider can cache it. Rule 54: a fixture line that stays the same on every call, so the provider can cache it. Rule 55: a fixture line that stays the same on every call, so the provider can cache it. Rule 56: a fixture line that stays the same on every call, so the provider can cache it. Rule 57: a fixture line that stays the same on every call, so the provider can cache it. Rule 58: a fixture line that stays the same on every call, so the provider can cache it. Rule 59: a fixture line that stays the same on every call, so the provider can cache it. Rule 60: a fixture line that stays the same on every call, so the provider can cache it. Rule 61: a fixture line that stays the same on every call, so the provider can cache it. Rule 62: a fixture line that stays the same on every call, so the provider can cache it. Rule 63: a fixture line that stays the same on every call, so the provider can cache it. Rule 64: a fixture line that stays the same on every call, so the provider can cache it. Rule 65: a fixture line that stays the same on every call, so the provider can cache it. Rule 66: a fixture line that stays the same on every call, so the provider can cache it. Rule 67: a fixture line that stays the same on every call, so the provider can cache it. Rule 68: a fixture line that stays the same on every call, so the provider can cache it. Rule 69: a fixture line that stays the same on every call, so the provider can cache it. Rule 70: a fixture line that stays the same on every call, so the provider can cache it. Rule 71: a fixture line that stays the same on every call, so the provider can cache it. Rule 72: a fixture line that stays the same on every call, so the provider can cache it. Rule 73: a fixture line that stays the same on every call, so the provider can cache it. Rule 74: a fixture line that stays the same on every call, so the provider can cache it. Rule 75: a fixture line that stays the same on every call, so the provider can cache it. Rule 76: a fixture line that stays the same on every call, so the provider can cache it. Rule 77: a fixture line that stays the same on every call, so the provider can cache it. Rule 78: a fixture line that stays the same on every call, so the provider can cache it. Rule 79: a fixture line that stays the same on every call, so the provider can cache it. Rule 80: a fixture line that stays the same on every call, so the provider can cache it. Rule 81: a fixture line that stays the same on every call, so the provider can cache it. Rule 82: a fixture line that stays the same on every call, so the provider can cache it. Rule 83: a fixture line that stays the same on every call, so the provider can cache it. Rule 84: a fixture line that stays the same on every call, so the provider can cache it. Rule 85: a fixture line that stays the same on every call, so the provider can cache it. Rule 86: a fixture line that stays the same on every call, so the provider can cache it. Rule 87: a fixture line that stays the same on every call, so the provider can cache it. Rule 88: a fixture line that stays the same on every call, so the provider can cache it. Rule 89: a fixture line that stays the same on every call, so the provider can cache it. Rule 90: a fixture line that stays the same on every call, so the provider can cache it. Rule 91: a fixture line that stays the same on every call, so the provider can cache it. Rule 92: a fixture line that stays the same on every call, so the provider can cache it. Rule 93: a fixture line that stays the same on every call, so the provider can cache it. Rule 94: a fixture line that stays the same on every call, so the provider can cache it. Rule 95: a fixture line that stays the same on every call, so the provider can cache it. Rule 96: a fixture line that stays the same on every call, so the provider can cache it. Rule 97: a fixture line that stays the same on every call, so the provider can cache it. Rule 98: a fixture line that stays the same on every call, so the provider can cache it. Rule 99: a fixture line that stays the same on every call, so the provider can cache it. Rule 100: a fixture line that stays the same on every call, so the provider can cache it. Rule 101: a fixture line that stays the same on every call, so the provider can cache it. Rule 102: a fixture line that stays the same on every call, so the provider can cache it. Rule 103: a fixture line that stays the same on every call, so the provider can cache it. Rule 104: a fixture line that stays the same on every call, so the provider can cache it. Rule 105: a fixture line that stays the same on every call, so the provider can cache it. Rule 106: a fixture line that stays the same on every call, so the provider can cache it. Rule 107: a fixture line that stays the same on every call, so the provider can cache it. Rule 108: a fixture line that stays the same on every call, so the provider can cache it. Rule 109: a fixture line that stays the same on every call, so the provider can cache it. Rule 110: a fixture line that stays the same on every call, so the provider can cache it. Rule 111: a fixture line that stays the same on every call, so the provider can cache it. Rule 112: a fixture line that stays the same on every call, so the provider can cache it. Rule 113: a fixture line that stays the same on every call, so the provider can cache it. Rule 114: a fixture line that stays the same on every call, so the provider can cache it. Rule 115: a fixture line that stays the same on every call, so the provider can cache it. Rule 116: a fixture line that stays the same on every call, so the provider can cache it. Rule 117: a fixture line that stays the same on every call, so the provider can cache it. Rule 118: a fixture line that stays the same on every call, so the provider can cache it. Rule 119: a fixture line that stays the same on every call, so the provider can cache it. Rule 120: a fixture line that stays the same on every call, so the provider can cache it.",
+  "max_output_tokens": 16,
+  "max_tool_calls": null,
+  "model": "gpt-4.1-mini-2025-04-14",
+  "moderation": null,
+  "object": "response",
+  "output": [
+    {
+      "content": [
+        {
+          "annotations": [],
+          "logprobs": [],
+          "text": "ok.",
+          "type": "output_text"
+        }
+      ],
+      "id": "msg_0c9b6bdd75b2a758006b2ab2a5ee9887d2bc065537f898ece8",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+    }
+  ],
+  "parallel_tool_calls": true,
+  "presence_penalty": 0.0,
+  "previous_response_id": null,
+  "prompt_cache_key": null,
+  "prompt_cache_retention": "in_memory",
+  "reasoning": {
+    "context": null,
+    "effort": null,
+    "summary": null
+  },
+  "safety_identifier": null,
+  "service_tier": "default",
+  "status": "completed",
+  "store": true,
+  "temperature": 1.0,
+  "text": {
+    "format": {
+      "type": "text"
+    },
+    "verbosity": "medium"
+  },
+  "tool_choice": "auto",
+  "tool_usage": {
+    "image_gen": {
+      "input_tokens": 0,
+      "input_tokens_details": {
+        "image_tokens": 0,
+        "text_tokens": 0
+      },
+      "output_tokens": 0,
+      "output_tokens_details": {
+        "image_tokens": 0,
+        "text_tokens": 0
+      },
+      "total_tokens": 0
+    },
+    "web_search": {
+      "num_requests": 0
+    }
+  },
+  "tools": [],
+  "top_logprobs": 0,
+  "top_p": 1.0,
+  "truncation": "disabled",
+  "usage": {
+    "input_tokens": 2654,
+    "input_tokens_details": {
+      "cache_write_tokens": 0,
+      "cache_write_tokens_details": {
+        "ttl_12h_tokens": 0,
+        "ttl_30m_tokens": 0
+      },
+      "cached_tokens": 0
+    },
+    "output_tokens": 3,
+    "output_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "total_tokens": 2657
+  },
+  "user": null,
+  "metadata": {}
+}

@@ -501,6 +501,22 @@ native client checks the token and `TotalTimeoutMs` before each new token; compu
 prompt is not interrupted. `Embeddings` takes no token. Tests: `tests/test.llm.call.pas`,
 built on the oracles of `tests/test.llm.transport.pas`.
 
+**Usage per part:** `TLlmChatResponse.UsageDetail` and `TLlmStreamDelta.UsageDetail`
+split the usage of a call into disjoint parts (`mormot.ai.llm.usage`): input not read from
+or written to a cache, cache reads, cache writes (Anthropic also by lifetime, 5 minutes or
+1 hour), output, reasoning, and the web search and web fetch requests of server tools. The
+set `Known` tells a reported 0 from a part the provider did not report; the tier, region and
+speed, the usage object as written (`Raw`; on the Anthropic stream the two usage events merged) and every non-zero count that maps to no part
+(`Unrated`) come along. `LlmUsageFromResponse` reads it from a whole OpenAI Chat, OpenAI
+Responses or Anthropic Messages response - also without the client, for a proxy that
+prices calls. Each split rests on a recorded response (`tests/data/llm`): OpenAI counts
+the cached tokens inside the prompt tokens and the reasoning inside the completion,
+Anthropic leaves the cache out of `input_tokens` and counts the thinking inside
+`output_tokens`. The cache writes of the Responses API go to `Unrated`: no recording shows
+whether they are part of `input_tokens`. Numbers that contradict each other (a part larger
+than its whole) give `false` and only `Raw`, never an exception. Tests:
+`tests/test.llm.usage.pas`.
+
 **Structured output** and **embeddings** run through the same seam; RAG combines
 `IEmbedder` with `IVectorStore` (native store or sqlite-vec today, pgvector only when a
 deployment needs it).

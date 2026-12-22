@@ -151,6 +151,9 @@ type
 
 implementation
 
+uses
+  mormot.ai.llm.usage;
+
 const
   /// how much of a non-SSE response body is kept for the error message
   // - it exists to make a provider's JSON/HTML error readable, nothing more
@@ -457,6 +460,7 @@ begin
       delta.Usage.PromptTokens := usage^.I['prompt_tokens'];
       delta.Usage.CompletionTokens := usage^.I['completion_tokens'];
       delta.Usage.TotalTokens := usage^.I['total_tokens'];
+      LlmUsageFromResponse(lwOpenAIChat, aData, delta.UsageDetail);
     end;
   end;
 

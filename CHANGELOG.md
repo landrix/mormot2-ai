@@ -37,6 +37,16 @@ the full reports of the inference engine are in
   stream: `ChatComplete` and `Embeddings` read through the same sink now. Past the cap the
   request fails with `lekProtocol`.
 
+- **Anthropic `Usage.PromptTokens` counts the cache** (block 3): it is now the sum of all
+  input parts (`input_tokens` plus cache reads and writes), the meaning it has on the OpenAI
+  wire; before it was `input_tokens` alone, which leaves the cache out (12 instead of 10456
+  on a cached prompt). The Anthropic stream reports its usage once, at `message_delta`,
+  with the counts of `message_start` merged in; `message_start` no longer sets `HasUsage`.
+
+- **`LlmJsonMember` moved to `mormot.ai.llm.types`** (block 3), so that
+  `mormot.ai.llm.usage` can use it below the client; units that call it already use
+  `mormot.ai.llm.types`.
+
 - **Errors of the LLM clients carry their kind** (block 2): parse errors raise
   `lekProtocol`, a provider error inside a 2xx answer `lekProvider`, a non-2xx status
   `lekHttpStatus`. The message of a non-2xx answer quotes only the start of the body
@@ -44,6 +54,13 @@ the full reports of the inference engine are in
   the clients directly; `TLlmCall` wraps it.
 
 ### Added
+
+- **Usage per part** (gateway slice 2, block 3): `TLlmUsageDetail` in
+  `TLlmChatResponse.UsageDetail` and `TLlmStreamDelta.UsageDetail`, filled by the OpenAI
+  and Anthropic wires; the new unit `mormot.ai.llm.usage` with `LlmUsageFromResponse`
+  (OpenAI Chat, OpenAI Responses, Anthropic Messages), `LlmUsageInput`,
+  `LlmUsageOutput` and `LlmUsageMergeAnthropic`. Tests against the recorded responses:
+  `tests/test.llm.usage.pas`.
 
 - **Cancellation and time limits per phase for the LLM clients** (gateway slice 2,
   block 2): `ILlmCancel` (`NewLlmCancel`) in `TLlmChatRequest.Cancel`; `ConnectTimeoutMs`,

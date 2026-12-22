@@ -10,7 +10,7 @@ unit mormot.ai.llm.types;
 {
   *****************************************************************************
 
-    - Roles, finish reasons, usage accounting
+    - Roles, finish reasons, usage accounting (summed and per part)
     - Messages, tool definitions and tool calls
     - ILlmCancel: the cancellation token of a request
     - Chat request / response and the streaming delta record
@@ -55,6 +55,58 @@ type
     PromptTokens: integer;
     CompletionTokens: integer;
     TotalTokens: integer;
+  end;
+
+  /// the disjoint parts of the usage of one call: their sum is all it counted
+  // - input and output tokens, except the two tool parts, which count requests
+  TLlmUsagePart = (
+    /// input not reported as read from a cache or written to one - all of
+    // it when the provider reports no cache counts
+    lupInputUncached,
+    /// input read from the provider's prompt cache
+    lupInputCacheRead,
+    /// input written to the cache, its lifetime not reported
+    lupInputCacheWrite,
+    /// input written to the cache for five minutes (Anthropic)
+    lupInputCacheWrite5m,
+    /// input written to the cache for one hour (Anthropic)
+    lupInputCacheWrite1h,
+    /// output not reported as reasoning - all of it when the provider
+    // reports no reasoning count
+    lupOutput,
+    /// the reasoning (thinking) part of the output
+    lupOutputReasoning,
+    /// web search requests of a server tool (not tokens)
+    lupToolWebSearch,
+    /// web fetch requests of a server tool (not tokens)
+    lupToolWebFetch);
+  TLlmUsageParts = set of TLlmUsagePart;
+
+  /// the wire format of a provider response, for LlmUsageFromResponse
+  TLlmWire = (
+    lwOpenAIChat,
+    lwOpenAIResponses,
+    lwAnthropicMessages);
+
+  /// the usage of one call, per part and as the provider reported it
+  // - filled by LlmUsageFromResponse (mormot.ai.llm.usage)
+  TLlmUsageDetail = record
+    /// the count of each part; only meaningful for the parts in Known
+    Count: array[TLlmUsagePart] of Int64;
+    /// the parts the provider reported: a reported 0 is known, a part the
+    // response does not mention is not (e.g. no cache details from a shim)
+    Known: TLlmUsageParts;
+    /// as reported, '' when absent
+    ServiceTier: RawUtf8;
+    InferenceGeo: RawUtf8;
+    Speed: RawUtf8;
+    /// the non-zero counts this record does not map, as a JSON object of
+    // their paths ('' when there are none): look at them before pricing
+    Unrated: RawUtf8;
+    /// the provider's usage object as it was written ('' when absent); on the
+    // Anthropic stream the start and delta usage merged (LlmUsageMergeAnthropic),
+    // written anew
+    Raw: RawUtf8;
   end;
 
   /// a single embedding vector (float32, as returned by the provider/model)
@@ -208,6 +260,9 @@ type
     ToolCalls: TLlmToolCallDynArray;
     FinishReason: TLlmFinishReason;
     Usage: TLlmUsage;
+    /// the usage per part (mormot.ai.llm.usage); Known = [] when the wire
+    // reported none, and from the native client
+    UsageDetail: TLlmUsageDetail;
     Model: RawUtf8;
     /// the reasoning of a thinking model, '' when there is none
     // - the native client fills it, the OpenAI wire reads message
@@ -243,6 +298,9 @@ type
     /// set when this chunk carries usage accounting (final chunk)
     HasUsage: boolean;
     Usage: TLlmUsage;
+    /// the usage per part, on the chunk with HasUsage - see
+    // TLlmChatResponse.UsageDetail
+    UsageDetail: TLlmUsageDetail;
     /// set for the terminal SSE "[DONE]" sentinel (no payload)
     Done: boolean;
     /// the full chunk payload, for fields not projected above
@@ -340,6 +398,20 @@ function LlmJsonStrictEnd(p: PUtf8Char;
 // whitespace around it, up to its length - a #0 inside the text refuses it
 function LlmJsonIsOneValue(const aJson: RawUtf8;
   aMaxDepth: integer = LLM_JSON_MAX_DEPTH): boolean;
+
+/// the member aName of the JSON object at aJson, its value as written
+// - the names are compared decoded and exactly (no case folding): a name
+//   written with escapes is found as the one it means
+// - returns how many members carry the name (the caller decides about a name
+//   given twice) and the text of the first one's value in aValue..aValueEnd
+//   (with the whitespace after it),
+//   -1 when aJson holds no JSON object (the text after it is not looked at)
+// - the value is left as written: a number read into a double may change
+//   (1.00000000000000001 is 1 as a double)
+// - check the text with LlmJsonIsOneValue first: the walk itself is not
+//   strict about what lies between the members
+function LlmJsonMember(aJson: PUtf8Char; const aName: RawUtf8;
+  out aValue, aValueEnd: PUtf8Char): integer;
 
 
 implementation
@@ -807,6 +879,73 @@ function LlmJsonIsOneValue(const aJson: RawUtf8; aMaxDepth: integer): boolean;
 begin
   result := (aJson <> '') and (LlmJsonStrictEnd(pointer(aJson), aMaxDepth) =
     PUtf8Char(pointer(aJson)) + length(aJson));
+end;
+
+function LlmJsonMember(aJson: PUtf8Char; const aName: RawUtf8;
+  out aValue, aValueEnd: PUtf8Char): integer;
+var
+  p, e: PUtf8Char;
+  name: RawUtf8;
+  v: variant;
+  n: integer;
+  skip: boolean;
+begin
+  result := -1;
+  aValue := nil;
+  aValueEnd := nil;
+  if aJson = nil then
+    exit;
+  p := GotoNextNotSpace(aJson);
+  if p^ <> '{' then
+    exit;
+  n := 0;
+  p := GotoNextNotSpace(p + 1);
+  if p^ <> '}' then
+    repeat
+      if p^ <> '"' then
+        exit;
+      e := LlmJsonStringEnd(p); // the name, without the whitespace after it
+      if e = nil then
+        exit;
+      FastSetString(name, p, e - p);
+      skip := false;
+      if PosExChar('\', name) = 0 then
+        name := copy(name, 2, length(name) - 2)
+      else
+      begin
+        // decoded by the document parser, only to be compared; a name it
+        // does not decode matches none, the walk goes on
+        v := _JsonFast('[' + name + ']');
+        if (_Safe(v)^.Count <> 1) or not VarIsString(_Safe(v)^.Values[0]) then
+          skip := true
+        else
+          name := VariantToUtf8(_Safe(v)^.Values[0]);
+      end;
+      p := GotoNextNotSpace(e);
+      if p^ <> ':' then
+        exit;
+      p := GotoNextNotSpace(p + 1);
+      e := LlmJsonStrictEnd(p, LLM_JSON_FORMAT_DEPTH);
+      if e = nil then
+        exit;
+      if not skip and (name = aName) then
+      begin
+        if n = 0 then
+        begin
+          aValue := p;
+          aValueEnd := e;
+        end;
+        inc(n);
+      end;
+      p := GotoNextNotSpace(e);
+      if p^ = ',' then
+        p := GotoNextNotSpace(p + 1)
+      else if p^ = '}' then
+        break
+      else
+        exit;
+    until false;
+  result := n;
 end;
 
 end.

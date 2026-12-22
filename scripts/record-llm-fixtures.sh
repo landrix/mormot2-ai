@@ -121,6 +121,14 @@ record_openai() {
   record responses-stream "$api/responses" \
     '{"model":"gpt-5.4-nano","max_output_tokens":400,"stream":true,"input":"Is 91 prime? Answer yes or no."}' \
     -H "$auth"
+  # Responses API, the same long prefix twice: cached input in its usage form
+  record responses-cache-1 "$api/responses" \
+    "{\"model\":\"gpt-4.1-mini\",\"max_output_tokens\":16,\"instructions\":\"$long\",\"input\":\"Reply ok.\"}" \
+    -H "$auth"
+  sleep 2
+  record responses-cache-2 "$api/responses" \
+    "{\"model\":\"gpt-4.1-mini\",\"max_output_tokens\":16,\"instructions\":\"$long\",\"input\":\"Reply ok.\"}" \
+    -H "$auth"
 }
 
 record_anthropic() {

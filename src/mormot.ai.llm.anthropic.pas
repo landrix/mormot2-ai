@@ -77,14 +77,17 @@ function AnthropicStopToOpenAI(const aStop: RawUtf8): RawUtf8;
 
 type
   /// write-only TStream decoding the Anthropic Messages SSE wire
-  // - message_start (role/usage), content_block_start (tool_use id/name),
-  //   content_block_delta (text_delta / input_json_delta), message_delta
-  //   (stop_reason / usage), message_stop (terminal) -> neutral TLlmStreamDelta
+  // - message_start (role; its usage is kept), content_block_start (tool_use
+  //   id/name), content_block_delta (text_delta / input_json_delta),
+  //   message_delta (stop_reason; the usage, merged with that of
+  //   message_start), message_stop (terminal) -> neutral TLlmStreamDelta
   TAnthropicSseStream = class(TLlmSseStreamBase)
   protected
     // fStreamError now lives on the base class: both wires can carry an inband
     // error, and the OpenAI side needed the same treatment
-    fStreamPromptTokens: integer; // input_tokens from message_start, for TotalTokens
+    // the usage object of message_start: message_delta carries the final
+    // counts, but not the cache lifetimes nor the service tier
+    fStreamStartUsage: RawUtf8;
     procedure ProcessData(const aEvent, aData: RawUtf8); override;
   end;
 
@@ -108,6 +111,9 @@ type
 
 
 implementation
+
+uses
+  mormot.ai.llm.usage;
 
 { ************ Configuration }
 
@@ -458,7 +464,12 @@ begin
   usage := d^.O['usage'];
   if usage^.Count > 0 then
   begin
-    result.Usage.PromptTokens := usage^.I['input_tokens'];
+    // input_tokens leaves the cache out (msg-cache-2: 12 beside 10444 read
+    // from it): the OpenAI meaning of PromptTokens is all the input parts
+    if LlmUsageFromResponse(lwAnthropicMessages, aJson, result.UsageDetail) then
+      result.Usage.PromptTokens := LlmUsageInput(result.UsageDetail)
+    else
+      result.Usage.PromptTokens := usage^.I['input_tokens'];
     result.Usage.CompletionTokens := usage^.I['output_tokens'];
     result.Usage.TotalTokens :=
       result.Usage.PromptTokens + result.Usage.CompletionTokens;
@@ -471,9 +482,9 @@ end;
 procedure TAnthropicSseStream.ProcessData(const aEvent, aData: RawUtf8);
 var
   delta: TLlmStreamDelta;
-  v: variant;
+  v, mergedDoc: variant;
   d, msg, cb, dd, usage: PDocVariantData;
-  etype, dtype: RawUtf8;
+  etype, dtype, merged: RawUtf8;
   emit: boolean;
 begin
   Finalize(delta);
@@ -491,17 +502,11 @@ begin
   begin
     msg := d^.O['message'];
     delta.Role := msg^.U['role'];
+    // kept for message_delta: its output_tokens here is an early count, the
+    // usage is reported once, with the final counts
     usage := msg^.O['usage'];
     if usage^.Count > 0 then
-    begin
-      // remember the prompt tokens: message_delta later carries only output_tokens
-      fStreamPromptTokens := usage^.I['input_tokens'];
-      delta.HasUsage := true;
-      delta.Usage.PromptTokens := fStreamPromptTokens;
-      delta.Usage.CompletionTokens := usage^.I['output_tokens'];
-      delta.Usage.TotalTokens :=
-        delta.Usage.PromptTokens + delta.Usage.CompletionTokens;
-    end;
+      fStreamStartUsage := usage^.ToJson;
   end
   else if etype = 'content_block_start' then
   begin
@@ -539,13 +544,20 @@ begin
     usage := d^.O['usage'];
     if usage^.Count > 0 then
     begin
-      // message_delta carries only output_tokens; pair it with the input_tokens
-      // from message_start so TotalTokens is complete for the consumer
+      // the delta's counts over those of message_start, name by name
+      merged := LlmUsageMergeAnthropic(fStreamStartUsage, usage^.ToJson);
       delta.HasUsage := true;
-      delta.Usage.PromptTokens := fStreamPromptTokens;
+      if LlmUsageFromResponse(lwAnthropicMessages,
+           '{"usage":' + merged + '}', delta.UsageDetail) then
+        delta.Usage.PromptTokens := LlmUsageInput(delta.UsageDetail)
+      else
+      begin
+        mergedDoc := _JsonFast(merged);
+        delta.Usage.PromptTokens := _Safe(mergedDoc)^.I['input_tokens'];
+      end;
       delta.Usage.CompletionTokens := usage^.I['output_tokens'];
       delta.Usage.TotalTokens :=
-        fStreamPromptTokens + delta.Usage.CompletionTokens;
+        delta.Usage.PromptTokens + delta.Usage.CompletionTokens;
     end;
   end
   else if etype = 'message_stop' then
