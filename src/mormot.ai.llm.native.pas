@@ -594,11 +594,16 @@ function NativeSampling(const aRequest: TLlmChatRequest;
 // at the start of aPrompt are not computed again (a prompt cache), and it
 // holds the prompt and the drawn tokens afterwards (but the last one); after
 // an exception, free or Reset it
+// - aCancel and aDeadline (a GetTickCount64 value, 0 = none) are checked
+// before the prompt is computed and before each new token: a cancel raises
+// lekCancelled, a passed deadline lekTimeoutTotal; computing the prompt
+// itself is not interrupted
 // - returns how many prompt tokens came from aContext
 function NativeDecode(aModel: TDecoderModel; const aPrompt: TIntegerDynArray;
   aMaxNew: PtrInt; aParser: TNativeOutputParser; const aSampling: TInferSampling;
   aContext: TDecoderContext = nil; aMaxContext: PtrInt = 0;
-  aStep: TNativeConstrainedStep = nil): PtrInt;
+  aStep: TNativeConstrainedStep = nil; const aCancel: ILlmCancel = nil;
+  aDeadline: Int64 = 0): PtrInt;
 
 /// the JSON Schema a TLlmChatRequest.ResponseFormat binds the answer to:
 // '' and {"type":"text"} none (false); {"type":"json_object"} any object
@@ -710,6 +715,8 @@ type
     fSampling: TInferSampling;
     fJsonTokens: TInferJsonTokens; // built for the first JSON ResponseFormat
     procedure Generate(const aRequest: TLlmChatRequest; aParser: TNativeOutputParser);
+    procedure DoGenerate(const aRequest: TLlmChatRequest;
+      aParser: TNativeOutputParser);
     /// the bytes of the tokens, for a TNativeConstrainedStep (thread-safe)
     function JsonTokens: TInferJsonTokens;
     procedure SetDevice(aDevice: TDecoderDevice);
@@ -758,6 +765,10 @@ type
     // contexts the prompt cache already holds (Cache.Slots := 0 frees them)
     property MaxContext: integer
       read fMaxContext write fMaxContext;
+    /// time limit of a whole request in milliseconds, checked before each
+    // new token (0 = none, the default); a passed one raises lekTimeoutTotal
+    property TotalTimeoutMs: integer
+      read fConfig.TotalTimeoutMs write fConfig.TotalTimeoutMs;
     /// whether the model reasons before it answers when a request does not
     // say (Qwen3: a <think> block, Gemma 4: the thought channel)
     // (default: the template's own - true for Qwen3, false for Gemma 4)
@@ -2689,10 +2700,23 @@ end;
 
 { NativeDecode }
 
+// raise when the request was cancelled or its deadline passed
+procedure NativeCheckStop(const aCancel: ILlmCancel; aDeadline: Int64);
+begin
+  // nothing left the process: no provider can have billed it
+  if (aCancel <> nil) and aCancel.Cancelled then
+    ELlmClient.RaiseKind(lekCancelled, 0, '', {notsent=}true,
+      'NativeDecode: cancelled', []);
+  if (aDeadline <> 0) and (GetTickCount64 >= aDeadline) then
+    ELlmClient.RaiseKind(lekTimeoutTotal, 0, '', {notsent=}true,
+      'NativeDecode: the total time limit passed', []);
+end;
+
 function NativeDecode(aModel: TDecoderModel; const aPrompt: TIntegerDynArray;
   aMaxNew: PtrInt; aParser: TNativeOutputParser; const aSampling: TInferSampling;
   aContext: TDecoderContext; aMaxContext: PtrInt;
-  aStep: TNativeConstrainedStep): PtrInt;
+  aStep: TNativeConstrainedStep; const aCancel: ILlmCancel;
+  aDeadline: Int64): PtrInt;
 var
   logits: TSingleDynArray;
   ctx: TDecoderContext;
@@ -2726,9 +2750,11 @@ begin
     ctx := aModel.NewContext;
   try
     sampler := TInferSampler.Create(aSampling);
+    NativeCheckStop(aCancel, aDeadline);
     // the cached start of the prompt stays, the rest is computed
     result := aModel.Reuse(ctx, pointer(aPrompt), length(aPrompt));
     aModel.Forward(ctx, @aPrompt[result], length(aPrompt) - result, pointer(logits));
+    NativeCheckStop(aCancel, aDeadline); // the prompt may have taken long
     n := 0;
     repeat
       if aStep = nil then
@@ -2744,14 +2770,21 @@ begin
       stopped := aParser.Push(id);
       if stopped or (n = aMaxNew) then
         break;
+      NativeCheckStop(aCancel, aDeadline); // also a cancel from the callback
       aModel.Forward(ctx, @id, 1, pointer(logits));
     until false;
+    // a cancel in the callback of the last token, or the deadline passed in
+    // its Forward - like the HTTP clients, the stop wins over a complete answer
+    NativeCheckStop(aCancel, aDeadline);
   finally
     sampler.Free;
     if ctx <> aContext then
       ctx.Free;
   end;
   aParser.Finish(not stopped, length(aPrompt));
+  // a cancel in the callback of the text Finish still gave out
+  if aCancel <> nil then
+    NativeCheckStop(aCancel, 0);
 end;
 
 
@@ -3015,6 +3048,22 @@ end;
 
 procedure TNativeLlmClient.Generate(const aRequest: TLlmChatRequest;
   aParser: TNativeOutputParser);
+begin
+  try
+    DoGenerate(aRequest, aParser);
+  except
+    on E: ELlmClient do
+    begin
+      // this client sends nothing to anyone, so this holds for every error -
+      // also one a stream callback raised
+      E.PossiblySent := false;
+      raise;
+    end;
+  end;
+end;
+
+procedure TNativeLlmClient.DoGenerate(const aRequest: TLlmChatRequest;
+  aParser: TNativeOutputParser);
 var
   maxNew, reused: PtrInt;
   prompt: TIntegerDynArray;
@@ -3024,7 +3073,11 @@ var
   tokens: TInferJsonTokens;
   grammar: TInferJsonGrammar;
   step: TNativeConstrainedStep;
+  deadline: Int64;
 begin
+  deadline := 0;
+  if fConfig.TotalTimeoutMs > 0 then
+    deadline := GetTickCount64 + fConfig.TotalTimeoutMs;
   maxNew := aRequest.MaxTokens;
   if maxNew <= 0 then
     maxNew := fMaxTokens;
@@ -3057,7 +3110,7 @@ begin
         // request of the conversation goes on from its last turn
         ctx.CheckpointId := fTemplate.TurnStart;
         reused := NativeDecode(fModel, prompt, maxNew, aParser, sampling, ctx,
-          fMaxContext, step);
+          fMaxContext, step, aRequest.Cancel, deadline);
       except
         ctx.Free; // a failed request leaves nothing in the cache
         raise;

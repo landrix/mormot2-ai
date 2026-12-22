@@ -12,6 +12,7 @@ unit mormot.ai.llm.types;
 
     - Roles, finish reasons, usage accounting
     - Messages, tool definitions and tool calls
+    - ILlmCancel: the cancellation token of a request
     - Chat request / response and the streaming delta record
 
   *****************************************************************************
@@ -23,6 +24,7 @@ interface
 
 uses
   mormot.core.base,
+  mormot.core.os,
   mormot.core.variants;
 
 
@@ -130,6 +132,51 @@ type
   TLlmToolDynArray = array of TLlmTool;
 
 
+{ ************ Cancellation }
+
+  /// fired once when an ILlmCancel is cancelled, on the thread that cancels
+  // - runs while the token holds its lock: keep it short, and never wait in it
+  //   for a thread that may itself call the token
+  TOnLlmCancel = procedure of object;
+
+  /// a cancellation token, shared between a running request and whoever may
+  // want to stop it
+  // - Cancel can come from any thread, also from inside a stream callback of
+  //   the request; it sticks: a cancelled token stays cancelled
+  // - a client subscribes while its request runs, so a blocking read is
+  //   woken at once instead of at the next timeout
+  // - a token can serve several requests; NewLlmCancel creates one
+  ILlmCancel = interface
+    ['{1FCFE6C4-9AA9-4836-95D8-17C24916FFF6}']
+    /// stop every request using this token; does nothing the second time
+    procedure Cancel;
+    /// true once Cancel was called
+    function Cancelled: boolean;
+    /// call aOnCancel when Cancel comes
+    // - returns false, and registers nothing, when the token is cancelled
+    //   already: the caller must then stop on its own
+    function Subscribe(const aOnCancel: TOnLlmCancel): boolean;
+    /// stop calling aOnCancel; once this returns, it is not running either
+    procedure Unsubscribe(const aOnCancel: TOnLlmCancel);
+  end;
+
+  /// the ILlmCancel implementation of NewLlmCancel
+  TLlmCancel = class(TInterfacedObject, ILlmCancel)
+  protected
+    fLock: TOSLock; // reentrant: a callback may ask the token again
+    fCancelled: boolean;
+    fSubscribers: array of TMethod;
+    fCount: integer;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure Cancel;
+    function Cancelled: boolean;
+    function Subscribe(const aOnCancel: TOnLlmCancel): boolean;
+    procedure Unsubscribe(const aOnCancel: TOnLlmCancel);
+  end;
+
+
 { ************ Chat Request and Response }
 
   /// a chat completion request (OpenAI-wire neutral)
@@ -150,6 +197,9 @@ type
     ResponseFormat: RawUtf8;
     /// optional provider-specific fields merged verbatim into the request body
     Extra: variant;
+    /// optional cancellation token (NewLlmCancel); nil = cannot be cancelled
+    // - a cancelled request raises ELlmClient with Kind = lekCancelled
+    Cancel: ILlmCancel;
   end;
 
   /// a complete (non-streamed) chat completion response
@@ -215,6 +265,9 @@ function ToLlmFinishReason(const aText: RawUtf8): TLlmFinishReason;
 // - Temperature = -1 (omit), MaxTokens = 0 (omit), Stream = false
 function LlmChatRequest(const aModel: RawUtf8;
   const aMessages: TLlmMessageDynArray): TLlmChatRequest;
+
+/// a new cancellation token for TLlmChatRequest.Cancel
+function NewLlmCancel: ILlmCancel;
 
 /// build a single chat message
 function LlmMessage(aRole: TLlmRole; const aContent: RawUtf8): TLlmMessage;
@@ -337,6 +390,88 @@ begin
   else
     result := lfrNone;
 end;
+
+function NewLlmCancel: ILlmCancel;
+begin
+  result := TLlmCancel.Create;
+end;
+
+
+{ TLlmCancel }
+
+constructor TLlmCancel.Create;
+begin
+  inherited Create;
+  fLock.Init;
+end;
+
+destructor TLlmCancel.Destroy;
+begin
+  fLock.Done;
+  inherited Destroy;
+end;
+
+procedure TLlmCancel.Cancel;
+var
+  i: PtrInt;
+begin
+  fLock.Lock;
+  try
+    if fCancelled then
+      exit;
+    fCancelled := true;
+    // under the lock, so that Unsubscribe waits for a callback still running:
+    // after it returns, its owner may be freed
+    for i := 0 to fCount - 1 do
+      TOnLlmCancel(fSubscribers[i])();
+  finally
+    fLock.UnLock;
+  end;
+end;
+
+function TLlmCancel.Cancelled: boolean;
+begin
+  fLock.Lock;
+  result := fCancelled;
+  fLock.UnLock;
+end;
+
+function TLlmCancel.Subscribe(const aOnCancel: TOnLlmCancel): boolean;
+begin
+  fLock.Lock;
+  try
+    result := not fCancelled;
+    if not result then
+      exit;
+    if fCount = length(fSubscribers) then
+      SetLength(fSubscribers, fCount + 4);
+    fSubscribers[fCount] := TMethod(aOnCancel);
+    inc(fCount);
+  finally
+    fLock.UnLock;
+  end;
+end;
+
+procedure TLlmCancel.Unsubscribe(const aOnCancel: TOnLlmCancel);
+var
+  i: PtrInt;
+begin
+  fLock.Lock;
+  try
+    for i := fCount - 1 downto 0 do
+      if (fSubscribers[i].Code = TMethod(aOnCancel).Code) and
+         (fSubscribers[i].Data = TMethod(aOnCancel).Data) then
+      begin
+        dec(fCount);
+        if i < fCount then
+          fSubscribers[i] := fSubscribers[fCount];
+        exit;
+      end;
+  finally
+    fLock.UnLock;
+  end;
+end;
+
 
 function LlmChatRequest(const aModel: RawUtf8;
   const aMessages: TLlmMessageDynArray): TLlmChatRequest;

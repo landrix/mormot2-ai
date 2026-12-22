@@ -32,12 +32,21 @@ type
     procedure Handle(const aDelta: TLlmStreamDelta);
   end;
 
+  /// logs every framed event as 'event|data|id|incomplete;' in arrival order
+  TSseRawCollector = class
+  public
+    Log: RawUtf8;
+    procedure Handle(const aEvent, aData, aId: RawUtf8; aIncomplete: boolean);
+  end;
+
   TTestLlmSse = class(TSynTestCase)
   protected
     // run the SSE text through a fresh parser, writing it in pieceLen-byte
     // chunks (pieceLen=0 means "all at once"); returns the collector + stream
     function Parse(const aSse: RawUtf8; aPieceLen: integer;
       out aStream: TLlmSseStream): TSseCollector;
+    // frame the SSE text in pieceLen-byte chunks, flush, return the event log
+    function Frame(const aSse: RawUtf8; aPieceLen: integer): RawUtf8;
   published
     procedure StreamWholePayload;
     procedure StreamSingleByteChunks;
@@ -51,6 +60,20 @@ type
     procedure EndlessLineIsRefused;
     procedure FalsyErrorKeyDoesNotAbortTheStream;
     procedure StreamReasoning;
+    /// several data lines form one event, joined with LF
+    procedure MultiLineDataIsOneEvent;
+    /// CRLF, LF and CR end lines, also a CRLF split between two writes
+    procedure AllLineEndsFrame;
+    /// comments, id, retry, unknown fields and events without data
+    procedure FieldsAreFramedAsTheStandardSays;
+    /// only one space after the colon is removed
+    procedure OneSpaceIsRemoved;
+    /// a BOM at the start is skipped, also when it arrives byte by byte
+    procedure LeadingBomIsSkipped;
+    /// Flush dispatches an open event and flags it as incomplete
+    procedure FlushFlagsAnOpenEvent;
+    /// the limit bounds one event, data lines included, not one write
+    procedure EventLimitBoundsOneEvent;
   end;
 
 
@@ -436,6 +459,212 @@ begin
   finally
     s.Free;
     coll.Free;
+  end;
+end;
+
+{ TSseRawCollector }
+
+procedure TSseRawCollector.Handle(const aEvent, aData, aId: RawUtf8;
+  aIncomplete: boolean);
+begin
+  Log := FormatUtf8('%%|%|%|%;', [Log, aEvent, aData, aId, ord(aIncomplete)]);
+end;
+
+function TTestLlmSse.Frame(const aSse: RawUtf8; aPieceLen: integer): RawUtf8;
+var
+  coll: TSseCollector;
+  raw: TSseRawCollector;
+  s: TLlmSseStream;
+  off, n: PtrInt;
+begin
+  coll := TSseCollector.Create;
+  raw := TSseRawCollector.Create;
+  s := TLlmSseStream.Create(coll.Handle);
+  try
+    s.OnRawEvent := raw.Handle;
+    off := 1;
+    while off <= length(aSse) do
+    begin
+      n := aPieceLen;
+      if (n <= 0) or
+         (off + n - 1 > length(aSse)) then
+        n := length(aSse) - off + 1;
+      s.WriteBuffer(aSse[off], n);
+      inc(off, n);
+    end;
+    s.Flush;
+    result := raw.Log;
+  finally
+    s.Free;
+    raw.Free;
+    coll.Free;
+  end;
+end;
+
+procedure TTestLlmSse.MultiLineDataIsOneEvent;
+var
+  log: RawUtf8;
+begin
+  log := Frame('data: a'#10'data: b'#10#10'data: c'#10#10, 0);
+  CheckEqual(log, '|a'#10'b||0;|c||0;', 'two data lines, one event');
+  // a final LF of the data is not removed twice: an empty last line stays
+  log := Frame('data: a'#10'data:'#10#10, 0);
+  CheckEqual(log, '|a'#10'||0;', 'an empty data line keeps its LF');
+end;
+
+procedure TTestLlmSse.AllLineEndsFrame;
+const
+  EXPECTED = '|a'#10'b||0;|c||0;';
+var
+  piece: integer;
+begin
+  for piece := 0 to 3 do
+  begin
+    CheckEqual(Frame('data: a'#13#10'data: b'#13#10#13#10'data: c'#13#10#13#10,
+      piece), EXPECTED, 'CRLF');
+    CheckEqual(Frame('data: a'#10'data: b'#10#10'data: c'#10#10, piece),
+      EXPECTED, 'LF');
+    CheckEqual(Frame('data: a'#13'data: b'#13#13'data: c'#13#13, piece),
+      EXPECTED, 'CR');
+  end;
+  // byte by byte, every CRLF is split between two writes: taking its LF for a
+  // blank line would end the event after "a" and dispatch "b" on its own
+  CheckEqual(Frame('data: a'#13#10'data: b'#13#10#13#10, 1), '|a'#10'b||0;',
+    'split CRLF');
+  // a CR at the end of a write followed by a CR: two line ends, not one
+  CheckEqual(Frame('data: a'#13#13'data: b'#13#13, 1), '|a||0;|b||0;',
+    'CR then CR');
+end;
+
+procedure TTestLlmSse.FieldsAreFramedAsTheStandardSays;
+var
+  log: RawUtf8;
+begin
+  log := Frame(
+    ': keep-alive'#10 +
+    'id: 7'#10 +
+    'retry: 1000'#10 +
+    'foo: bar'#10 +
+    'event: ping'#10 +
+    'data'#10 +          // a field without colon: data with an empty value
+    #10 +
+    'event: lost'#10 +   // an event without data is dropped with its name
+    #10 +
+    'data: y'#10 +
+    #10 +
+    'Data: no'#10 +      // field names are case-sensitive
+    'id: 8'#0'x'#10 +    // an id with NUL is ignored
+    'data: z'#10 +
+    #10, 0);
+  CheckEqual(log, 'ping||7|0;|y|7|0;|z|7|0;', 'fields');
+end;
+
+procedure TTestLlmSse.OneSpaceIsRemoved;
+var
+  s: TLlmSseStream;
+  coll: TSseCollector;
+begin
+  CheckEqual(Frame('data:  two'#10#10'data:none'#10#10'data: one '#10#10, 0),
+    '| two||0;|none||0;|one ||0;', 'one space after the colon only');
+  // the sentinel compares after that rule: no space is fine too
+  coll := Parse('data:[DONE]'#10#10, 0, s);
+  try
+    Check(s.Done, 'data:[DONE] ends the stream');
+  finally
+    s.Free;
+    coll.Free;
+  end;
+end;
+
+procedure TTestLlmSse.LeadingBomIsSkipped;
+var
+  bom: RawUtf8;
+  piece: integer;
+begin
+  // built from bytes: a #$EF literal in a RawUtf8 expression would be encoded
+  // as UTF-8 by Delphi 2009 and later
+  SetLength(bom, 3);
+  bom[1] := AnsiChar($EF);
+  bom[2] := AnsiChar($BB);
+  bom[3] := AnsiChar($BF);
+  for piece := 0 to 2 do
+    CheckEqual(Frame(bom + 'data: a'#10#10, piece), '|a||0;', 'BOM skipped');
+  // only at the very start: later it is part of the line, so no data field
+  CheckEqual(Frame('data: a'#10#10 + bom + 'data: b'#10#10, 0), '|a||0;',
+    'a BOM later is not a BOM');
+end;
+
+procedure TTestLlmSse.FlushFlagsAnOpenEvent;
+begin
+  CheckEqual(Frame('data: a'#10#10'data: b'#10, 0), '|a||0;|b||1;',
+    'open event flagged');
+  CheckEqual(Frame('data: a'#10#10'data: b', 1), '|a||0;|b||1;',
+    'last line without line end');
+  CheckEqual(Frame('data: a'#10#10'event: x'#10, 0), '|a||0;',
+    'nothing to flush without data');
+end;
+
+procedure TTestLlmSse.EventLimitBoundsOneEvent;
+var
+  s: TLlmSseStream;
+  line, many: RawUtf8;
+  i: integer;
+  raised: boolean;
+begin
+  line := 'data: 0123456789'#10;
+  // many complete events in one write: each is small, so all are fine
+  many := '';
+  for i := 1 to 20 do
+    many := many + line + #10;
+  s := TLlmSseStream.Create(nil);
+  try
+    s.MaxEventBytes := 100;
+    raised := false;
+    try
+      s.Write(pointer(many)^, length(many));
+    except
+      on E: ESynException do
+        raised := true;
+    end;
+    Check(not raised, 'a write may hold more than the limit');
+  finally
+    s.Free;
+  end;
+  // one event whose data lines exceed the limit, each line short
+  many := '';
+  for i := 1 to 20 do
+    many := many + line;
+  s := TLlmSseStream.Create(nil);
+  try
+    s.MaxEventBytes := 100;
+    raised := false;
+    try
+      s.Write(pointer(many)^, length(many));
+    except
+      on E: ESynException do
+        raised := true;
+    end;
+    Check(raised, 'the data lines of one event count');
+  finally
+    s.Free;
+  end;
+  // one complete oversized event, blank line included, in a single write
+  SetLength(line, 200);
+  FillCharFast(pointer(line)^, length(line), ord('x'));
+  many := 'data: ' + line + #10#10;
+  s := TLlmSseStream.Create(nil);
+  try
+    s.MaxEventBytes := 100;
+    raised := false;
+    try
+      s.Write(pointer(many)^, length(many));
+    except
+      on E: ESynException do
+        raised := true;
+    end;
+    Check(raised, 'a complete event in one write is bounded too');
+  finally
+    s.Free;
   end;
 end;
 

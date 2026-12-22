@@ -1,0 +1,8 @@
+{
+  "error": {
+    "message": "Invalid type for 'temperature': expected a decimal, but got a string instead.",
+    "type": "invalid_request_error",
+    "param": "temperature",
+    "code": "invalid_type"
+  }
+}

@@ -579,6 +579,26 @@ Arbeit bleibt je Token für die CPU? Ohne diese Zahl ist Stufe 4 nicht zu beurte
 - *Nächster Schritt:* Stufe 1 (ein Demo-Programm und eine Auswertung, kein Kernel). Stufen 2
   und 3 können parallel beginnen, sie hängen nicht an der Messung.
 
+## B35 — Stiller Client-Abbruch wird nicht erkannt (aufgenommen 2026-12-22)
+
+`TTestAsyncStream.SilentClientDisconnectIsReported` (`tests/test.net.asyncstream.pas`) schlägt
+unter FPC 3.2.4/WSL (aarch64) und Delphi 13/Win64 reproduzierbar fehl: `AsyncResponsePending`
+liefert nach dem Schließen des Clients weiter `0` statt `-1`, bis der Test nach 5 s aufgibt;
+danach nimmt `AsyncResponseChunk` noch einen Chunk an (`acrAccepted` statt `acrClosed`; 3 von
+10 Prüfungen rot). Ob der Server den Abbruch später überhaupt bemerkt, ist offen. Gegenprobe: Der Fehler tritt
+ohne jede Änderung am Stand `2959e63` auf, also nicht durch Gateway-Schnitt 2.
+
+- **Vermutung, nicht belegt:** Der Synopse2-Bump auf `54ec2145f` (Monorepo 2026-12-21) bringt
+  rund 40 Änderungen an `mormot.net.async`/`mormot.net.sock` (u. a. `77123d4a0`
+  „remove acoNoConnectionTrack", `9c43cf316`, `2445a7801` hsoWriteDirect).
+- **Warum wichtig:** Der Gateway muss merken, dass ein Client weg ist, während das
+  Upstream-LLM noch schweigt (Reasoning), sonst läuft der teure Upstream-Aufruf weiter.
+- **Nächster Schritt:** Synopse2 zwischen `88e47aee8` (letzter Pin davor) und `54ec2145f`
+  bisektieren (Suite `llm.tests`, nur diese Klasse), dann je nach Ergebnis Upstream-Issue
+  mit kleinem Reproduzierer (der Test prüft `THttpAsyncServer` direkt) oder Anpassung
+  im Test. Upstream-Issue nur
+  nach OK des Nutzers.
+
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
 Erledigt: 2a bis 2f - Attention in Kacheln auf der CPU (Decode und Prefill), vektorisiertes

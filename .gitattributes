@@ -22,6 +22,9 @@ docs/specs/** -text
 # conversion destroys them.
 tests/data/**/*.jsonl text eol=lf
 tests/data/**/*.json text eol=lf
+# Recorded provider responses (scripts/record-llm-fixtures.sh) are replayed byte for
+# byte: no line-end conversion, or an SSE fixture would change its framing.
+tests/data/llm/** -text
 *.f32 binary
 
 # Reference data of the native inference (tests/data/infer-ref): raw blobs and

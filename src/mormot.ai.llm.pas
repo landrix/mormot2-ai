@@ -12,6 +12,8 @@ unit mormot.ai.llm;
 
     - TLlmProviderConfig and the ILlmClient contract
     - OpenAI-wire request building and response parsing (free functions)
+    - TLlmCall: one provider request with a time limit per phase, a total
+      time limit and cancellation (ILlmCancel), errors sorted by kind
     - TLlmClient: blocking ChatComplete and streaming ChatStream over
       THttpClientSocket (the SSE body is parsed live by TLlmSseStream)
 
@@ -26,6 +28,7 @@ uses
   sysutils,
   classes,
   mormot.core.base,
+  mormot.core.os,
   mormot.core.text,
   mormot.core.unicode,
   mormot.core.buffers,
@@ -50,12 +53,37 @@ type
     ApiKey: RawUtf8;
     AuthScheme: TLlmAuthScheme;
     DefaultModel: RawUtf8;
-    /// socket connect/receive timeout in milliseconds (0 = library default)
+    /// one time limit in milliseconds for connecting, for the first byte of
+    // the answer and between two parts of it (0 = the defaults below)
+    // - each of ConnectTimeoutMs, FirstByteTimeoutMs and IdleTimeoutMs, when
+    //   set, overrides it for its phase
     TimeoutMs: integer;
-    /// optional cap on the total streamed response size in bytes (0 = unlimited)
-    // - guards ChatStream against a runaway/oversized stream: the per-chunk
-    //   global MaxHttpChunkSize bounds one chunk, this bounds the cumulative body
+    /// optional cap on the total response size in bytes (0 = unlimited)
+    // - guards against a runaway/oversized answer, streamed or not: the
+    //   per-chunk global MaxHttpChunkSize bounds one chunk, this bounds the
+    //   cumulative body; past it the request fails with lekProtocol
     MaxResponseBytes: Int64;
+    /// time limit to connect, TLS handshake included, in milliseconds
+    // - 0: TimeoutMs, else 30 seconds
+    // - the TCP connect keeps to it through the socket; the TLS handshake
+    //   through the watchdog thread, which aborts it
+    ConnectTimeoutMs: integer;
+    /// time limit from sending the request to the first byte of the answer
+    // - 0: TimeoutMs, else 120 seconds for ChatStream and 600 seconds for
+    //   ChatComplete and Embeddings (a long answer is computed before its
+    //   first byte when it is not streamed)
+    // - an answer sent with a Content-Length reaches the client only in
+    //   complete blocks (test.llm.transport): until a block is complete, this
+    //   limit still applies to each wait for data, not IdleTimeoutMs -
+    //   TotalTimeoutMs is the bound of the whole answer
+    FirstByteTimeoutMs: integer;
+    /// time limit between two parts of a streamed answer, in milliseconds
+    // - 0: TimeoutMs, else 120 seconds
+    IdleTimeoutMs: integer;
+    /// time limit of the whole request, connecting included (0 = none)
+    // - enforced by one watchdog thread shared by all requests, started with
+    //   the first request
+    TotalTimeoutMs: integer;
     /// the message field a TLlmMessage.Reasoning goes back in
     // - '' is reasoning_content (DeepSeek requires it with tools, vLLM gives
     //   it to the chat template); OllamaConfig sets reasoning, the only name
@@ -63,8 +91,59 @@ type
     ReasoningField: RawUtf8;
   end;
 
+  /// what went wrong in a provider request
+  // - lekUnknown: not sorted (e.g. a request the client refused to build)
+  // - lekConnect: no connection (DNS, refused, TLS handshake, its time limit)
+  // - lekTimeoutFirstByte / lekTimeoutIdle / lekTimeoutTotal: the time limit
+  //   of TLlmProviderConfig with that name passed
+  // - lekCancelled: TLlmChatRequest.Cancel was cancelled
+  // - lekTransport: the connection broke otherwise
+  // - lekHttpStatus: the provider answered with a status other than 2xx
+  // - lekProvider: the provider reported an error inside a 2xx answer
+  // - lekProtocol: the answer could not be used (no JSON, truncated stream,
+  //   larger than MaxResponseBytes)
+  TLlmErrorKind = (
+    lekUnknown,
+    lekConnect,
+    lekTimeoutFirstByte,
+    lekTimeoutIdle,
+    lekTimeoutTotal,
+    lekCancelled,
+    lekTransport,
+    lekHttpStatus,
+    lekProvider,
+    lekProtocol);
+
   /// raised on transport or provider errors
-  ELlmClient = class(ESynException);
+  // - Kind sorts the error; PossiblySent tells whether the provider may have
+  //   received - and billed - the request
+  ELlmClient = class(ESynException)
+  protected
+    fKind: TLlmErrorKind;
+    fHttpStatus: integer;
+    fBody: RawUtf8;
+    fNotSent: boolean;
+  public
+    /// raise an ELlmClient of aKind
+    // - aBody is kept shortened (LlmEllipsize); aNotSent = true only when the
+    //   request certainly did not leave the client
+    class procedure RaiseKind(aKind: TLlmErrorKind; aHttpStatus: integer;
+      const aBody: RawUtf8; aNotSent: boolean; const aFormat: RawUtf8;
+      const aArgs: array of const);
+    function GetPossiblySent: boolean;
+    procedure SetPossiblySent(aValue: boolean);
+    /// false only when the request certainly never reached the provider
+    // - true by default, also for an error raised without a kind; a client
+    //   that sends nothing anywhere (the native one) sets it false
+    property PossiblySent: boolean read GetPossiblySent write SetPossiblySent;
+    /// what went wrong
+    property Kind: TLlmErrorKind read fKind;
+    /// the HTTP status: always for lekHttpStatus, the 2xx of a stream for its
+    // lekProvider/lekProtocol errors; 0 otherwise
+    property HttpStatus: integer read fHttpStatus;
+    /// the start of the answer body, if any (LlmEllipsize)
+    property Body: RawUtf8 read fBody;
+  end;
 
   /// the provider contract - one implementation per genuinely different wire
   ILlmClient = interface
@@ -127,13 +206,124 @@ function LlmJsonMember(aJson: PUtf8Char; const aName: RawUtf8;
 
 
 type
+  /// one provider request: connect, POST once, receive - with the time
+  // limits of a TLlmProviderConfig and an optional ILlmCancel
+  // - a cancel or a passed time limit aborts the socket from another thread,
+  //   which wakes a blocking read at once (test.llm.transport) and fails a
+  //   TLS handshake; the TCP connect itself is not woken (the socket does not
+  //   exist before it succeeds): a cancel then waits for its time limit
+  // - one watchdog thread, shared by all calls, enforces the connect time
+  //   limit (the TLS handshake does not keep to the socket's timeout) and
+  //   TotalTimeoutMs
+  // - every failure raises ELlmClient with its Kind; an exception raised by
+  //   the body sink itself (e.g. by a stream callback) reaches the caller
+  //   unchanged
+  // - usage: Create, Connect, Post (with a TLlmCallStream as sink), Free
+  TLlmCall = class
+  protected
+    fLock: TOSLock;
+    fSock: THttpClientSocket;
+    fCancel: ILlmCancel;
+    fWhat: RawUtf8;
+    fTripped: TLlmErrorKind;
+    fSubscribed: boolean;
+    fWatched: boolean;
+    fSinkRaised: boolean;
+    fStart: Int64;
+    fDeadline: Int64; // 0 = no total time limit
+    fConnectUntil: Int64; // while connecting: the connect deadline, else 0
+    fConnectKind: TLlmErrorKind; // lekConnect, or lekTimeoutTotal when capped
+    fConnectMs: integer;
+    fFirstByteMs: integer;
+    fIdleMs: integer;
+    fTotalMs: integer;
+    fMaxBytes: Int64;
+    fArmedKind: TLlmErrorKind; // the time limit the socket waits with
+    fArmedMs: integer;
+    fArmedAt: Int64;
+    procedure OnCancel;
+    function Limited(aMs: integer; var aKind: TLlmErrorKind): integer;
+    procedure Arm(aMs: integer; aKind: TLlmErrorKind);
+    procedure RaiseTripped(aKind: TLlmErrorKind; aNotSent: boolean);
+    procedure Watch;
+    // the watchdog: trip what passed aNow, return the next deadline (0: none)
+    function CheckDeadlines(aNow: Int64): Int64;
+  public
+    /// prepare a request; aStream selects the default first-byte limit
+    // - aWhat names the request in error messages (e.g. 'ChatStream')
+    // - a cancelled aCancel raises lekCancelled (not sent) here already
+    constructor Create(const aConfig: TLlmProviderConfig;
+      const aCancel: ILlmCancel; aStream: boolean; const aWhat: RawUtf8);
+    /// unsubscribe, leave the watchdog, close the socket
+    destructor Destroy; override;
+    /// connect to aUrl; returns the request path
+    // - raises lekConnect, or the kind of a cancel or total time limit, all
+    //   flagged as not sent
+    procedure Connect(const aUrl: RawUtf8; out aPath: RawUtf8);
+    /// POST aBody once (LlmPostOnce) and receive the answer into aOut
+    // - returns the HTTP status of an answer, 2xx or not; raises ELlmClient
+    //   for every other outcome
+    function Post(const aPath, aHeaders, aBody: RawUtf8; aOut: TStream): integer;
+    /// stop the request with aKind, from any thread; the first kind stays
+    procedure Trip(aKind: TLlmErrorKind);
+    /// the kind the request was stopped with, lekUnknown while it runs
+    function Tripped: TLlmErrorKind;
+    /// true once the request was stopped - fits TLlmSseStreamBase.OnHalt
+    function Halted: boolean;
+    /// called by TLlmCallStream before each part of the body
+    // - raises when the request was stopped or the part exceeds the cap
+    procedure BeforeBody(aLen: PtrInt; aTotal: Int64);
+    /// called by TLlmCallStream after each part: the idle limit starts
+    procedure AfterBody;
+    /// the socket, once connected
+    property Socket: THttpClientSocket read fSock;
+    /// MaxResponseBytes of the configuration
+    property MaxBytes: Int64 read fMaxBytes;
+  end;
+
+  /// the body sink of a TLlmCall: forwards to aDest, which it owns
+  // - checks the cap and the stop before each part, starts the idle time
+  //   limit after it, and marks an exception of aDest as the sink's own
+  TLlmCallStream = class(TStreamWithNoSeek)
+  protected
+    fCall: TLlmCall;
+    fDest: TStream;
+  public
+    constructor Create(aCall: TLlmCall; aDest: TStream);
+    destructor Destroy; override;
+    function Write(const Buffer; Count: Longint): Longint; override;
+    function Read(var Buffer; Count: Longint): Longint; override;
+    property Dest: TStream read fDest;
+  end;
+
+/// BaseUrl + aEndpoint, without a doubled slash
+function LlmUrl(const aBaseUrl, aEndpoint: RawUtf8): RawUtf8;
+
+/// POST aBody on a connected aCall and return the body of its 2xx answer
+// - raises ELlmClient with lekHttpStatus (and the start of the body) for
+//   any other status, and as TLlmCall.Post for the rest
+function LlmCallJson(aCall: TLlmCall; const aPath, aHeaders,
+  aBody: RawUtf8): RawUtf8;
+
+/// POST aBody on a connected aCall and decode its SSE answer with aSse
+// - aSse is owned (and freed) from the call on; its events go out as they
+//   arrive, none after a stop
+// - raises ELlmClient with lekHttpStatus for a status other than 2xx,
+//   lekProvider for an error inside the stream, lekProtocol for a stream
+//   without its terminal event, and as TLlmCall.Post for the rest
+procedure LlmCallSse(aCall: TLlmCall; const aPath, aHeaders, aBody: RawUtf8;
+  aSse: TLlmSseStreamBase);
+
+
+type
   /// OpenAI-wire LLM client driving OpenAI, LiteLLM and Ollama via config
   TLlmClient = class(TInterfacedObject, ILlmClient)
   protected
     fConfig: TLlmProviderConfig;
-    // open a fresh connection to BaseUrl + aEndpoint; returns the request path in
+    // a call connected to BaseUrl + aEndpoint; returns the request path in
     // aPath; sets the bearer header when configured
-    function Connect(const aEndpoint: RawUtf8; out aPath: RawUtf8): THttpClientSocket;
+    function NewCall(const aEndpoint: RawUtf8; const aCancel: ILlmCancel;
+      aStream: boolean; const aWhat: RawUtf8; out aPath: RawUtf8): TLlmCall;
   public
     /// create the client for a given provider configuration
     constructor Create(const aConfig: TLlmProviderConfig); reintroduce;
@@ -294,7 +484,8 @@ begin
   // misconfigured BaseUrl, or an OpenAI-compatible shim - and shims are a
   // documented target here (OllamaConfig/LiteLLMConfig).
   if not d^.IsObject then
-    ELlmClient.RaiseUtf8('ParseOpenAIChatResponse: not a JSON object: %',
+    ELlmClient.RaiseKind(lekProtocol, 0, '', false,
+      'ParseOpenAIChatResponse: not a JSON object: %',
       [LlmEllipsize(aJson)]);
   // A provider error object served with a 2xx status: the status check
   // upstream cannot see it, and it is the shape a shim most often gets wrong.
@@ -304,14 +495,16 @@ begin
   // perfectly good answer it ever sends.
   err := LlmProviderError(d);
   if err <> '' then
-    ELlmClient.RaiseUtf8('ParseOpenAIChatResponse: provider error: %',
+    ELlmClient.RaiseKind(lekProvider, 0, '', false,
+      'ParseOpenAIChatResponse: provider error: %',
       [LlmEllipsize(err)]);
   // not merely "there is a choices array": `{"choices":[{}]}` and
   // `{"choices":[null]}` both survive a count check and yield an empty answer -
   // exactly the silent shape this guard exists to stop
   if (d^.A['choices']^.Count = 0) or
      (d^.A['choices']^._[0]^.O['message']^.Count = 0) then
-    ELlmClient.RaiseUtf8('ParseOpenAIChatResponse: no usable choice: %',
+    ELlmClient.RaiseKind(lekProtocol, 0, '', false,
+      'ParseOpenAIChatResponse: no usable choice: %',
       [LlmEllipsize(aJson)]);
   result.Raw := v;
   result.Model := d^.U['model'];
@@ -371,6 +564,14 @@ begin
   // Silently, and straight into the vector store and the RAG index.
   v := _JsonFastFloat(aJson);
   d := _Safe(v);
+  // a provider error object served with a 2xx status would give no vector
+  if not d^.IsObject then
+    ELlmClient.RaiseKind(lekProtocol, 0, '', false,
+      'ParseOpenAIEmbeddings: not a JSON object: %', [LlmEllipsize(aJson)]);
+  if LlmProviderError(d) <> '' then
+    ELlmClient.RaiseKind(lekProvider, 0, '', false,
+      'ParseOpenAIEmbeddings: provider error: %',
+      [LlmEllipsize(LlmProviderError(d))]);
   data := d^.A['data'];
   SetLength(result, data^.Count);
   for i := 0 to data^.Count - 1 do
@@ -477,123 +678,648 @@ begin
   result := n;
 end;
 
+{ ************ ELlmClient }
+
+class procedure ELlmClient.RaiseKind(aKind: TLlmErrorKind; aHttpStatus: integer;
+  const aBody: RawUtf8; aNotSent: boolean; const aFormat: RawUtf8;
+  const aArgs: array of const);
+var
+  e: ELlmClient;
+begin
+  e := CreateUtf8(aFormat, aArgs);
+  e.fKind := aKind;
+  e.fHttpStatus := aHttpStatus;
+  e.fBody := LlmEllipsize(aBody);
+  e.fNotSent := aNotSent;
+  raise e;
+end;
+
+function ELlmClient.GetPossiblySent: boolean;
+begin
+  result := not fNotSent;
+end;
+
+procedure ELlmClient.SetPossiblySent(aValue: boolean);
+begin
+  fNotSent := not aValue;
+end;
+
+
+{ ************ TLlmWatchdog }
+
+type
+  /// the one thread that enforces TotalTimeoutMs for every running TLlmCall
+  // - a thread per request would cost more than the request; this one waits
+  //   for the nearest deadline and trips what passed it
+  TLlmWatchdog = class(TThread)
+  protected
+    fLock: TOSLock;
+    fWake: TSynEvent;
+    fCalls: array of TLlmCall;
+    fCount: integer;
+    procedure Execute; override;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure Add(aCall: TLlmCall);
+    procedure Remove(aCall: TLlmCall);
+  end;
+
+var
+  LlmWatchdogLock: TOSLock;
+  LlmWatchdog: TLlmWatchdog;
+
+constructor TLlmWatchdog.Create;
+begin
+  fLock.Init;
+  fWake := TSynEvent.Create;
+  FreeOnTerminate := false;
+  inherited Create({suspended=}false);
+end;
+
+destructor TLlmWatchdog.Destroy;
+begin
+  Terminate;
+  fWake.SetEvent;
+  inherited Destroy; // waits for Execute to end
+  fWake.Free;
+  fLock.Done;
+end;
+
+procedure TLlmWatchdog.Execute;
+var
+  now, next, d: Int64;
+  i: PtrInt;
+begin
+  while not Terminated do
+  begin
+    now := GetTickCount64;
+    next := now + 1000;
+    fLock.Lock;
+    try
+      // Trip runs under this lock: Remove waits for it, so a call is never
+      // tripped after its owner left the watchdog
+      for i := 0 to fCount - 1 do
+      begin
+        d := fCalls[i].CheckDeadlines(now);
+        if (d <> 0) and (d < next) then
+          next := d;
+      end;
+    finally
+      fLock.UnLock;
+    end;
+    if not Terminated then
+      fWake.WaitFor(next - now);
+  end;
+end;
+
+procedure TLlmWatchdog.Add(aCall: TLlmCall);
+begin
+  fLock.Lock;
+  try
+    if fCount = length(fCalls) then
+      SetLength(fCalls, fCount + 16);
+    fCalls[fCount] := aCall;
+    inc(fCount);
+  finally
+    fLock.UnLock;
+  end;
+  fWake.SetEvent; // its deadline may be the nearest now
+end;
+
+procedure TLlmWatchdog.Remove(aCall: TLlmCall);
+var
+  i: PtrInt;
+begin
+  fLock.Lock;
+  try
+    for i := fCount - 1 downto 0 do
+      if fCalls[i] = aCall then
+      begin
+        dec(fCount);
+        if i < fCount then
+          fCalls[i] := fCalls[fCount];
+        break;
+      end;
+  finally
+    fLock.UnLock;
+  end;
+end;
+
+function GetLlmWatchdog: TLlmWatchdog;
+begin
+  LlmWatchdogLock.Lock;
+  try
+    if LlmWatchdog = nil then
+      LlmWatchdog := TLlmWatchdog.Create;
+    result := LlmWatchdog;
+  finally
+    LlmWatchdogLock.UnLock;
+  end;
+end;
+
+
+{ ************ TLlmCall }
+
+const
+  LLM_DEFAULT_CONNECT_MS = 30000;
+  LLM_DEFAULT_FIRST_BYTE_STREAM_MS = 120000;
+  LLM_DEFAULT_FIRST_BYTE_MS = 600000;
+  LLM_DEFAULT_IDLE_MS = 120000;
+
+  LLM_TRIPPED: array[TLlmErrorKind] of RawUtf8 = (
+    'stopped',
+    'cannot connect',
+    'no answer within the first-byte time limit of % ms',
+    'no data within the idle time limit of % ms',
+    'the total time limit of % ms passed',
+    'cancelled',
+    'the connection broke',
+    'HTTP error',
+    'provider error',
+    'unusable answer');
+
+function PhaseMs(aPhase, aCommon, aDefault: integer): integer;
+begin
+  if aPhase > 0 then
+    result := aPhase
+  else if aCommon > 0 then
+    result := aCommon
+  else
+    result := aDefault;
+end;
+
+constructor TLlmCall.Create(const aConfig: TLlmProviderConfig;
+  const aCancel: ILlmCancel; aStream: boolean; const aWhat: RawUtf8);
+begin
+  inherited Create;
+  fLock.Init;
+  fWhat := aWhat;
+  fConnectMs := PhaseMs(aConfig.ConnectTimeoutMs, aConfig.TimeoutMs,
+    LLM_DEFAULT_CONNECT_MS);
+  if aStream then
+    fFirstByteMs := PhaseMs(aConfig.FirstByteTimeoutMs, aConfig.TimeoutMs,
+      LLM_DEFAULT_FIRST_BYTE_STREAM_MS)
+  else
+    fFirstByteMs := PhaseMs(aConfig.FirstByteTimeoutMs, aConfig.TimeoutMs,
+      LLM_DEFAULT_FIRST_BYTE_MS);
+  fIdleMs := PhaseMs(aConfig.IdleTimeoutMs, aConfig.TimeoutMs,
+    LLM_DEFAULT_IDLE_MS);
+  fTotalMs := aConfig.TotalTimeoutMs;
+  fMaxBytes := aConfig.MaxResponseBytes;
+  fStart := GetTickCount64;
+  if fTotalMs > 0 then
+    fDeadline := fStart + fTotalMs;
+  fCancel := aCancel;
+  if fCancel <> nil then
+  begin
+    fSubscribed := fCancel.Subscribe(OnCancel);
+    if not fSubscribed then
+      RaiseTripped(lekCancelled, {notsent=}true); // the destructor runs
+  end;
+  if fDeadline <> 0 then
+    Watch;
+end;
+
+procedure TLlmCall.Watch;
+begin
+  if fWatched then
+    LlmWatchdog.fWake.SetEvent // a nearer deadline: it must look again
+  else
+  begin
+    GetLlmWatchdog.Add(self); // wakes it as well
+    fWatched := true;
+  end;
+end;
+
+function TLlmCall.CheckDeadlines(aNow: Int64): Int64;
+begin
+  result := 0;
+  fLock.Lock; // reentrant: Trip takes it again
+  try
+    if fConnectUntil <> 0 then
+      if aNow >= fConnectUntil then
+        Trip(fConnectKind) // a call tripped before stays as it is
+      else
+        result := fConnectUntil;
+    if fDeadline <> 0 then
+      if aNow >= fDeadline then
+        Trip(lekTimeoutTotal)
+      else if (result = 0) or (fDeadline < result) then
+        result := fDeadline;
+  finally
+    fLock.UnLock;
+  end;
+end;
+
+destructor TLlmCall.Destroy;
+var
+  s: THttpClientSocket;
+begin
+  // neither under fLock: both wait for a Trip that may be running, and Trip
+  // takes fLock
+  if fSubscribed then
+    fCancel.Unsubscribe(OnCancel);
+  if fWatched then
+    LlmWatchdog.Remove(self);
+  fLock.Lock;
+  s := fSock;
+  fSock := nil;
+  fLock.UnLock;
+  s.Free;
+  fLock.Done;
+  inherited Destroy;
+end;
+
+procedure TLlmCall.OnCancel;
+begin
+  Trip(lekCancelled);
+end;
+
+procedure TLlmCall.Trip(aKind: TLlmErrorKind);
+begin
+  fLock.Lock;
+  try
+    if fTripped <> lekUnknown then
+      exit;
+    fTripped := aKind;
+    // wakes a TLS handshake or a read on the request thread; before the TCP
+    // connect succeeded it only sets a flag (Connect checks the kind after it,
+    // and a TLS handshake that follows is not woken)
+    if fSock <> nil then
+      fSock.Abort;
+  finally
+    fLock.UnLock;
+  end;
+end;
+
+function TLlmCall.Tripped: TLlmErrorKind;
+begin
+  fLock.Lock;
+  result := fTripped;
+  fLock.UnLock;
+end;
+
+function TLlmCall.Halted: boolean;
+begin
+  result := Tripped <> lekUnknown;
+end;
+
+procedure TLlmCall.RaiseTripped(aKind: TLlmErrorKind; aNotSent: boolean);
+var
+  ms: integer;
+begin
+  case aKind of
+    lekConnect:
+      ms := fConnectMs;
+    lekTimeoutFirstByte:
+      ms := fFirstByteMs;
+    lekTimeoutIdle:
+      ms := fIdleMs;
+    lekTimeoutTotal:
+      ms := fTotalMs;
+  else
+    ms := 0;
+  end;
+  if aKind = lekConnect then // only tripped by its time limit
+    ELlmClient.RaiseKind(aKind, 0, '', aNotSent,
+      '%: % within the time limit of % ms', [fWhat, LLM_TRIPPED[aKind], ms])
+  else if ms > 0 then // only the time limits name their milliseconds
+    ELlmClient.RaiseKind(aKind, 0, '', aNotSent, '%: ' + LLM_TRIPPED[aKind],
+      [fWhat, ms])
+  else
+    ELlmClient.RaiseKind(aKind, 0, '', aNotSent, '%: ' + LLM_TRIPPED[aKind],
+      [fWhat]);
+end;
+
+function TLlmCall.Limited(aMs: integer; var aKind: TLlmErrorKind): integer;
+var
+  rest: Int64;
+begin
+  result := aMs;
+  if fDeadline = 0 then
+    exit;
+  rest := fDeadline - GetTickCount64;
+  if rest < 1 then
+    rest := 1;
+  if rest < result then
+  begin
+    result := rest;
+    aKind := lekTimeoutTotal;
+  end;
+end;
+
+procedure TLlmCall.Arm(aMs: integer; aKind: TLlmErrorKind);
+begin
+  fArmedMs := Limited(aMs, aKind);
+  fArmedKind := aKind;
+  fArmedAt := GetTickCount64;
+  fLock.Lock;
+  try
+    // not after a Trip: on Windows Abort closed the handle, which the OS
+    // may already have given to another socket
+    if fTripped <> lekUnknown then
+      exit;
+    fSock.ReceiveTimeout := fArmedMs;
+    fSock.SendTimeout := fArmedMs;
+  finally
+    fLock.UnLock;
+  end;
+end;
+
+procedure TLlmCall.Connect(const aUrl: RawUtf8; out aPath: RawUtf8);
+var
+  s: THttpClientSocket;
+  kind: TLlmErrorKind;
+  ms: integer;
+begin
+  kind := lekConnect;
+  ms := Limited(fConnectMs, kind);
+  s := THttpClientSocket.Create(ms);
+  fLock.Lock;
+  fSock := s; // from now on Trip can abort it
+  fConnectKind := kind;
+  fConnectUntil := GetTickCount64 + ms;
+  fLock.UnLock;
+  Watch; // the handshake does not keep to the socket's timeout
+  try
+    try
+      s.ConnectUri(aUrl, @aPath);
+    finally
+      fLock.Lock;
+      fConnectUntil := 0;
+      fLock.UnLock;
+    end;
+  except
+    on E: Exception do
+    begin
+      kind := Tripped;
+      if kind <> lekUnknown then
+        RaiseTripped(kind, {notsent=}true);
+      // the socket's own timeout, cut to what was left of the total
+      if (fConnectKind = lekTimeoutTotal) and
+         (GetTickCount64 >= fDeadline - (Int64(ms) div 10)) then
+        RaiseTripped(lekTimeoutTotal, {notsent=}true);
+      ELlmClient.RaiseKind(lekConnect, 0, '', {notsent=}true, '%: % - % %',
+        [fWhat, LLM_TRIPPED[lekConnect], E.ClassType, E.Message]);
+    end;
+  end;
+  // an Abort before the socket existed only set a flag: nothing was sent
+  kind := Tripped;
+  if kind <> lekUnknown then
+    RaiseTripped(kind, {notsent=}true);
+end;
+
+function TLlmCall.Post(const aPath, aHeaders, aBody: RawUtf8;
+  aOut: TStream): integer;
+var
+  kind: TLlmErrorKind;
+  elapsed: Int64;
+begin
+  result := 0; // Delphi does not see that RaiseKind always raises
+  kind := Tripped;
+  if kind <> lekUnknown then
+    RaiseTripped(kind, {notsent=}true);
+  Arm(fFirstByteMs, lekTimeoutFirstByte);
+  try
+    result := LlmPostOnce(fSock, aPath, aHeaders, aBody, aOut);
+  except
+    on E: Exception do
+    begin
+      // ours (a stop or the cap, raised in the sink), or one of the sink
+      // itself (a stream callback): unchanged
+      if (E is ELlmClient) or fSinkRaised then
+        raise;
+      kind := Tripped;
+      if kind <> lekUnknown then
+        RaiseTripped(kind, false);
+      ELlmClient.RaiseKind(lekTransport, 0, '', false, '%: % - % %',
+        [fWhat, LLM_TRIPPED[lekTransport], E.ClassType, E.Message]);
+    end;
+  end;
+  kind := Tripped;
+  if kind <> lekUnknown then
+    RaiseTripped(kind, false); // a stop wins, even over a complete answer
+  if (result < 100) or (result = HTTP_CLIENTERROR) then
+  begin
+    // mORMot reports a timeout as HTTP_CLIENTERROR, like any other broken
+    // connection (test.llm.transport): it was the armed limit when the socket
+    // waited (about) that long
+    elapsed := GetTickCount64 - fArmedAt;
+    if elapsed >= (Int64(fArmedMs) * 9) div 10 then
+      RaiseTripped(fArmedKind, false);
+    ELlmClient.RaiseKind(lekTransport, 0, '', false, '%: % (status %)',
+      [fWhat, LLM_TRIPPED[lekTransport], result]);
+  end;
+end;
+
+procedure TLlmCall.BeforeBody(aLen: PtrInt; aTotal: Int64);
+var
+  kind: TLlmErrorKind;
+begin
+  kind := Tripped;
+  if kind <> lekUnknown then
+    RaiseTripped(kind, false);
+  if (fMaxBytes > 0) and (aTotal + aLen > fMaxBytes) then
+    ELlmClient.RaiseKind(lekProtocol, 0, '', false,
+      '%: the answer exceeds MaxResponseBytes = %', [fWhat, fMaxBytes]);
+end;
+
+procedure TLlmCall.AfterBody;
+begin
+  // the time spent in the sink (a stream callback) does not count
+  Arm(fIdleMs, lekTimeoutIdle);
+end;
+
+
+{ ************ TLlmCallStream }
+
+constructor TLlmCallStream.Create(aCall: TLlmCall; aDest: TStream);
+begin
+  inherited Create;
+  fCall := aCall;
+  fDest := aDest;
+end;
+
+destructor TLlmCallStream.Destroy;
+begin
+  fDest.Free;
+  inherited Destroy;
+end;
+
+function TLlmCallStream.Write(const Buffer; Count: Longint): Longint;
+begin
+  fCall.BeforeBody(Count, fSize);
+  try
+    result := fDest.Write(Buffer, Count);
+  except
+    fCall.fSinkRaised := true;
+    raise;
+  end;
+  if result > 0 then
+  begin
+    inc(fPosition, result);
+    inc(fSize, result);
+  end;
+  fCall.AfterBody;
+end;
+
+function TLlmCallStream.Read(var Buffer; Count: Longint): Longint;
+begin
+  result := 0; // write-only sink
+end;
+
+
+{ ************ running a call }
+
+function LlmUrl(const aBaseUrl, aEndpoint: RawUtf8): RawUtf8;
+begin
+  result := aBaseUrl;
+  // tolerate a trailing slash on the configured base URL
+  if (result <> '') and (result[length(result)] = '/') then
+    SetLength(result, length(result) - 1);
+  result := result + aEndpoint;
+end;
+
+function LlmCallJson(aCall: TLlmCall; const aPath, aHeaders,
+  aBody: RawUtf8): RawUtf8;
+var
+  sink: TLlmCallStream;
+  status: integer;
+begin
+  sink := TLlmCallStream.Create(aCall, TRawByteStringStream.Create);
+  try
+    status := aCall.Post(aPath, aHeaders, aBody, sink);
+    result := TRawByteStringStream(sink.Dest).DataString;
+  finally
+    sink.Free;
+  end;
+  if (status < 200) or (status >= 300) then
+    ELlmClient.RaiseKind(lekHttpStatus, status, result, false, '%: HTTP % - %',
+      [aCall.fWhat, status, LlmEllipsize(result)]);
+end;
+
+procedure LlmCallSse(aCall: TLlmCall; const aPath, aHeaders, aBody: RawUtf8;
+  aSse: TLlmSseStreamBase);
+var
+  sink: TLlmCallStream;
+  status: integer;
+begin
+  aSse.OnHalt := aCall.Halted; // no event after a stop, not even in this chunk
+  sink := TLlmCallStream.Create(aCall, aSse); // owns aSse from now on
+  try
+    status := aCall.Post(aPath, aHeaders, aBody, sink);
+    aSse.Flush; // emit a final event delivered without a closing newline
+    if aCall.Halted then // a cancel in the callback of that final event
+      aCall.RaiseTripped(aCall.Tripped, false);
+    if (status < 200) or (status >= 300) then
+      // a non-2xx body is a JSON error (not SSE): RawBody keeps it readable
+      ELlmClient.RaiseKind(lekHttpStatus, status, aSse.RawBody, false,
+        '%: HTTP % - %', [aCall.fWhat, status, LlmEllipsize(aSse.RawBody)]);
+    // An inband error arrives with HTTP 200, so the status check above cannot
+    // see it.
+    if aSse.StreamError <> '' then
+      ELlmClient.RaiseKind(lekProvider, status, aSse.StreamError, false,
+        '%: stream error - %', [aCall.fWhat, LlmEllipsize(aSse.StreamError)]);
+    // No terminal event on a 2xx means the body ended early - a proxy that
+    // terminated the chunked body cleanly, or `Connection: close` without a
+    // Content-Length. These are the quiet ones, and they used to pass for a
+    // complete answer. ChatStream returns nothing, so the caller cannot check
+    // this itself.
+    if not aSse.Done then
+      ELlmClient.RaiseKind(lekProtocol, status, '', false,
+        '%: the stream ended without its terminal event - the answer is ' +
+        'truncated (% characters received)', [aCall.fWhat, length(aSse.FullText)]);
+  finally
+    sink.Free; // frees aSse
+  end;
+end;
+
+
+{ ************ TLlmClient methods }
+
 function TLlmClient.Config: TLlmProviderConfig;
 begin
   result := fConfig;
 end;
 
-function TLlmClient.Connect(const aEndpoint: RawUtf8;
-  out aPath: RawUtf8): THttpClientSocket;
-var
-  url: RawUtf8;
-  timeout: cardinal;
+function TLlmClient.NewCall(const aEndpoint: RawUtf8;
+  const aCancel: ILlmCancel; aStream: boolean; const aWhat: RawUtf8;
+  out aPath: RawUtf8): TLlmCall;
 begin
-  url := fConfig.BaseUrl;
-  // tolerate a trailing slash on the configured base URL
-  if (url <> '') and (url[length(url)] = '/') then
-    SetLength(url, length(url) - 1);
-  url := url + aEndpoint;
-  if fConfig.TimeoutMs > 0 then
-    timeout := fConfig.TimeoutMs
-  else
-    timeout := 30000;
-  result := THttpClientSocket.OpenUri(url, aPath, '', timeout, nil);
+  result := TLlmCall.Create(fConfig, aCancel, aStream, aWhat);
   try
+    result.Connect(LlmUrl(fConfig.BaseUrl, aEndpoint), aPath);
     // trim defensively: a stray CR/space in the key (e.g. from a CRLF .env)
     // would inject a bad byte into the Authorization header
     if (fConfig.AuthScheme = lasBearer) and (fConfig.ApiKey <> '') then
-      result.AuthBearer := TrimU(fConfig.ApiKey);
+      result.Socket.AuthBearer := TrimU(fConfig.ApiKey);
   except
-    result.Free; // do not leak the open socket if header setup fails
+    result.Free; // do not leak the open socket
     raise;
   end;
 end;
 
 function TLlmClient.ChatComplete(const aRequest: TLlmChatRequest): TLlmChatResponse;
 var
-  sock: THttpClientSocket;
+  call: TLlmCall;
   path, body: RawUtf8;
-  status: integer;
 begin
   body := OpenAIChatRequestJson(aRequest, {stream=}false, fConfig.ReasoningField);
-  sock := Connect('/chat/completions', path);
+  call := NewCall('/chat/completions', aRequest.Cancel, false, 'ChatComplete',
+    path);
   try
-    status := LlmPostOnce(sock, path,
-      'Accept: application/json'#13#10'Accept-Encoding: identity', body, nil);
-    if (status < 200) or (status >= 300) then
-      ELlmClient.RaiseUtf8('ChatComplete: HTTP % - %', [status, sock.Content]);
-    result := ParseOpenAIChatResponse(sock.Content);
+    body := LlmCallJson(call, path,
+      'Accept: application/json'#13#10'Accept-Encoding: identity', body);
   finally
-    sock.Free;
+    call.Free;
   end;
+  result := ParseOpenAIChatResponse(body);
 end;
 
 function TLlmClient.Embeddings(const aModel: RawUtf8;
   const aInput: TRawUtf8DynArray): TLlmEmbeddingDynArray;
 var
-  sock: THttpClientSocket;
+  call: TLlmCall;
   path, body: RawUtf8;
-  status: integer;
 begin
   body := OpenAIEmbeddingsRequestJson(aModel, aInput);
-  sock := Connect('/embeddings', path);
+  call := NewCall('/embeddings', nil, false, 'Embeddings', path);
   try
-    status := LlmPostOnce(sock, path,
-      'Accept: application/json'#13#10'Accept-Encoding: identity', body, nil);
-    if (status < 200) or (status >= 300) then
-      ELlmClient.RaiseUtf8('Embeddings: HTTP % - %', [status, sock.Content]);
-    result := ParseOpenAIEmbeddings(sock.Content);
+    body := LlmCallJson(call, path,
+      'Accept: application/json'#13#10'Accept-Encoding: identity', body);
   finally
-    sock.Free;
+    call.Free;
   end;
+  result := ParseOpenAIEmbeddings(body);
 end;
 
 procedure TLlmClient.ChatStream(const aRequest: TLlmChatRequest;
   const aOnDelta: TLlmStreamDeltaEvent);
 var
-  sock: THttpClientSocket;
+  call: TLlmCall;
   path, body: RawUtf8;
-  sse: TLlmSseStream;
-  outStream: TStream;
-  status: integer;
 begin
   body := OpenAIChatRequestJson(aRequest, {stream=}true, fConfig.ReasoningField);
-  sock := Connect('/chat/completions', path);
+  call := NewCall('/chat/completions', aRequest.Cancel, true, 'ChatStream',
+    path);
   try
-    sse := TLlmSseStream.Create(aOnDelta);
-    outStream := sse; // until/unless wrapped, freeing outStream frees sse
-    try
-      // an optional cap forwards every chunk to sse but raises past the limit;
-      // the wrapper owns sse and frees it - so we only ever free outStream
-      if fConfig.MaxResponseBytes > 0 then
-        outStream := TLimitedStreamWriter.Create(sse, fConfig.MaxResponseBytes);
-      // no compression: GetBody streams each chunk into sse.Write live, but it
-      // refuses a Content-Encoding'd body
-      status := LlmPostOnce(sock, path,
-        'Accept: text/event-stream'#13#10'Accept-Encoding: identity', body,
-        outStream);
-      sse.Flush; // emit a final event delivered without a closing newline
-      if (status < 200) or (status >= 300) then
-        // a non-2xx body is a JSON error (not SSE): RawBody keeps it readable
-        ELlmClient.RaiseUtf8('ChatStream: HTTP % - %', [status, sse.RawBody]);
-      // An inband error arrives with HTTP 200, so the status check above cannot
-      // see it.
-      if sse.StreamError <> '' then
-        ELlmClient.RaiseUtf8('ChatStream: stream error - %',
-          [LlmEllipsize(sse.StreamError)]);
-      // No terminal event on a 2xx means the body ended early - a proxy that
-      // terminated the chunked body cleanly, or `Connection: close` without a
-      // Content-Length. The usual abort is loud (mORMot raises ENetSock); these
-      // are the quiet ones, and they used to pass for a complete answer.
-      // ChatStream returns nothing, so the caller cannot check this itself.
-      if not sse.Done then
-        ELlmClient.RaiseUtf8('ChatStream: the stream ended without its terminal event - the answer is truncated (% characters received)', [length(sse.FullText)]);
-    finally
-      outStream.Free; // frees sse (directly, or via the owning wrapper)
-    end;
+    // no compression: GetBody streams each chunk into the sink live, but it
+    // refuses a Content-Encoding'd body
+    LlmCallSse(call, path,
+      'Accept: text/event-stream'#13#10'Accept-Encoding: identity', body,
+      TLlmSseStream.Create(aOnDelta));
   finally
-    sock.Free;
+    call.Free;
   end;
 end;
+
+
+initialization
+  LlmWatchdogLock.Init;
+
+finalization
+  LlmWatchdog.Free; // stops and waits for the thread
+  LlmWatchdogLock.Done;
 
 end.

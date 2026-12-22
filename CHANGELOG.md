@@ -12,6 +12,18 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **SSE framed as the standard says** (gateway slice 2, block 1): `mormot.ai.llm.sse` now
+  frames events like the WHATWG HTML section on server-sent events - an event ends at its
+  blank line, several `data:` lines are joined with LF, `event:` and `id:` are kept, one
+  space after the colon is removed (no longer the whole payload trimmed), CR alone ends a
+  line, a CRLF split between two writes stays one line end, and a leading BOM is skipped.
+  `ProcessData` receives the event name and its data; the new `OnRawEvent` sees every
+  framed event, flagged when `Flush` dispatched it without its closing blank line. The
+  4 MiB limit now bounds one event (its open line plus its data lines) and is set with
+  `MaxEventBytes`; a single write holding many small events is no longer refused.
+  A server that sends `data:` lines without blank lines between them now produces one
+  event with the lines joined, as the standard says.
+
 - **Fewer lost words in the live dictation stream** (backlog B30): `RightSeconds` defaults
   to 3 s (was 1.5 s; the commit lag rises to about 2.9 s mean, the floor of
   `MaxBacklogSeconds` to 3.6 s), and the final search of a stretch encodes the whole
@@ -21,7 +33,37 @@ the full reports of the inference engine are in
   1.17 s). `demos/asr/dictate` times stretch ends apart. Details in [docs/native-asr-live.md](docs/native-asr-live.md)
   ("Word loss").
 
+- **`MaxResponseBytes` bounds every answer** (gateway slice 2, block 2), not only a
+  stream: `ChatComplete` and `Embeddings` read through the same sink now. Past the cap the
+  request fails with `lekProtocol`.
+
+- **Errors of the LLM clients carry their kind** (block 2): parse errors raise
+  `lekProtocol`, a provider error inside a 2xx answer `lekProvider`, a non-2xx status
+  `lekHttpStatus`. The message of a non-2xx answer quotes only the start of the body
+  (`LlmEllipsize`), as the stream path already did. `LlmPostOnce` is no longer called by
+  the clients directly; `TLlmCall` wraps it.
+
 ### Added
+
+- **Cancellation and time limits per phase for the LLM clients** (gateway slice 2,
+  block 2): `ILlmCancel` (`NewLlmCancel`) in `TLlmChatRequest.Cancel`; `ConnectTimeoutMs`,
+  `FirstByteTimeoutMs`, `IdleTimeoutMs`, `TotalTimeoutMs` in `TLlmProviderConfig` (a set
+  `TimeoutMs` keeps its meaning for the first three); `ELlmClient.Kind`, `HttpStatus`,
+  `Body`, `PossiblySent`; `TLlmCall`/`TLlmCallStream`, `LlmCallJson`, `LlmCallSse` for wire
+  drivers; `TLlmSseStreamBase.OnHalt`. One shared watchdog thread enforces
+  `TotalTimeoutMs` and the connect limit during the TLS handshake. The native client
+  (`TNativeLlmClient.TotalTimeoutMs`) and `NativeDecode` honour the token and the total
+  limit per token; its errors report `PossiblySent = false`. `ParseOpenAIEmbeddings` now
+  raises for a body that is no JSON object (`lekProtocol`) or carries a provider error
+  (`lekProvider`) instead of returning no vectors. Tests: `tests/test.llm.call.pas`.
+
+- **Oracle tests for the HTTP client behaviour the LLM clients rely on**
+  (`tests/test.llm.transport.pas`, gateway slice 2, block 0): against a raw mock that
+  stalls, over plain TCP and over TLS (OpenSSL, SChannel), `TCrtSocket.Abort` from another
+  thread ends a request waiting for its headers or for the next chunk with status 666 and
+  no exception; a `ReceiveTimeout` set while the body arrives applies to the next read; an
+  exception raised by the output stream reaches the caller; a `Content-Length` body
+  reaches the output stream only in complete blocks, a chunked body chunk by chunk.
 
 - **A revision at every stretch end of the live dictation stream** (backlog B30):
   `IAsrStream` now gives `aseRevision` after every `aseStretchEnd` - the stretch searched

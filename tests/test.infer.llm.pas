@@ -118,6 +118,21 @@ type
 
 implementation
 
+type
+  /// cancels a token on the first streamed delta
+  TNativeCancelOnDelta = class
+  public
+    Cancel: ILlmCancel;
+    Deltas: integer;
+    procedure OnDelta(const aDelta: TLlmStreamDelta);
+  end;
+
+procedure TNativeCancelOnDelta.OnDelta(const aDelta: TLlmStreamDelta);
+begin
+  inc(Deltas);
+  Cancel.Cancel;
+end;
+
 const
   IM_END = 300;
   IM_START = 301;
@@ -829,6 +844,7 @@ var
   p: TQwen3OutputParser;
   prompt: TIntegerDynArray;
   raised: boolean;
+  stopper: TNativeCancelOnDelta;
 
   function Decode(aPromptLen, aMaxNew: PtrInt; aMaxContext: PtrInt = 0): boolean;
   var
@@ -846,6 +862,37 @@ var
       on ELlmClient do
         result := false;
     end;
+  end;
+
+  // the kind NativeDecode stops with (lekUnknown: it did not stop)
+  function DecodeStopped(const aCancel: ILlmCancel; aDeadline: Int64;
+    aOnDelta: TNativeCancelOnDelta; aMaxNew: integer = 7): TLlmErrorKind;
+  begin
+    SetLength(prompt, 5);
+    prompt[0] := 77;
+    prompt[1] := 29;
+    prompt[2] := 40;
+    prompt[3] := 57;
+    prompt[4] := 65;
+    FreeAndNil(p);
+    if aOnDelta = nil then
+      p := TQwen3OutputParser.Create(fTokenizer)
+    else
+      p := TQwen3OutputParser.Create(fTokenizer, aOnDelta.OnDelta);
+    result := lekUnknown;
+    try
+      NativeDecode(model, prompt, aMaxNew, p, InferSamplingGreedy, nil, 0, nil,
+        aCancel, aDeadline);
+    except
+      on E: ELlmClient do
+        result := E.Kind;
+    end;
+  end;
+
+  function NewCancelled: ILlmCancel;
+  begin
+    result := NewLlmCancel;
+    result.Cancel;
   end;
 
 begin
@@ -899,6 +946,27 @@ begin
         raised := true;
     end;
     Check(raised, 'empty prompt');
+    // a cancelled token, a passed deadline, a cancel from the callback
+    CheckEqual(ord(DecodeStopped(NewCancelled, 0, nil)), ord(lekCancelled),
+      'a cancelled token');
+    CheckEqual(p.Count, 0, 'no token after a cancel before the start');
+    CheckEqual(ord(DecodeStopped(nil, GetTickCount64 - 1, nil)),
+      ord(lekTimeoutTotal), 'a passed deadline');
+    CheckEqual(p.Count, 0, 'no token after the deadline');
+    stopper := TNativeCancelOnDelta.Create;
+    try
+      stopper.Cancel := NewLlmCancel;
+      CheckEqual(ord(DecodeStopped(stopper.Cancel, 0, stopper)),
+        ord(lekCancelled), 'a cancel from the callback');
+      CheckEqual(p.Count, 1, 'the decode stops after the token of the cancel');
+      CheckEqual(stopper.Deltas, 1, 'one delta');
+      // the cancel comes with the last token the answer may have
+      stopper.Cancel := NewLlmCancel;
+      CheckEqual(ord(DecodeStopped(stopper.Cancel, 0, stopper, 1)),
+        ord(lekCancelled), 'a cancel with the last token');
+    finally
+      stopper.Free;
+    end;
   finally
     p.Free;
     model.Free;

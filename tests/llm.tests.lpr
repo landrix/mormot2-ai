@@ -15,6 +15,8 @@ uses
   mormot.core.test,
   test.llm.sse,
   test.llm.client,
+  test.llm.transport,
+  test.llm.call,
   test.llm.agent,
   test.llm.agent.mcp,
   test.llm.anthropic,
@@ -37,6 +39,8 @@ begin
   AddCase([
     TTestLlmSse,
     TTestLlmClient,
+    TTestLlmTransport,
+    TTestLlmCall,
     TTestLlmAgent,
     TTestLlmAgentMcp,
     TTestLlmAnthropic,

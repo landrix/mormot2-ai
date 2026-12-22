@@ -85,15 +85,16 @@ type
     // fStreamError now lives on the base class: both wires can carry an inband
     // error, and the OpenAI side needed the same treatment
     fStreamPromptTokens: integer; // input_tokens from message_start, for TotalTokens
-    procedure ProcessData(const aPayload: RawUtf8); override;
+    procedure ProcessData(const aEvent, aData: RawUtf8); override;
   end;
 
   /// native Anthropic Messages API client (ILlmClient)
   TAnthropicClient = class(TInterfacedObject, ILlmClient)
   protected
     fConfig: TLlmProviderConfig;
-    // open a fresh connection to BaseUrl + '/messages'; returns the request path
-    function Connect(out aPath: RawUtf8): THttpClientSocket;
+    // a call connected to BaseUrl + '/messages'; returns the request path
+    function NewCall(const aCancel: ILlmCancel; aStream: boolean;
+      const aWhat: RawUtf8; out aPath: RawUtf8): TLlmCall;
     // the x-api-key + anthropic-version (+ Accept) header block for a request
     function Headers(aStream: boolean): RawUtf8;
   public
@@ -407,18 +408,21 @@ begin
   // own error envelope with type:"error", which can arrive with a 2xx from a
   // proxy in front of it.
   if not d^.IsObject then
-    ELlmClient.RaiseUtf8('ParseAnthropicChatResponse: not a JSON object: %',
+    ELlmClient.RaiseKind(lekProtocol, 0, '', false,
+      'ParseAnthropicChatResponse: not a JSON object: %',
       [LlmEllipsize(aJson)]);
   // this wire marks its error envelope with type:"error"; the payload is read
   // through the shared helper, which judges by value rather than by the mere
   // presence of the key
   if d^.U['type'] = 'error' then
-    ELlmClient.RaiseUtf8('ParseAnthropicChatResponse: provider error: %',
+    ELlmClient.RaiseKind(lekProvider, 0, '', false,
+      'ParseAnthropicChatResponse: provider error: %',
       [LlmEllipsize(LlmProviderError(d))]);
   // an ARRAY, not merely a present key: `"content":null` passes a presence
   // check and leaves an empty response behind
   if not d^.A['content']^.IsArray then
-    ELlmClient.RaiseUtf8('ParseAnthropicChatResponse: no content array: %',
+    ELlmClient.RaiseKind(lekProtocol, 0, '', false,
+      'ParseAnthropicChatResponse: no content array: %',
       [LlmEllipsize(aJson)]);
   result.Raw := v;
   result.Model := d^.U['model'];
@@ -464,7 +468,7 @@ end;
 
 { ************ TAnthropicSseStream }
 
-procedure TAnthropicSseStream.ProcessData(const aPayload: RawUtf8);
+procedure TAnthropicSseStream.ProcessData(const aEvent, aData: RawUtf8);
 var
   delta: TLlmStreamDelta;
   v: variant;
@@ -474,7 +478,9 @@ var
 begin
   Finalize(delta);
   FillCharFast(delta, SizeOf(delta), 0);
-  v := _JsonFastFloat(aPayload); // foreign JSON: see ParseAnthropicChatResponse
+  // the JSON "type" decides, not the "event:" line: both carry the same
+  // name on this wire, and the type travels with the data it describes
+  v := _JsonFastFloat(aData); // foreign JSON: see ParseAnthropicChatResponse
   d := _Safe(v);
   if d^.Count = 0 then
     exit;
@@ -554,7 +560,7 @@ begin
     // rather than hand back a silently truncated answer
     fStreamError := d^.O['error']^.U['message'];
     if fStreamError = '' then
-      fStreamError := aPayload;
+      fStreamError := aData;
     fDone := true;
     delta.Done := true;
   end
@@ -584,20 +590,16 @@ begin
   result := fConfig;
 end;
 
-function TAnthropicClient.Connect(out aPath: RawUtf8): THttpClientSocket;
-var
-  url: RawUtf8;
-  timeout: cardinal;
+function TAnthropicClient.NewCall(const aCancel: ILlmCancel; aStream: boolean;
+  const aWhat: RawUtf8; out aPath: RawUtf8): TLlmCall;
 begin
-  url := fConfig.BaseUrl;
-  if (url <> '') and (url[length(url)] = '/') then
-    SetLength(url, length(url) - 1);
-  url := url + '/messages';
-  if fConfig.TimeoutMs > 0 then
-    timeout := fConfig.TimeoutMs
-  else
-    timeout := 30000;
-  result := THttpClientSocket.OpenUri(url, aPath, '', timeout, nil);
+  result := TLlmCall.Create(fConfig, aCancel, aStream, aWhat);
+  try
+    result.Connect(LlmUrl(fConfig.BaseUrl, '/messages'), aPath);
+  except
+    result.Free; // do not leak the open socket
+    raise;
+  end;
 end;
 
 function TAnthropicClient.Headers(aStream: boolean): RawUtf8;
@@ -619,63 +621,32 @@ end;
 function TAnthropicClient.ChatComplete(
   const aRequest: TLlmChatRequest): TLlmChatResponse;
 var
-  sock: THttpClientSocket;
+  call: TLlmCall;
   path, body: RawUtf8;
-  status: integer;
 begin
   body := AnthropicChatRequestJson(aRequest, {stream=}false);
-  sock := Connect(path);
+  call := NewCall(aRequest.Cancel, false, 'ChatComplete', path);
   try
-    status := LlmPostOnce(sock, path, Headers({stream=}false), body, nil);
-    if (status < 200) or (status >= 300) then
-      ELlmClient.RaiseUtf8('ChatComplete: HTTP % - %', [status, sock.Content]);
-    result := ParseAnthropicChatResponse(sock.Content);
+    body := LlmCallJson(call, path, Headers({stream=}false), body);
   finally
-    sock.Free;
+    call.Free;
   end;
+  result := ParseAnthropicChatResponse(body);
 end;
 
 procedure TAnthropicClient.ChatStream(const aRequest: TLlmChatRequest;
   const aOnDelta: TLlmStreamDeltaEvent);
 var
-  sock: THttpClientSocket;
+  call: TLlmCall;
   path, body: RawUtf8;
-  sse: TAnthropicSseStream;
-  outStream: TStream;
-  status: integer;
 begin
   body := AnthropicChatRequestJson(aRequest, {stream=}true);
-  sock := Connect(path);
+  call := NewCall(aRequest.Cancel, true, 'ChatStream', path);
   try
-    sse := TAnthropicSseStream.Create(aOnDelta);
-    outStream := sse; // until/unless wrapped, freeing outStream frees sse
-    try
-      // optional cap: forwards every chunk to sse but raises past the limit; the
-      // wrapper owns sse and frees it - so we only ever free outStream
-      if fConfig.MaxResponseBytes > 0 then
-        outStream := TLimitedStreamWriter.Create(sse, fConfig.MaxResponseBytes);
-      status := LlmPostOnce(sock, path, Headers({stream=}true), body, outStream);
-      sse.Flush; // emit a final event delivered without a closing newline
-      if (status < 200) or (status >= 300) then
-        // a non-2xx body is a JSON error (not SSE): RawBody keeps it readable
-        ELlmClient.RaiseUtf8('ChatStream: HTTP % - %', [status, sse.RawBody]);
-      // An inband error arrives with HTTP 200, so the status check above cannot
-      // see it.
-      if sse.StreamError <> '' then
-        ELlmClient.RaiseUtf8('ChatStream: stream error - %',
-          [LlmEllipsize(sse.StreamError)]);
-      // No terminal event on a 2xx means the body ended early - a proxy that
-      // terminated the chunked body cleanly, or `Connection: close` without a
-      // Content-Length. The usual abort is loud (mORMot raises ENetSock); these
-      // are the quiet ones, and they used to pass for a complete answer.
-      // ChatStream returns nothing, so the caller cannot check this itself.
-      if not sse.Done then
-        ELlmClient.RaiseUtf8('ChatStream: the stream ended without its terminal event - the answer is truncated (% characters received)', [length(sse.FullText)]);
-    finally
-      outStream.Free; // frees sse (directly, or via the owning wrapper)
-    end;
+    LlmCallSse(call, path, Headers({stream=}true), body,
+      TAnthropicSseStream.Create(aOnDelta));
   finally
-    sock.Free;
+    call.Free;
   end;
 end;
 

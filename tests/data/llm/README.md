@@ -1,0 +1,22 @@
+# Recorded provider responses
+
+Real answers of the provider APIs, replayed offline by the LLM test suite. Recorded with
+`scripts/record-llm-fixtures.sh <provider> [name filter]` (keys from the environment or the
+gitignored `demos/.env`; spends a few cents per run).
+
+Each case is a pair:
+
+- `<name>.body` - the response body as the HTTP client received it (chunked transfer decoded),
+  byte for byte; `.gitattributes` keeps git from converting its line ends.
+- `<name>.meta` - `status`, `content-type` and `transfer-encoding` of the response. Every other
+  header (request ids, organization, rate limits) is dropped by the recorder.
+
+| Folder | Recorded | Models | API |
+|---|---|---|---|
+| `openai/` | 2026-12-22 | `gpt-4.1-mini` (answers as `gpt-4.1-mini-2025-04-14`), `gpt-5.4-nano` (`gpt-5.4-nano-2026-03-17`) | Chat Completions, Responses |
+| `anthropic/` | 2026-12-22 | `claude-haiku-5-5` | Messages, `anthropic-version` 2023-06-01 and 2026-10-21 |
+
+The requests behind each case are in the recorder script (`record_openai`, `record_anthropic`);
+`msg-tool-followup` sends the assistant content of `msg-tool` back unchanged
+(`scripts/anthropic-followup.py`). Re-record a provider when its wire is to be checked again and
+review the diff: a changed field is a finding for the parsers, not noise.

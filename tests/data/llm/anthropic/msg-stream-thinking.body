@@ -1,0 +1,66 @@
+event: message_start
+data: {"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011CiH4YKzoozAxugYWDooWL","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":30,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":8,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null} }
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: ping
+data: {"type": "ping"}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"I'm listing the primes"}         }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" under"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" 60 and counting them,"}               }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" which gives 17, with "}   }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"59 as the last one below"}       }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" 60. The user only wants"}               }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" the"}            }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" number, so that"}      }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"'s what"}   }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" I'll give"} }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"."}          }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"\n\n"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CAQS/gYKEAgkGAI4AUIIdGhpbmtpbmcSDDvlfx1G7D5pJCcAuRoMJGBR505w2l8Gm3s9IjBm/20qOYMVaW6q/TBl/BnwObl2e9U9ayMIMcwrlTIHadMNOr4eUqH0lptxOdwR6poqmwZUcPzz2tajk+Eion/cL6ipIvbU5VLnIMhAOuFBOqvvKBx9XZ0OK+GdCEyqu05sIJN2CTO2VD6SBWgTwDlR4cjJRG87tyA1JzqlFtZmNi1lH5nBestovwH244NTAyTHE3EOXC/U4TE6wshQpx49Hr3UMGjzKNJe1q+Wz170OYga5KOicWeNIBDJKzzM22kIniIl1KpAb4d54PQodjtqflH6eL4kwnAPzjek4JUM+ACMYZnNbtGxYTODPqgZKnBXikALaYXvCwt/GBG4zoaCqYi6Kr4mvOoAxO8jHRJX0ougZ/vgAPhlyLIBaBN6W07Lj7hp8dKzLUDcAKSUniJnCHMmRbum6OQLsfIO38qCbi+Ss1s55DFyJlmy/PFF1PkTfih2GceuT1xww6p3Sv0KoaBgPVaAXe3OGOSYjBOfNqMMX//v/eztJYdChfP/Gd0OgMVQkhQHWlVZLCK4BeyQQtYEM4qNgTvt4AJ0YaJlpQiqXWFrZekGEKYhFAMcc2WvvA+YVReKG48y7RV2C51h4D1kmZu03DCJQzPUcWxOmIDwBqTvgliKlLffHyPdEhGVjXQji2Gl6upoxyK4zugkvyFCSCJzPxq4MA5mMw25ZGu1ze9CQZfV47slj/wHf29MsXAARBuBuEJ/pLtL/5kV69+/Be5R4DyGrPIb7AKALOQV1da0Mk4l/V7iKvaAcPWEpKRqH+6cP2cHb8Mkjjl8CwQcqfaJZwdmf8kMGPawrXcEgnZB8byM8xIHqUA0O+9zjLbgA/LEr1MAqj3taxxE/DooJoZZoEctzys0WZaZ+4yuQ9XThmBSnGafa499v+xJvQcW2+d2Atqn+rmrhRlEb4rCordlmEa6lJgF5uAffXj+zULuxTakQPXgRtB4ChCEKudDp1/NU+NUfH6wjw0675R66Qf2zqYVnlcnZn7RMvUWIS+yPW8uypKKl2yq6vsPvyJMV/v0+L4o8O9dyg7OIl45Q7uCq/94VaAUQv1AQOAfeVUDdK5CGBhUt63J3RSBwomIr1OjDcVILGppsPauIF1uOO/jgIAItq8Y3FgYAQ=="}           }
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0       }
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}          }
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"17"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1      }
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":30,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":142,"output_tokens_details":{"thinking_tokens":139}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+

@@ -480,6 +480,27 @@ driver** behind the same `ILlmClient` seam:
 Anthropic an `image` block with a typed `source`; an empty `MediaType` falls back to
 `image/png`).
 
+**Time limits and cancellation:** `TLlmProviderConfig` has a limit per phase -
+`ConnectTimeoutMs` (30 s by default), `FirstByteTimeoutMs` (120 s for `ChatStream`, 600 s
+for `ChatComplete` and `Embeddings`), `IdleTimeoutMs` between two parts of a stream
+(120 s) - and `TotalTimeoutMs` for the whole request (off by default). A set `TimeoutMs`
+stands for the first three. One watchdog thread, shared by all requests, enforces
+`TotalTimeoutMs` and the connect limit during the TLS handshake, which does not keep to
+the socket's timeout. A request is stopped through `TLlmChatRequest.Cancel`
+(`NewLlmCancel`), from any thread or from inside the stream callback: a TLS handshake or a
+blocking read is woken at once and no further event is delivered; during the TCP connect
+itself a cancel takes effect when the connect ends, at the latest after its limit.
+Every failure raises `ELlmClient` with a `Kind` (`lekConnect`, `lekTimeoutFirstByte`,
+`lekTimeoutIdle`, `lekTimeoutTotal`, `lekCancelled`, `lekTransport`, `lekHttpStatus` with
+`HttpStatus` and the start of the `Body`, `lekProvider`, `lekProtocol`) and
+`PossiblySent` - false only when the request certainly did not reach the provider, so it
+cannot have been billed. An answer sent with a Content-Length reaches the client only in
+complete blocks: until the first block is complete the first-byte limit applies to each
+wait, and `TotalTimeoutMs` bounds the whole answer. The
+native client checks the token and `TotalTimeoutMs` before each new token; computing the
+prompt is not interrupted. `Embeddings` takes no token. Tests: `tests/test.llm.call.pas`,
+built on the oracles of `tests/test.llm.transport.pas`.
+
 **Structured output** and **embeddings** run through the same seam; RAG combines
 `IEmbedder` with `IVectorStore` (native store or sqlite-vec today, pgvector only when a
 deployment needs it).
