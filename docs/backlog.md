@@ -1,7 +1,7 @@
 # Backlog — native Inferenz und Umfeld
 
 Offene Themen, jedes so beschrieben, dass ein Agent ohne Vorwissen aus dieser Session
-loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-18.
+loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-22.
 
 Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md) unter
 „[Unreleased]“, bis zum Release; danach in der Datei des Release unter
@@ -1129,6 +1129,77 @@ blieben offen:
   (`McpHeaderValue` liefert nur den Wert) und gegen die Spec (`basic/transports/streamable-http.mdx`,
   Abschnitt zu `Mcp-Param`) prüfen, was ein leerer Wert bedeutet.
 
+## B34 — Zusätzliche Referenzen für Tempo und Güte (aufgenommen 2026-12-22)
+
+Bisher messen wir gegen lembed (Embeddings), `transformers` (Token und Logits, `tools/infer-ref`),
+ggml (Quantisierung) und llama.cpp auf der GPU (`llama-bench`, B31). Fast alles davon gehört zur
+ggml-Familie: Ist sie an einer Stelle langsam, fällt es nicht auf. lembed fliegt zudem raus
+(„Nicht mehr verfolgen“); die Gates für BGE-M3 hängen aber noch an lembed (Kosinus ≥ 0,999 und
+nDCG@10 in `tests/test.infer.gguf.pas`, Tempovergleich in `embed-bench`). Dieser Eintrag ergänzt
+Referenzen, die davon unabhängig sind. Alle nur als Messlatte: kein Code übernehmen, Lizenz nur
+prüfen, falls doch eine Vorlage daraus wird (Tabelle „Vorlagen und Lizenzen“ in
+`native-inference.md`).
+
+Schon vorhanden, deshalb nicht Teil dieses Eintrags: llama.cpp auf der GPU (B31), Recall des
+1-Bit-Index gegen den exakten Scan (`native-embeddings.md`), GFLOPS und Bandbreite der GPU-Kernel
+(`native-inference.md`), FP32-Vektoren von BGE-M3 aus `transformers` für embed-de
+(`tests/data/infer-ref/bge-m3-embed-de/`, in `tests/test.infer.pas` nur gegen das lembed-Orakel
+geprüft) und die Token-IDs gegen SentencePiece (alle 1348 Fälle von `bge-m3-tokens`). Die
+Schwellen unten sind Vorschläge, keine Entscheidung.
+
+### Stufe 1 — CPU: llama.cpp und die Grenze des Rechners (klein, zuerst)
+
+- `llama-bench` auf der CPU mit derselben Datei und Thread-Zahl wie `llm-bench` (Qwen3-0.6B Q8_0,
+  Qwen3-30B-A3B Q4_K_M, gpt-oss-20b), Prefill 512 und Decode getrennt, Mediane aus fünf Läufen.
+  i9-14900K (Windows und WSL) und M5 Pro mit allen drei Modellen, der Snapdragon X nur mit
+  Qwen3-0.6B (dort nur kleine Modelle, siehe „Testrechner“). Release und SHA-256 der Datei
+  notieren wie in B31. Bisher gibt es keinen CPU-Vergleich mit llama.cpp.
+- Speicherbandbreite je Rechner mit einer eigenen Probe in `llm-bench` (Triad wie STREAM, alle
+  Threads); bisher steht sie als „not measured“ in `native-inference.md`. Daraus die
+  Decode-Obergrenze: Bandbreite ÷ je Token gelesene Gewichte, bei MoE nur die aktiven Experten.
+- GFLOPS der Float-Kerne (`mormot.ai.infer.kernels`, Prefill-Linear) gegen OpenBLAS `sgemm`
+  derselben Größe, auf dem Mac gegen Accelerate.
+- Gate (Vorschlag): Decode ≥ 0,9 von llama.cpp oder ≥ 80 % der Bandbreitengrenze; Float-Kern ≥ 0,7
+  von `sgemm`. Was darunter liegt, wird ein eigener Eintrag.
+
+### Stufe 2 — BGE-M3 ohne lembed
+
+- Güte: die Gates von lembed auf die vorhandenen FP32-Vektoren aus `transformers`
+  (`bge-m3-embed-de/`) umstellen. Gate (Vorschlag): Kosinus ≥ 0,9999 mit `idtF32`; für Q8_0 gegen
+  FP32 eine eigene Toleranz festlegen (der Referenzvertrag v1 hängt heute an der Q8-Datei von
+  lembed, siehe `native-inference.md` Phase 1b); nDCG@10 nicht unter dem heutigen Gate (0,8863).
+- Zweite Gegenprobe: FlagEmbedding (BAAI, FP32) in `tools/infer-ref` auf demselben Korpus; beim
+  Umsetzen prüfen, welche Teile es mit dem Weg über `transformers` gemeinsam hat. Soll später auch
+  die Referenz für Sparse- und ColBERT-Ausgabe liefern, sofern es beide ausgibt.
+- Tempo: ONNX Runtime (CPU, FP32 und INT8) auf denselben 320 Texten, auf dem i9 zusätzlich
+  OpenVINO. Beantwortet, ob der Vorsprung gegen lembed (README: 1,96-1,98x unter Windows, 1,58x
+  unter WSL, auf dem Snapdragon 0,99-1,15x) an uns liegt oder an lembed.
+- Erst wenn Güte und Tempo ohne lembed gemessen sind, kann lembed als Orakel wegfallen (dann auch
+  `lembed-tokens/`; die Token-IDs deckt SentencePiece ab, bis auf die drei Fälle mit `[PAD250000]`
+  in `extra/` - die vorher in die SentencePiece-Referenz übernehmen).
+
+### Stufe 3 — Eigene KLD für quantisierte Decoder
+
+- Logits von Q8_0 und Q4_K_M gegen unsere FP32-Logits: mittlere KLD und Anteil gleicher
+  Top-1-Token über ein festes Textkorpus (deutsch und englisch).
+- Gegenprobe mit der KLD-Messung von llama.cpp auf derselben GGUF-Datei (genauen Aufruf und die
+  nötigen Basis-Logits beim Umsetzen per Lauf klären). Weicht unsere KLD deutlich ab, zuerst
+  Basis-Logits, Tokenfolge und Messverfahren abgleichen, danach Dequant und Kernel untersuchen.
+- Bisher stehen im Backlog nur die Zahlen von Unsloth (B26), keine eigene Messung; die
+  Kosinus-Werte der Logits in `native-inference.md` ersetzen sie nicht.
+
+### Stufe 4 — nur bei Bedarf
+
+- MLX auf dem Mac (M5 Pro) mit Qwen3-0.6B und einem großen Modell. Entscheidet den Merkposten
+  „Metal-Backend (aus B8)“ unter „Weitere Punkte nur bei Bedarf“ mit einer Zahl statt einer
+  Vermutung (dessen Messung stammt noch vom M2 Pro).
+- vLLM auf der RTX 5090 als Obergrenze für parallele Anfragen, erst mit der verteilten Ausführung
+  (`distributed-execution.md`).
+
+Nicht aufnehmen: Ollama und LM Studio (vermutlich kaum mehr Erkenntnis als llama.cpp direkt),
+TensorRT-LLM (Aufwand zu hoch für eine Messlatte), FAISS (Recall läuft schon gegen den exakten
+Scan).
+
 ## Weitere Punkte nur bei Bedarf
 
 - **GELU (erf) von BGE-M3 (aus Punkt 11):** Das Fast-Backend rechnet die erf-GELU des
@@ -1172,4 +1243,5 @@ blieben offen:
   NVFP4): gestrichen (Nutzerentscheidung 2026-10-20) - vier neue Bausteine für ein Modell,
   eigene Lizenz. Nur bei konkretem Bedarf wieder aufnehmen.
 - SQLite-Extensions `vec0` / `lembed`: fliegen langfristig raus (nativer Store und native
-  Engine ersetzen sie) — kein Ausbau mehr.
+  Engine ersetzen sie) — kein Ausbau mehr. lembed ist heute noch das Orakel für BGE-M3; vor dem
+  Entfernen braucht es einen Ersatz (B34, Stufe 2).
