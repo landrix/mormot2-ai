@@ -70,6 +70,15 @@ the full reports of the inference engine are in
   `anthropic-version`, default unchanged `2023-06-01`). Tests:
   `tests/test.llm.anthropic.turn.pas`.
 
+- **Container and stream gaps recorded** (block 4, backlog B36): `TLlmChatRequest.ContainerId`
+  goes out as `container` (a string is accepted: `msg-container-followup`), and `TLlmAgent`
+  passes the container of one round to the next. `scripts/anthropic-stream-timing.py`
+  records the time of each stream event; with thinking display `omitted` a 54-second
+  thinking stream carried only `ping` events, at most 30 s apart, so `IdleTimeoutMs` keeps
+  its 120 s. Fixed on the way: the input of a server tool (`server_tool_use`) streams with
+  `input_json_delta` and was reported as a client tool call (`msg-stream-web-search`); now
+  only `tool_use` blocks are.
+
 - **Usage per part** (gateway slice 2, block 3): `TLlmUsageDetail` in
   `TLlmChatResponse.UsageDetail` and `TLlmStreamDelta.UsageDetail`, filled by the OpenAI
   and Anthropic wires; the new unit `mormot.ai.llm.usage` with `LlmUsageFromResponse`

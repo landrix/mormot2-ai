@@ -267,6 +267,9 @@ type
     ResponseFormat: RawUtf8;
     /// optional provider-specific fields merged verbatim into the request body
     Extra: variant;
+    /// the container of an earlier response (TLlmChatResponse.ContainerId),
+    // '' = none; the Anthropic wire sends it as container, the others ignore it
+    ContainerId: RawUtf8;
     /// optional cancellation token (NewLlmCancel); nil = cannot be cancelled
     // - a cancelled request raises ELlmClient with Kind = lekCancelled
     Cancel: ILlmCancel;

@@ -35,6 +35,8 @@ type
     ProviderRaw: RawUtf8;
     ProviderRawKind: TLlmProviderRawKind;
     Dones: integer;
+    ToolDeltas: integer;
+    Text: RawUtf8;
     procedure Handle(const aDelta: TLlmStreamDelta);
   end;
 
@@ -64,6 +66,13 @@ type
     procedure StreamPutsTheTurnTogether;
     /// a delta this decoder does not know: no ProviderRaw
     procedure UnknownDeltaGivesNoTurn;
+    /// server tool blocks stream their input too: no tool call for the
+    // client, but all of them in ProviderRaw
+    procedure ServerToolsAreNoToolCalls;
+    /// thinking with display omitted: an empty thinking text, its signature
+    procedure OmittedThinkingKeepsItsSignature;
+    /// ContainerId goes out as container; the agent passes it on
+    procedure ContainerGoesBack;
     /// the anthropic-version header follows ApiVersion
     procedure ApiVersionIsSent;
     /// the agent sends a paused turn back and asks again
@@ -105,6 +114,9 @@ const
 procedure TTurnCollector.Handle(const aDelta: TLlmStreamDelta);
 begin
   Reasoning := Reasoning + aDelta.ReasoningDelta;
+  Text := Text + aDelta.ContentDelta;
+  if aDelta.HasToolCall then
+    inc(ToolDeltas);
   if aDelta.StopReason <> '' then
     StopReason := aDelta.StopReason;
   if aDelta.ContainerId <> '' then
@@ -291,6 +303,91 @@ begin
   finally
     c.Free;
   end;
+end;
+
+procedure TTestLlmAnthropicTurn.ServerToolsAreNoToolCalls;
+var
+  c: TTurnCollector;
+  v: variant;
+  blocks: PDocVariantData;
+  i, results: integer;
+begin
+  c := Stream(Fixture('anthropic/msg-stream-web-search'));
+  try
+    CheckEqual(c.ToolDeltas, 0, 'server_tool_use is no client tool call');
+    Check(c.Text <> '', 'the answer text');
+    v := _JsonFast(c.ProviderRaw);
+    blocks := _Safe(v);
+    CheckEqual(blocks^.Count, 10, 'every block of the turn');
+    results := 0;
+    for i := 0 to blocks^.Count - 1 do
+      if blocks^._[i]^.U['type'] = 'web_search_tool_result' then
+        inc(results)
+      else if blocks^._[i]^.U['type'] = 'server_tool_use' then
+        Check(blocks^._[i]^.O['input']^.Count > 0, 'server tool input');
+    CheckEqual(results, 3, 'search results kept whole');
+    CheckEqual(c.ContainerId, '', 'no container in this answer');
+  finally
+    c.Free;
+  end;
+end;
+
+procedure TTestLlmAnthropicTurn.OmittedThinkingKeepsItsSignature;
+var
+  c: TTurnCollector;
+  v: variant;
+begin
+  c := Stream(Fixture('anthropic/msg-stream-omitted'));
+  try
+    CheckEqual(c.Reasoning, '', 'no thinking text');
+    v := _JsonFast(c.ProviderRaw);
+    CheckEqual(_Safe(v)^._[0]^.U['type'], 'thinking', 'thinking block');
+    CheckEqual(_Safe(v)^._[0]^.U['thinking'], '', 'empty');
+    Check(_Safe(v)^._[0]^.U['signature'] <> '', 'with its signature');
+    CheckEqual(_Safe(v)^._[1]^.U['text'], c.Text, 'the answer');
+  finally
+    c.Free;
+  end;
+end;
+
+procedure TTestLlmAnthropicTurn.ContainerGoesBack;
+var
+  req: TLlmChatRequest;
+  json: RawUtf8;
+  stub: TStubLlmClient;
+  client: ILlmClient;
+  agent: TLlmAgent;
+  msgs: TLlmMessageDynArray;
+  first, source: TLlmChatResponse;
+begin
+  SetLength(msgs, 1);
+  msgs[0] := LlmMessage(lrUser, 'q');
+  req := LlmChatRequest('m', msgs);
+  json := AnthropicChatRequestJson(req, false);
+  Check(PosEx('"container"', json) = 0, 'none without ContainerId');
+  source := ParseAnthropicChatResponse(Fixture('anthropic/msg-container-source'));
+  CheckEqual(source.ContainerId, 'container_012wVsTMJZuoj1tjCiS9RnYP',
+    'the container of the answer');
+  req.ContainerId := source.ContainerId;
+  json := AnthropicChatRequestJson(req, false);
+  Check(PosEx('"container":"container_012wVsTMJZuoj1tjCiS9RnYP"', json) > 0,
+    'sent as a string');
+  // the agent: the container of a tool round goes into the next request
+  stub := TStubLlmClient.Create;
+  client := stub;
+  first := ParseAnthropicChatResponse(Fixture('anthropic/msg-thinking-tool'));
+  first.ContainerId := source.ContainerId;
+  stub.Push(first);
+  stub.Push(ParseAnthropicChatResponse(
+    Fixture('anthropic/msg-thinking-tool-followup')));
+  agent := TLlmAgent.Create(client, TLlmCallbackToolbox.Create, 'm');
+  try
+    agent.Run(msgs);
+  finally
+    agent.Free;
+  end;
+  CheckEqual(stub.LastRequest.ContainerId, source.ContainerId,
+    'passed on to the next round');
 end;
 
 procedure TTestLlmAnthropicTurn.ApiVersionIsSent;

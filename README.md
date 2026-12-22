@@ -439,7 +439,9 @@ driver** behind the same `ILlmClient` seam:
   sends it back byte for byte, with thinking and its signature and any server tool blocks
   (the same content with its signature was accepted back: `msg-thinking-tool-followup` in
   `tests/data/llm`, sent re-serialized by its recorder). The thinking text
-  goes to `Reasoning`, the stop word to `StopReason`, `container.id` to `ContainerId`;
+  goes to `Reasoning`, the stop word to `StopReason`, `container.id` to `ContainerId`, which
+  `TLlmChatRequest.ContainerId` sends back (the agent does so from round to round); the
+  input of a server tool streams like a tool call but is not reported as one;
   `pause_turn` is `lfrPauseTurn`, and `TLlmAgent` sends a paused turn back and asks again.
   The agent loop, RAG and structured output stay provider-agnostic; only the `ILlmClient`
   instance changes.
@@ -492,7 +494,9 @@ Anthropic an `image` block with a typed `source`; an empty `MediaType` falls bac
 **Time limits and cancellation:** `TLlmProviderConfig` has a limit per phase -
 `ConnectTimeoutMs` (30 s by default), `FirstByteTimeoutMs` (120 s for `ChatStream`, 600 s
 for `ChatComplete` and `Embeddings`), `IdleTimeoutMs` between two parts of a stream
-(120 s) - and `TotalTimeoutMs` for the whole request (off by default). A set `TimeoutMs`
+(120 s; in `msg-stream-omitted`, 54 s of thinking with display `omitted`, the stream
+carried only `ping` events, at most 30 s apart, which keep the limit from passing) - and
+`TotalTimeoutMs` for the whole request (off by default). A set `TimeoutMs`
 stands for the first three. One watchdog thread, shared by all requests, enforces
 `TotalTimeoutMs` and the connect limit during the TLS handshake, which does not keep to
 the socket's timeout. A request is stopped through `TLlmChatRequest.Cancel`

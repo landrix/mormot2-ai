@@ -159,15 +159,21 @@ var
   req: TLlmChatRequest;
   resp: TLlmChatResponse;
   toolMsg: TLlmMessage;
+  container: RawUtf8;
   iter, i: integer;
 begin
+  container := '';
   msgs := copy(aMessages); // work on our own growable copy of the history
   for iter := 1 to fMaxIterations do
   begin
     req := LlmChatRequest(fModel, msgs);
     req.Tools := fToolbox.List;
     req.Cancel := fCancel;
+    // the container server tools ran in goes on to the next round
+    req.ContainerId := container;
     resp := fClient.ChatComplete(req);
+    if resp.ContainerId <> '' then
+      container := resp.ContainerId;
     if resp.FinishReason = lfrPauseTurn then
     begin
       // before the tool calls: the turn goes back as it came and the model

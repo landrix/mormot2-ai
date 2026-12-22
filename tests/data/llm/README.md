@@ -16,6 +16,12 @@ Each case is a pair:
 | `openai/` | 2026-12-22 | `gpt-4.1-mini` (answers as `gpt-4.1-mini-2025-04-14`), `gpt-5.4-nano` (`gpt-5.4-nano-2026-03-17`) | Chat Completions, Responses |
 | `anthropic/` | 2026-12-22 | `claude-haiku-5-5` | Messages, `anthropic-version` 2023-06-01 and 2026-10-21 |
 
+`msg-stream-omitted`, `msg-stream-web-search`, `msg-container-source` and
+`msg-container-followup` are recorded by `scripts/anthropic-stream-timing.py`, which also
+writes the time of each stream event to `<name>.timing` (the gaps a stream leaves, for the
+idle time limit) and sends the container of `msg-container-source` back in
+`msg-container-followup`.
+
 The requests behind each case are in the recorder script (`record_openai`, `record_anthropic`);
 `msg-tool-followup` sends the assistant content of `msg-tool` back unchanged
 (`scripts/anthropic-followup.py`). Re-record a provider when its wire is to be checked again and

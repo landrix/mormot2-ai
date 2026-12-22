@@ -394,6 +394,10 @@ begin
   // parse and write the raw content anew, not as the provider wrote it
   marker := FormatUtf8('landrixai-messages-%-%', [Random32, Random32]);
   _Safe(body)^.AddValue('messages', marker);
+  // the container of an earlier answer (ContainerId): a string is accepted
+  // (msg-container-followup)
+  if aRequest.ContainerId <> '' then
+    _Safe(body)^.AddValue('container', aRequest.ContainerId);
   if aRequest.Temperature >= 0 then
     _Safe(body)^.AddValue('temperature', aRequest.Temperature);
   if length(aRequest.Tools) > 0 then
@@ -657,11 +661,18 @@ begin
     end
     else if dtype = 'input_json_delta' then
     begin
-      delta.HasToolCall := true;
-      delta.ToolCallIndex := d^.I['index'];
-      delta.ToolCallArgsDelta := dd^.U['partial_json'];
+      // the input of a server tool streams the same way (server_tool_use in
+      // msg-stream-web-search): only a tool_use block is a call for the client
+      if (blk <> nil) and (blk^.U['type'] = 'tool_use') then
+      begin
+        delta.HasToolCall := true;
+        delta.ToolCallIndex := idx;
+        delta.ToolCallArgsDelta := dd^.U['partial_json'];
+      end
+      else
+        emit := false;
       if blk <> nil then
-        fBlockArgs[idx] := fBlockArgs[idx] + delta.ToolCallArgsDelta;
+        fBlockArgs[idx] := fBlockArgs[idx] + dd^.U['partial_json'];
     end
     else
     begin
