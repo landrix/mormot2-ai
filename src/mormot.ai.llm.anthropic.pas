@@ -62,12 +62,18 @@ function AnthropicConfig(const aApiKey: RawUtf8;
 /// build an Anthropic-wire Messages request from a neutral request
 // - system messages are hoisted into the top-level `system` field; tool calls /
 //   results are translated into tool_use / tool_result content blocks
+// - an assistant message with ProviderRawKind = lprAnthropicContent sends its
+//   ProviderRaw as its content, byte for byte (thinking with its signature,
+//   server tool blocks), when it is one strict JSON array
+// - Extra cannot replace `messages`
 function AnthropicChatRequestJson(const aRequest: TLlmChatRequest;
   aStream: boolean): RawUtf8;
 
 /// parse a (non-streamed) Anthropic Messages response into the neutral record
 // - concatenates text blocks; maps tool_use blocks to ToolCalls; maps
-//   stop_reason to the neutral finish reason
+//   stop_reason to the neutral finish reason (the word itself to StopReason)
+// - the thinking text goes to Reasoning, the content array as written to
+//   ProviderRaw, container.id to ContainerId
 function ParseAnthropicChatResponse(const aJson: RawUtf8): TLlmChatResponse;
 
 /// map an Anthropic stop_reason to the canonical OpenAI finish_reason string
@@ -88,6 +94,15 @@ type
     // the usage object of message_start: message_delta carries the final
     // counts, but not the cache lifetimes nor the service tier
     fStreamStartUsage: RawUtf8;
+    // the content blocks of the turn, put together for ProviderRaw
+    fBlocks: TDocVariantData;
+    // the partial_json of each tool_use block, by block index
+    fBlockArgs: TRawUtf8DynArray;
+    // a block event this decoder does not know: no ProviderRaw at the end
+    fBlocksBroken: boolean;
+    fContainerId: RawUtf8;
+    // the block at aIndex, nil (and fBlocksBroken) when there is none
+    function Block(aIndex: integer): PDocVariantData;
     procedure ProcessData(const aEvent, aData: RawUtf8); override;
   end;
 
@@ -113,6 +128,8 @@ type
 implementation
 
 uses
+  mormot.core.os,      // Random32: the stand-in of the messages
+  mormot.core.unicode, // GotoNextNotSpace
   mormot.ai.llm.usage;
 
 { ************ Configuration }
@@ -141,8 +158,10 @@ begin
     result := 'tool_calls'
   else if aStop = 'refusal' then
     result := 'content_filter'
+  else if aStop = 'pause_turn' then
+    result := 'pause_turn' // ToLlmFinishReason: lfrPauseTurn
   else
-    result := ''; // pause_turn / unknown -> not finished
+    result := ''; // unknown -> not finished; the word stays in StopReason
 end;
 
 // one Anthropic image content block from a neutral image attachment
@@ -170,6 +189,17 @@ begin
     'type', 'tool_result',
     'tool_use_id', aMsg.ToolCallId,
     'content', aMsg.Content]);
+end;
+
+// true when aMsg carries an Anthropic content array to send as it is
+function AnthropicRawContent(const aMsg: TLlmMessage): boolean;
+begin
+  // only one strict JSON array goes into the body unparsed: anything else
+  // would break the request (or smuggle members into it)
+  result := (aMsg.Role = lrAssistant) and
+            (aMsg.ProviderRawKind = lprAnthropicContent) and
+            LlmJsonIsOneValue(aMsg.ProviderRaw) and
+            (GotoNextNotSpace(pointer(aMsg.ProviderRaw))^ = '[');
 end;
 
 // translate one neutral message; system text is hoisted into aSystem, every
@@ -311,11 +341,13 @@ function AnthropicChatRequestJson(const aRequest: TLlmChatRequest;
   aStream: boolean): RawUtf8;
 var
   body, messages, tools, tool, content, outputCfg: variant;
-  system: RawUtf8;
-  maxTokens, i: integer;
+  system, marker, list: RawUtf8;
+  raws: TRawUtf8DynArray; // per item of messages: its raw content, or ''
+  maxTokens, i, p: integer;
 begin
   system := '';
   messages := _Arr([]);
+  raws := nil;
   i := 0;
   while i <= high(aRequest.Messages) do
     if aRequest.Messages[i].Role = lrTool then
@@ -330,10 +362,22 @@ begin
       until (i > high(aRequest.Messages)) or
             (aRequest.Messages[i].Role <> lrTool);
       _Safe(messages)^.AddItem(_ObjFast(['role', 'user', 'content', content]));
+      SetLength(raws, _Safe(messages)^.Count);
     end
     else
     begin
-      AddAnthropicMessage(messages, system, aRequest.Messages[i]);
+      if AnthropicRawContent(aRequest.Messages[i]) then
+      begin
+        // the item stands in for the turn; its content is put in as text below
+        _Safe(messages)^.AddItem(_ObjFast(['role', 'assistant']));
+        SetLength(raws, _Safe(messages)^.Count);
+        raws[high(raws)] := aRequest.Messages[i].ProviderRaw;
+      end
+      else
+      begin
+        AddAnthropicMessage(messages, system, aRequest.Messages[i]);
+        SetLength(raws, _Safe(messages)^.Count);
+      end;
       inc(i);
     end;
   // max_tokens is mandatory on the Messages API
@@ -346,7 +390,10 @@ begin
     _Safe(body)^.AddValue('stream', true);
   if system <> '' then
     _Safe(body)^.AddValue('system', system);
-  _Safe(body)^.AddValue('messages', messages);
+  // a stand-in, replaced by the messages written as text: a variant would
+  // parse and write the raw content anew, not as the provider wrote it
+  marker := FormatUtf8('landrixai-messages-%-%', [Random32, Random32]);
+  _Safe(body)^.AddValue('messages', marker);
   if aRequest.Temperature >= 0 then
     _Safe(body)^.AddValue('temperature', aRequest.Temperature);
   if length(aRequest.Tools) > 0 then
@@ -388,8 +435,28 @@ begin
       _Safe(body)^.AddOrUpdateValue('stream', true)
     else
       _Safe(body)^.Delete('stream');
+    // nor are the messages: they carry the raw turns
+    _Safe(body)^.AddOrUpdateValue('messages', marker);
   end;
+  list := '[';
+  for i := 0 to _Safe(messages)^.Count - 1 do
+  begin
+    if i > 0 then
+      list := list + ',';
+    if raws[i] <> '' then
+      list := list + '{"role":"assistant","content":' + raws[i] + '}'
+    else
+      list := list + _Safe(_Safe(messages)^.Values[i])^.ToJson;
+  end;
+  list := list + ']';
   result := _Safe(body)^.ToJson;
+  marker := '"' + marker + '"';
+  p := PosEx(marker, result);
+  if (p = 0) or (PosEx(marker, result, p + 1) <> 0) then
+    ELlmClient.RaiseKind(lekUnknown, 0, '', true,
+      'AnthropicChatRequestJson: the messages could not be placed', []);
+  result := copy(result, 1, p - 1) + list +
+    copy(result, p + length(marker), maxInt);
 end;
 
 
@@ -399,8 +466,9 @@ function ParseAnthropicChatResponse(const aJson: RawUtf8): TLlmChatResponse;
 var
   v: variant;
   d, content, block, usage: PDocVariantData;
-  text, bt: RawUtf8;
+  text, bt, reasoning: RawUtf8;
   i, n: PtrInt;
+  rawStart, rawEnd: PUtf8Char;
 begin
   Finalize(result);
   FillCharFast(result, SizeOf(result), 0);
@@ -436,6 +504,7 @@ begin
   // upper-bound the tool-call array to the block count, then trim to the actual
   SetLength(result.ToolCalls, content^.Count);
   text := '';
+  reasoning := '';
   n := 0;
   for i := 0 to content^.Count - 1 do
   begin
@@ -443,6 +512,8 @@ begin
     bt := block^.U['type'];
     if bt = 'text' then
       text := text + block^.U['text']
+    else if bt = 'thinking' then
+      reasoning := reasoning + block^.U['thinking']
     else if bt = 'tool_use' then
     begin
       result.ToolCalls[n].Id := block^.U['id'];
@@ -456,11 +527,26 @@ begin
         result.ToolCalls[n].ArgumentsJson := '{}';
       inc(n);
     end;
-    // thinking / other block types are ignored for the projected text
+    // other block types (redacted thinking, server tools) are only in
+    // ProviderRaw
   end;
   SetLength(result.ToolCalls, n);
   result.Content := text;
-  result.FinishReason := ToLlmFinishReason(AnthropicStopToOpenAI(d^.U['stop_reason']));
+  result.Reasoning := reasoning;
+  result.StopReason := d^.U['stop_reason'];
+  result.FinishReason := ToLlmFinishReason(AnthropicStopToOpenAI(result.StopReason));
+  // the content array as written, sent back unchanged with the turn: the
+  // same content with its thinking signature was accepted back
+  // (msg-thinking-tool-followup, sent re-serialized by its recorder)
+  if LlmJsonIsOneValue(aJson) and
+     (LlmJsonMember(pointer(aJson), 'content', rawStart, rawEnd) = 1) then
+  begin
+    while (rawEnd > rawStart) and (rawEnd[-1] <= ' ') do
+      dec(rawEnd);
+    FastSetString(result.ProviderRaw, rawStart, rawEnd - rawStart);
+    result.ProviderRawKind := lprAnthropicContent;
+  end;
+  result.ContainerId := d^.O['container']^.U['id'];
   usage := d^.O['usage'];
   if usage^.Count > 0 then
   begin
@@ -479,12 +565,24 @@ end;
 
 { ************ TAnthropicSseStream }
 
+function TAnthropicSseStream.Block(aIndex: integer): PDocVariantData;
+begin
+  if (aIndex >= 0) and (aIndex < fBlocks.Count) then
+    result := _Safe(fBlocks.Values[aIndex])
+  else
+  begin
+    result := nil;
+    fBlocksBroken := true;
+  end;
+end;
+
 procedure TAnthropicSseStream.ProcessData(const aEvent, aData: RawUtf8);
 var
   delta: TLlmStreamDelta;
   v, mergedDoc: variant;
-  d, msg, cb, dd, usage: PDocVariantData;
+  d, msg, cb, dd, usage, blk: PDocVariantData;
   etype, dtype, merged: RawUtf8;
+  idx: integer;
   emit: boolean;
 begin
   Finalize(delta);
@@ -502,6 +600,7 @@ begin
   begin
     msg := d^.O['message'];
     delta.Role := msg^.U['role'];
+    fContainerId := msg^.O['container']^.U['id'];
     // kept for message_delta: its output_tokens here is an early count, the
     // usage is reported once, with the final counts
     usage := msg^.O['usage'];
@@ -511,6 +610,16 @@ begin
   else if etype = 'content_block_start' then
   begin
     cb := d^.O['content_block'];
+    // kept for ProviderRaw: a copy of its own, the deltas complete it
+    if d^.I['index'] = fBlocks.Count then
+    begin
+      if fBlocks.Count = 0 then
+        fBlocks.InitArray([], JSON_FAST_FLOAT);
+      fBlocks.AddItem(_JsonFastFloat(cb^.ToJson));
+      SetLength(fBlockArgs, fBlocks.Count);
+    end
+    else
+      fBlocksBroken := true;
     if cb^.U['type'] = 'tool_use' then
     begin
       // start of a tool-call slot: id + name arrive here, args stream as deltas
@@ -526,21 +635,60 @@ begin
   begin
     dd := d^.O['delta'];
     dtype := dd^.U['type'];
+    idx := d^.I['index'];
+    blk := Block(idx);
     if dtype = 'text_delta' then
-      delta.ContentDelta := dd^.U['text']
+    begin
+      delta.ContentDelta := dd^.U['text'];
+      if blk <> nil then
+        blk^.U['text'] := blk^.U['text'] + delta.ContentDelta;
+    end
+    else if dtype = 'thinking_delta' then
+    begin
+      delta.ReasoningDelta := dd^.U['thinking'];
+      if blk <> nil then
+        blk^.U['thinking'] := blk^.U['thinking'] + delta.ReasoningDelta;
+    end
+    else if dtype = 'signature_delta' then
+    begin
+      emit := false;
+      if blk <> nil then
+        blk^.U['signature'] := blk^.U['signature'] + dd^.U['signature'];
+    end
     else if dtype = 'input_json_delta' then
     begin
       delta.HasToolCall := true;
       delta.ToolCallIndex := d^.I['index'];
       delta.ToolCallArgsDelta := dd^.U['partial_json'];
+      if blk <> nil then
+        fBlockArgs[idx] := fBlockArgs[idx] + delta.ToolCallArgsDelta;
     end
     else
-      emit := false; // thinking_delta etc. not projected
+    begin
+      emit := false;
+      fBlocksBroken := true; // a block this decoder cannot put together
+    end;
+  end
+  else if etype = 'content_block_stop' then
+  begin
+    emit := false;
+    idx := d^.I['index'];
+    blk := Block(idx);
+    if (blk <> nil) and (fBlockArgs[idx] <> '') then
+      if LlmJsonIsOneValue(fBlockArgs[idx]) then
+        blk^.AddOrUpdateValue('input',
+          _JsonFastFloat(fBlockArgs[idx]))
+      else
+        fBlocksBroken := true;
   end
   else if etype = 'message_delta' then
   begin
     dd := d^.O['delta'];
-    delta.FinishReason := AnthropicStopToOpenAI(dd^.U['stop_reason']);
+    delta.StopReason := dd^.U['stop_reason'];
+    delta.FinishReason := AnthropicStopToOpenAI(delta.StopReason);
+    if dd^.O['container']^.U['id'] <> '' then
+      fContainerId := dd^.O['container']^.U['id'];
+    delta.ContainerId := fContainerId;
     usage := d^.O['usage'];
     if usage^.Count > 0 then
     begin
@@ -564,6 +712,11 @@ begin
   begin
     fDone := true;
     delta.Done := true;
+    if not fBlocksBroken and (fBlocks.Count > 0) then
+    begin
+      delta.ProviderRaw := fBlocks.ToJson;
+      delta.ProviderRawKind := lprAnthropicContent;
+    end;
   end
   else if etype = 'error' then
   begin
@@ -616,8 +769,11 @@ end;
 
 function TAnthropicClient.Headers(aStream: boolean): RawUtf8;
 var
-  accept: RawUtf8;
+  accept, version: RawUtf8;
 begin
+  version := TrimU(fConfig.ApiVersion);
+  if version = '' then
+    version := ANTHROPIC_VERSION;
   if aStream then
     accept := 'Accept: text/event-stream'
   else
@@ -626,7 +782,7 @@ begin
   // bad byte into the x-api-key header
   result := accept + #13#10 +
     'Accept-Encoding: identity'#13#10 +
-    'anthropic-version: ' + ANTHROPIC_VERSION + #13#10 +
+    'anthropic-version: ' + version + #13#10 +
     'x-api-key: ' + TrimU(fConfig.ApiKey);
 end;
 

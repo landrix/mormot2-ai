@@ -37,6 +37,11 @@ the full reports of the inference engine are in
   stream: `ChatComplete` and `Embeddings` read through the same sink now. Past the cap the
   request fails with `lekProtocol`.
 
+- **The Anthropic wire reads thinking** (block 4): the text of the thinking blocks goes to
+  `Reasoning` and, in a stream, to `ReasoningDelta` (thinking deltas are delivered now);
+  `pause_turn` maps to `pause_turn` / `lfrPauseTurn` instead of `''`. `Extra` can no
+  longer replace `messages` in an Anthropic request.
+
 - **Anthropic `Usage.PromptTokens` counts the cache** (block 3): it is now the sum of all
   input parts (`input_tokens` plus cache reads and writes), the meaning it has on the OpenAI
   wire; before it was `input_tokens` alone, which leaves the cache out (12 instead of 10456
@@ -54,6 +59,16 @@ the full reports of the inference engine are in
   the clients directly; `TLlmCall` wraps it.
 
 ### Added
+
+- **The Anthropic turn in its own form** (gateway slice 2, block 4): `ProviderRaw` and
+  `ProviderRawKind` in `TLlmChatResponse`, `TLlmStreamDelta` (on the Done chunk, put together
+  from the blocks of the stream) and `TLlmMessage`; the Anthropic wire sends an assistant
+  message's `ProviderRaw` back byte for byte in place of `Content`/`ToolCalls`, and
+  `TLlmAgent` hands it on, so thinking keeps its signature. `StopReason` (the provider's
+  own word, both wires), `ContainerId`, `lfrPauseTurn` (the agent sends a paused turn back
+  and asks again), `TLlmAgent.Cancel`, `TLlmProviderConfig.ApiVersion` (Anthropic
+  `anthropic-version`, default unchanged `2023-06-01`). Tests:
+  `tests/test.llm.anthropic.turn.pas`.
 
 - **Usage per part** (gateway slice 2, block 3): `TLlmUsageDetail` in
   `TLlmChatResponse.UsageDetail` and `TLlmStreamDelta.UsageDetail`, filled by the OpenAI

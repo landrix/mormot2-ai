@@ -22,6 +22,10 @@ uses
   mormot.ai.llm,
   mormot.ai.llm.anthropic;
 
+/// the body of a recorded provider response, tests/data/llm/<aName>.body
+// - searched from the executable upwards; '' when it is not found
+function LoadLlmFixture(const aName: RawUtf8): RawUtf8;
+
 type
   /// keeps the usage chunks of a stream
   TUsageCollector = class
@@ -34,7 +38,6 @@ type
 
   TTestLlmUsage = class(TSynTestCase)
   protected
-    fDir: TFileName;
     function Fixture(const aName: RawUtf8): RawUtf8;
     function Parse(aWire: TLlmWire; const aJson: RawUtf8;
       out aUsage: TLlmUsageDetail): boolean;
@@ -67,6 +70,33 @@ type
 
 implementation
 
+var
+  LlmFixtureDir: TFileName;
+
+function LoadLlmFixture(const aName: RawUtf8): RawUtf8;
+var
+  dir, cand: TFileName;
+  i: integer;
+begin
+  if LlmFixtureDir = '' then
+  begin
+    dir := ExcludeTrailingPathDelimiter(Executable.ProgramFilePath);
+    for i := 1 to 6 do
+    begin
+      cand := MakePath([dir, 'tests', 'data', 'llm'], true);
+      if FileExists(cand + 'README.md') then
+      begin
+        LlmFixtureDir := cand;
+        break;
+      end;
+      dir := ExtractFileDir(dir);
+    end;
+  end;
+  result := '';
+  if LlmFixtureDir <> '' then
+    result := StringFromFile(LlmFixtureDir + Utf8ToString(aName) + '.body');
+end;
+
 
 { TUsageCollector }
 
@@ -83,27 +113,8 @@ end;
 { TTestLlmUsage }
 
 function TTestLlmUsage.Fixture(const aName: RawUtf8): RawUtf8;
-var
-  dir, cand: TFileName;
-  i: integer;
 begin
-  if fDir = '' then
-  begin
-    dir := ExcludeTrailingPathDelimiter(Executable.ProgramFilePath);
-    for i := 1 to 6 do
-    begin
-      cand := MakePath([dir, 'tests', 'data', 'llm'], true);
-      if FileExists(cand + 'README.md') then
-      begin
-        fDir := cand;
-        break;
-      end;
-      dir := ExtractFileDir(dir);
-    end;
-  end;
-  result := '';
-  if fDir <> '' then
-    result := StringFromFile(fDir + Utf8ToString(aName) + '.body');
+  result := LoadLlmFixture(aName);
   CheckUtf8(result <> '', 'tests/data/llm/%.body found', [aName]);
 end;
 

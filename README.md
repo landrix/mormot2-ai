@@ -433,8 +433,16 @@ driver** behind the same `ILlmClient` seam:
 
 - **Anthropic** (`mormot.ai.llm.anthropic`, `TAnthropicClient`): the native Messages API —
   top-level `system`, mandatory `max_tokens`, `input_schema`/`tool_use`/`tool_result`,
-  `x-api-key` + `anthropic-version`, event-typed SSE. The agent loop, RAG and structured
-  output stay provider-agnostic; only the `ILlmClient` instance changes.
+  `x-api-key` + `anthropic-version` (`TLlmProviderConfig.ApiVersion`, by default
+  `2023-06-01`), event-typed SSE. A response keeps its `content` array as written in
+  `ProviderRaw` (a stream puts it together from its blocks); an assistant message carrying it
+  sends it back byte for byte, with thinking and its signature and any server tool blocks
+  (the same content with its signature was accepted back: `msg-thinking-tool-followup` in
+  `tests/data/llm`, sent re-serialized by its recorder). The thinking text
+  goes to `Reasoning`, the stop word to `StopReason`, `container.id` to `ContainerId`;
+  `pause_turn` is `lfrPauseTurn`, and `TLlmAgent` sends a paused turn back and asks again.
+  The agent loop, RAG and structured output stay provider-agnostic; only the `ILlmClient`
+  instance changes.
 - **Native** (`mormot.ai.llm.native`, `TNativeLlmClient`): a model from a folder
   (safetensors) or one GGUF file on this machine, run by the native engine - Qwen3,
   Qwen3-MoE, Qwen2.5, gpt-oss, Gemma 4 (E2B and E4B too), Qwen3.5 or Qwen3.8, on the CPU and
@@ -448,7 +456,8 @@ driver** behind the same `ILlmClient` seam:
   `<think>` block after the last user query); the OpenAI wire reads `reasoning_content` or
   `reasoning` and sends it back in `TLlmProviderConfig.ReasoningField` - `reasoning_content`
   by default (DeepSeek requires it in requests with tools), `reasoning` for Ollama; the
-  Anthropic wire neither reads nor sends it. `ChatComplete` and
+  Anthropic wire reads it from its thinking blocks and sends the turn back as
+  `ProviderRaw` instead. `ChatComplete` and
   `ChatStream` share one decoding path. Thinking is switched per request through
   `Extra.chat_template_kwargs.enable_thinking`, as with vLLM. Sampling follows the model's
   `generation_config.json` (as vLLM does) unless a request sets `Temperature` (0 = greedy)

@@ -599,6 +599,21 @@ ohne jede Änderung am Stand `2959e63` auf, also nicht durch Gateway-Schnitt 2.
   im Test. Upstream-Issue nur
   nach OK des Nutzers.
 
+## B36 — Anthropic: Container in der Anfrage, Stream-Pausen messen (aufgenommen 2026-12-22, Gateway-Schnitt 2 Block 4)
+
+- **`ContainerId` in der Anfrage fehlt bewusst.** Die Antwort liefert `container.id`
+  (`msg-web-search`), aber keine Aufnahme zeigt, in welcher Form die Messages-API den
+  Container in einer Folgeanfrage annimmt. Nach der Orakel-Regel ohne Aufnahme kein Feld.
+  Damit gibt der Agent den Container auch nicht weiter.
+- **Leerlauf-Frist ungemessen.** `IdleTimeoutMs` steht auf 120 s, ohne gemessene Pausen
+  zwischen zwei Stream-Ereignissen. Zu prüfen (Vermutung, nicht aufgezeichnet): lange Pausen
+  bei langem Thinking mit `display: omitted` oder bei Server-Tools; beide aufgezeichneten
+  Thinking-Streams liefen mit `display: summarized`.
+- **Nächster Schritt:** Mit Freigabe des Nutzers (Anthropic-Kosten) eine Folgeanfrage mit
+  Container aufzeichnen und einen Stream mit Zeitstempeln je Ereignis (langes Thinking,
+  Websuche); danach `ContainerId` im Request und im Agenten nachziehen und die Vorgabe der
+  Leerlauf-Frist festlegen.
+
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
 Erledigt: 2a bis 2f - Attention in Kacheln auf der CPU (Decode und Prefill), vektorisiertes

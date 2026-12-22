@@ -65,6 +65,11 @@ type
     fToolbox: ILlmToolbox;
     fModel: RawUtf8;
     fMaxIterations: integer;
+    fCancel: ILlmCancel;
+    // append the assistant turn of aResp to aMsgs, in the provider's own
+    // form too (ProviderRaw), so the wire can send it back unchanged
+    procedure AppendAssistant(var aMsgs: TLlmMessageDynArray;
+      const aResp: TLlmChatResponse);
   public
     /// create the agent over a client, a toolbox and the model to use
     constructor Create(const aClient: ILlmClient; const aToolbox: ILlmToolbox;
@@ -72,10 +77,14 @@ type
     /// run the loop from aMessages until the model answers without tool calls
     // - on each round the toolbox is advertised; any requested tool calls are
     //   executed and their results fed back as role=tool messages
+    // - a paused turn (lfrPauseTurn) is appended as it came and the model is
+    //   asked again; each pause takes one round of MaxIterations
     // - raises ELlmAgent if MaxIterations is exhausted while still calling tools
     function Run(const aMessages: TLlmMessageDynArray): TLlmChatResponse;
     /// safety bound on tool-call rounds (default 8)
     property MaxIterations: integer read fMaxIterations write fMaxIterations;
+    /// the cancellation token of every request of Run (nil = none)
+    property Cancel: ILlmCancel read fCancel write fCancel;
   end;
 
 
@@ -127,12 +136,29 @@ begin
   fMaxIterations := 8;
 end;
 
+procedure TLlmAgent.AppendAssistant(var aMsgs: TLlmMessageDynArray;
+  const aResp: TLlmChatResponse);
+var
+  msg: TLlmMessage;
+begin
+  msg := LlmMessage(lrAssistant, aResp.Content);
+  msg.ToolCalls := aResp.ToolCalls;
+  // with its reasoning: a local template gives it back to the model (the
+  // analysis before the calls), the OpenAI wire as reasoning_content
+  msg.Reasoning := aResp.Reasoning;
+  // the Anthropic wire sends this instead: thinking keeps its signature
+  msg.ProviderRaw := aResp.ProviderRaw;
+  msg.ProviderRawKind := aResp.ProviderRawKind;
+  SetLength(aMsgs, length(aMsgs) + 1);
+  aMsgs[high(aMsgs)] := msg;
+end;
+
 function TLlmAgent.Run(const aMessages: TLlmMessageDynArray): TLlmChatResponse;
 var
   msgs: TLlmMessageDynArray;
   req: TLlmChatRequest;
   resp: TLlmChatResponse;
-  assistantMsg, toolMsg: TLlmMessage;
+  toolMsg: TLlmMessage;
   iter, i: integer;
 begin
   msgs := copy(aMessages); // work on our own growable copy of the history
@@ -140,7 +166,15 @@ begin
   begin
     req := LlmChatRequest(fModel, msgs);
     req.Tools := fToolbox.List;
+    req.Cancel := fCancel;
     resp := fClient.ChatComplete(req);
+    if resp.FinishReason = lfrPauseTurn then
+    begin
+      // before the tool calls: the turn goes back as it came and the model
+      // is asked again
+      AppendAssistant(msgs, resp);
+      continue;
+    end;
     if length(resp.ToolCalls) = 0 then
     begin
       result := resp; // the model answered without requesting any tool
@@ -149,13 +183,7 @@ begin
 
     // 1) replay the assistant turn that requested the calls (OpenAI requires the
     //    tool_calls message to precede its tool results)
-    assistantMsg := LlmMessage(lrAssistant, resp.Content);
-    assistantMsg.ToolCalls := resp.ToolCalls;
-    // with its reasoning: a local template gives it back to the model (the
-    // analysis before the calls), the OpenAI wire as reasoning_content
-    assistantMsg.Reasoning := resp.Reasoning;
-    SetLength(msgs, length(msgs) + 1);
-    msgs[high(msgs)] := assistantMsg;
+    AppendAssistant(msgs, resp);
 
     // 2) execute each requested call and append its result as role=tool
     for i := 0 to high(resp.ToolCalls) do
@@ -168,7 +196,8 @@ begin
       msgs[high(msgs)] := toolMsg;
     end;
   end;
-  ELlmAgent.RaiseUtf8('Run: exceeded % tool-call iterations', [fMaxIterations]);
+  ELlmAgent.RaiseUtf8('Run: exceeded % iterations (tool calls or paused turns)',
+    [fMaxIterations]);
 end;
 
 end.

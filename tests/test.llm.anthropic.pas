@@ -447,7 +447,10 @@ begin
   CheckEqual(AnthropicStopToOpenAI('max_tokens'), 'length', 'max_tokens');
   CheckEqual(AnthropicStopToOpenAI('tool_use'), 'tool_calls', 'tool_use');
   CheckEqual(AnthropicStopToOpenAI('refusal'), 'content_filter', 'refusal');
-  CheckEqual(AnthropicStopToOpenAI('pause_turn'), '', 'unknown -> empty');
+  CheckEqual(AnthropicStopToOpenAI('pause_turn'), 'pause_turn', 'pause_turn');
+  Check(ToLlmFinishReason(AnthropicStopToOpenAI('pause_turn')) = lfrPauseTurn,
+    'pause_turn -> lfrPauseTurn');
+  CheckEqual(AnthropicStopToOpenAI('some_new_reason'), '', 'unknown -> empty');
 end;
 
 const

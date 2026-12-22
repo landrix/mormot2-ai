@@ -89,6 +89,9 @@ type
     //   it to the chat template); OllamaConfig sets reasoning, the only name
     //   Ollama's OpenAI endpoint reads
     ReasoningField: RawUtf8;
+    /// the API version the wire sends, '' = the driver's default
+    // - Anthropic: the anthropic-version header (ANTHROPIC_VERSION when '')
+    ApiVersion: RawUtf8;
   end;
 
   /// what went wrong in a provider request
@@ -498,7 +501,8 @@ begin
   result.Raw := v;
   result.Model := d^.U['model'];
   choice := d^.A['choices']^._[0];
-  result.FinishReason := ToLlmFinishReason(choice^.U['finish_reason']);
+  result.StopReason := choice^.U['finish_reason'];
+  result.FinishReason := ToLlmFinishReason(result.StopReason);
   msg := choice^.O['message'];
   result.Content := msg^.U['content'];
   result.Reasoning := LlmReasoningOf(msg);

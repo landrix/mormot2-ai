@@ -432,6 +432,7 @@ begin
     delta.Raw := v;
     choice := d^.A['choices']^._[0];     // choices[0]; fake-empty if absent
     delta.FinishReason := choice^.U['finish_reason'];
+    delta.StopReason := delta.FinishReason;
     deltaObj := choice^.O['delta'];
     delta.ContentDelta := deltaObj^.U['content'];
     delta.ReasoningDelta := LlmReasoningOf(deltaObj);

@@ -39,13 +39,24 @@ type
     lrTool);
 
   /// why the model stopped generating (OpenAI finish_reason)
-  // - lfrNone = not finished yet (e.g. mid-stream) or unknown
+  // - lfrNone = not finished yet (e.g. mid-stream) or unknown; the
+  //   provider's own word is in StopReason
+  // - lfrPauseTurn: Anthropic pause_turn; TLlmAgent sends the turn back and
+  //   asks again
   TLlmFinishReason = (
     lfrNone,
     lfrStop,
     lfrLength,
     lfrToolCalls,
-    lfrContentFilter);
+    lfrContentFilter,
+    lfrPauseTurn);
+
+  /// what a ProviderRaw field holds
+  TLlmProviderRawKind = (
+    /// nothing
+    lprNone,
+    /// the content array of an Anthropic Messages response
+    lprAnthropicContent);
 
 
 { ************ Token Usage }
@@ -167,8 +178,15 @@ type
     // - the OpenAI wire sends it back, as TLlmProviderConfig.ReasoningField
     //   (reasoning_content: DeepSeek requires it in later requests with tools,
     //   vLLM gives it to the template; Ollama: reasoning); the Anthropic wire
-    //   does not (a thinking block needs its signature)
+    //   does not (a thinking block needs its signature): it sends ProviderRaw
     Reasoning: RawUtf8;
+    /// for Role=lrAssistant: the turn in the provider's own form, as the
+    // response gave it (TLlmChatResponse.ProviderRaw)
+    // - the wire of the same kind sends it back as it is, in place of
+    //   Content and ToolCalls (Anthropic: thinking with its signature, server
+    //   tool blocks); every other wire ignores it
+    ProviderRaw: RawUtf8;
+    ProviderRawKind: TLlmProviderRawKind;
   end;
   TLlmMessageDynArray = array of TLlmMessage;
 
@@ -259,6 +277,8 @@ type
     Content: RawUtf8;
     ToolCalls: TLlmToolCallDynArray;
     FinishReason: TLlmFinishReason;
+    /// the provider's own stop word (finish_reason, stop_reason), '' = none
+    StopReason: RawUtf8;
     Usage: TLlmUsage;
     /// the usage per part (mormot.ai.llm.usage); Known = [] when the wire
     // reported none, and from the native client
@@ -267,8 +287,17 @@ type
     /// the reasoning of a thinking model, '' when there is none
     // - the native client fills it, the OpenAI wire reads message
     //   reasoning_content (vLLM, DeepSeek) or reasoning (newer vLLM, Ollama,
-    //   OpenRouter); the Anthropic wire leaves it empty
+    //   OpenRouter), the Anthropic wire the text of its thinking blocks
     Reasoning: RawUtf8;
+    /// the turn in the provider's own form, to be sent back unchanged as
+    // TLlmMessage.ProviderRaw - '' when the wire has none
+    // - Anthropic: the content array as written (thinking with signature,
+    //   server tool blocks and all)
+    ProviderRaw: RawUtf8;
+    ProviderRawKind: TLlmProviderRawKind;
+    /// the container the provider ran server tools in, '' = none
+    // (Anthropic container.id)
+    ContainerId: RawUtf8;
     /// the full provider payload, for fields not projected above
     Raw: variant;
   end;
@@ -285,6 +314,8 @@ type
     Role: RawUtf8;
     /// non-empty on the final content chunk ('stop'/'length'/'tool_calls'/...)
     FinishReason: RawUtf8;
+    /// with FinishReason: the provider's own stop word
+    StopReason: RawUtf8;
     /// set when this chunk carries a streamed tool-call fragment
     HasToolCall: boolean;
     /// the tool-call slot this fragment belongs to (multiple calls interleave)
@@ -301,8 +332,16 @@ type
     /// the usage per part, on the chunk with HasUsage - see
     // TLlmChatResponse.UsageDetail
     UsageDetail: TLlmUsageDetail;
-    /// set for the terminal SSE "[DONE]" sentinel (no payload)
+    /// set on the terminal chunk (OpenAI "[DONE]", Anthropic message_stop);
+    // it carries no text, but may carry ProviderRaw
     Done: boolean;
+    /// on the Done chunk: the whole turn, as TLlmChatResponse.ProviderRaw
+    // (Anthropic: put together from the blocks of the stream, '' when a block
+    // had a delta this unit does not know - better none than a wrong one)
+    ProviderRaw: RawUtf8;
+    ProviderRawKind: TLlmProviderRawKind;
+    /// as TLlmChatResponse.ContainerId, on the chunk that reports it
+    ContainerId: RawUtf8;
     /// the full chunk payload, for fields not projected above
     Raw: variant;
   end;
@@ -459,6 +498,8 @@ begin
     result := lfrToolCalls
   else if aText = 'content_filter' then
     result := lfrContentFilter
+  else if aText = 'pause_turn' then
+    result := lfrPauseTurn
   else
     result := lfrNone;
 end;
