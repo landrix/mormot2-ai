@@ -56,7 +56,9 @@ type
     /// nothing
     lprNone,
     /// the content array of an Anthropic Messages response
-    lprAnthropicContent);
+    lprAnthropicContent,
+    /// the output array of an OpenAI Responses response
+    lprOpenAIResponsesOutput);
 
 
 { ************ Token Usage }
@@ -273,6 +275,15 @@ type
     /// optional cancellation token (NewLlmCancel); nil = cannot be cancelled
     // - a cancelled request raises ELlmClient with Kind = lekCancelled
     Cancel: ILlmCancel;
+    /// optional value of an Idempotency-Key request header, '' = none
+    // - for an endpoint that books a call by this key (a billing gateway in
+    //   front of the provider): a caller that repeats a call by itself gives
+    //   both attempts the same key
+    // - 1 to 200 characters of A-Z a-z 0-9 . _ : - (LlmIdempotencyKeyValid);
+    //   any other value fails the call before it is sent
+    // - the wire clients send it; see TLlmProviderConfig.AutoIdempotencyKey
+    //   for a key made per call
+    IdempotencyKey: RawUtf8;
   end;
 
   /// a complete (non-streamed) chat completion response
@@ -368,6 +379,10 @@ function LlmChatRequest(const aModel: RawUtf8;
 
 /// a new cancellation token for TLlmChatRequest.Cancel
 function NewLlmCancel: ILlmCancel;
+
+/// true when aKey may be sent as an Idempotency-Key: 1 to 200 characters of
+// A-Z a-z 0-9 . _ : -
+function LlmIdempotencyKeyValid(const aKey: RawUtf8): boolean;
 
 /// build a single chat message
 function LlmMessage(aRole: TLlmRole; const aContent: RawUtf8): TLlmMessage;
@@ -507,6 +522,19 @@ begin
     result := lfrNone;
 end;
 
+function LlmIdempotencyKeyValid(const aKey: RawUtf8): boolean;
+var
+  i: PtrInt;
+begin
+  result := false;
+  if (aKey = '') or (length(aKey) > 200) then
+    exit;
+  for i := 1 to length(aKey) do
+    if not (aKey[i] in ['A'..'Z', 'a'..'z', '0'..'9', '.', '_', ':', '-']) then
+      exit;
+  result := true;
+end;
+
 function NewLlmCancel: ILlmCancel;
 begin
   result := TLlmCancel.Create;
@@ -598,7 +626,6 @@ begin
   result.Messages := aMessages;
   result.Temperature := -1; // omit
   result.MaxTokens := 0;    // omit
-
 end;
 
 function LlmMessage(aRole: TLlmRole; const aContent: RawUtf8): TLlmMessage;

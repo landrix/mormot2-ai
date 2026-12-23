@@ -1,0 +1,128 @@
+{
+  "access_programs": null,
+  "background": false,
+  "billing": {
+    "payer": "developer"
+  },
+  "completed_at": 1798027503,
+  "created_at": 1798027500,
+  "error": null,
+  "frequency_penalty": 0.0,
+  "id": "resp_0ad441a8218ed540016b2bb8ecdebc87d294663589c0108669",
+  "image": {
+    "context_compression": "disabled"
+  },
+  "incomplete_details": null,
+  "input_transformations": [],
+  "instructions": null,
+  "max_output_tokens": 2000,
+  "max_tool_calls": null,
+  "model": "gpt-5.4-nano-2026-03-17",
+  "moderation": null,
+  "object": "response",
+  "output": [
+    {
+      "content": [],
+      "encrypted_content": "gAAAAABrK7jv_geY6pc2dLcIYurIbe_-wS1VUEgzMzT7BtAKYUNpty7SDmSGgtLokb_wAzWWpjt7M9qqnpMnUrWd3b7BqMh5RBdWFikAyCbfJwTpIQ81u4jd6Ifne02dNJKQOMqxBzkLrKIXs0xim_g08jTimAQE1CCTkOeH028fv8AUeKyIlDDXiWa8B7TcuRLYCkZbDbofgafk52eRzfKJwb_w8QwXsBzWKJYmwAR3lALz-YIWft3qPETkxSzUoLwOVAbFYVeg8xK4zK3hyy1mGHRZRhYF4w_8BHSaUd-rmgzrJtpyXVYRGjtqNT0f143imUsuF8zKoTYiksKi52Z7eKTHjIZiDrMLdGLBTaho-gooFt2834BUqZkdtBuGGhlzYK1Zb0yTEUqz7Fw74CR1-WfGc_1c3WTAWSDzVx7uZTCi4v5rGCyw6KJxYwBqp4VKnA6pIZ989W7eiVMFsQWz-i55sfNh6Ux4aNKVjB43W8xc9zUXDgm4sFL7J6qJREyOVClCMwoaZwzUk5FXm-R6K0qE-svHPTxHK6gBq-N-v2THmngee6DWfiVcbylwbcZYQ5TyTtslV-qBAij7pofMhyYQuscr1n1Q30azRxKMLw1mnNjR_nCLheHWil0B4tVIWRjddaq3yopbOvI1Kuu4zQ0GMIDj-QLb7CnlxvVDic_GMmXgzjwEcqgBhqMBiXI75hYdO27CKZFge7bVv_HzK6DA9mpMMvI6bKk6rUmPl4nbv2EcCO-7d_iqAKls_oRe0IO4JO8QNcCvkl8udNy5VOAmUXmUCP0qlgNUPj9ujpzY0khfBYu6J8oZJrRn3-zpwdXkgWJkc595q9npcO8r8Kdbc9xYXaCM5FdmFFYnuT9ijI8pp9WGTNMUxAZwVgvhqvhQ-wIdcNZs4jGjsSeTciUv4OGYZE90EgETHbUHgcxVlNI3NEhhUr0khR6AifRmg84RgXt679XDFZ-T3EgJmwQn3cQnhy2Y690N7o8uNIQwaOOFhVvm1yjNaYwUqnREOQDQwNn7xOKeib9RtgrWYbez_ZSwH25llig9URAeTSUZxPFHIYpaz-SVMtZVIMQFBKlVo9hBgQOaIsvOU5B1Ap7qFK6CM4ppeasM7c_1fbRva_KnbJAW9VEeod301owzoiQZ5rbSIvbCLz_Rm1QJ_NvwD0oZHKcqAU6cyPC0JDnsWmtDOZszV9LndQ7ef3RI-maaZOxfzdtdlnahgGzV-uQsWgMavE3EoFJOWnjrdQ9y3v7_veKFIkuUSUebYThfnoSInNbVdLwuTRtuEizOMyBXLzCZEt117IhGcJ7qrKCcZzQyJSIT_ZinZXPwT0tg-k9jbjnCNbqZ7-9pcdSdL5ks6LH23jnsGhmuX3_oOjauqv17FMZpFVLnAh4iXjrNr-h59zCQesYPNgK4qt1W3Fa9SIOBLpEKHkBlODc1QgpNzfRXZSL9ONLWQE4SXfKLMPBlCH3e0z1uKBZajonic2qXPKMW2PArajsQf3XuzK2VtK673UxY30JuQCZ-h9eYzksiKkUyWmCITHWAcD8-uXGzdz7-CaUiBs4RMZuhwTFfeRPtaIJIQ9R_fLL-yCTGlXbdNSST3dfGnRmi4feUrIB8hSwzndygrGEvcrZj-rr7miQnYZ9cM8rr4sGLMQ3uqwNomnTosaxh7ymYLkFKiWNe6_-dxN0OVCQhYYt1p_SXJU165L-jA3Ly8q5a3BYwObf0bcL_eXoejBlgmVRaDJ8a4GwDaZP6zdzuQeoxTLJDslsaW3RG60zyvq8_ZGSuaw8fhRNZbg0_5B8KOhKZUQA3xy8hMO17_NkV5wfiDUygFEadkGrDcHBsmoGcTvKxYM9k5rsbw4Bsxl0-Ca4WFkHmoIbCOdlLjpoV8uX7wpSuNFJfnYQsfqRYJk52q8rmKLI7e9VA8MFKFSHAaPd-s_PiXy8mCnjOIGIA3b8vPub1oBxH75ywqrkA6lkwlYar0XB-W0QdHt02VFm_gBxwcTl5-k_Q3m-briw1SmgP_aQqcq0byEZDFEbC5UszrmKm7RD-nOKSmgNMFAJAtZDnUOO2WM36QE90XmR5gRfHzy8ye5A18rmuwYQQ-aAR82YOP999PQ4HJ7eb_eWev2mVY6JYxV6Siqas2RGBCavTpyQNWi-DJaKSeIWGJjhPkTEoQg4c7Z8iPLZGVDn3CZg3yrNEmdoW_xwryi1LDV_S8f3IMZrKIX1rHqjqSibQYcG_HShamkvBFYIBM4Lr9Fcw0-46uucOEsNc-MWYPYXX-Xztg7IN-nY50E7TRwpqGM8fxBPKlkIZjKk85gPoGMYbfLAMXck_mCK8wdd0zDnWj_vaGt-swdBdNZkmpw7_ppg4fupgNDxZkxBXf55OsRGhH27tdrM_AHMsvRd2g-FGXO_Pa2kNV53tDgiKq9xE9SmoZrewaU_-hAeZ97Yqsz9oA386p2iQ7FZXiOkXCRbbTh9TGz5_TcAoen7J63rsfPhjMdXoAqazEnflkdfssKyAMxfZds4Tm0gUzmDm8X-Mgxo2XMMjlOXxTtofqdwhRXY2cQ3Kf4F4lCZ1RAO9DIRfe3Jb2UxttXLDmD5brdOp5pFesbRSKUyQmBysaMyiINtykxKHsR2fhmIKp5vLXXrmNjyWA64qHwRCNXinlNu5S0q9kwF4NREcJqC2vWH4ZYqAcS7ERbNxb6lQnHie1GNhNqBQg1RQnWUlQN6QiwKxZRq4g0FTHS0ENC7ZRQKmbEiuaLcwkGHSF9RfMlRSiHi1DbvAHPXL8HirE0_2Fu3tgOT8HE3vwHQ3od4BryePvBKv0frtKhlVR-85VSq0vnurdX_Ils57PZmeAG4gYfAXJvPtbsddYRWUxBHzQEN5QlkIbVMCYjmB9JDloEER5X6hzMxFQzzh2j9xgPXyD3ycglbvw2TXRS41TAA_8MNLnh4bgNku1z-GFB3XByJ7vKEzVY9tsozb_d60VAsY88VUxx8i168rmTB2_fV_JSw6LaKLc1dnsFzaLVaP6bFbRGdXZfYYUlBOzQ==",
+      "id": "rs_0ad441a8218ed540016b2bb8ed139c87d296536ba4675d47e3",
+      "summary": [
+        {
+          "text": "**Identifying northernmost city**\n\nI need to find out which city is the northernmost among Berlin, Paris, and Madrid. Checking their coordinates, Berlin is at about 52.52N, Paris around 48.86N, and Madrid at approximately 40.41N. Clearly, Berlin is the northernmost city. So, the next step is to call the weather tool to get the current weather for Berlin. This should be straightforward! Let's get that information.",
+          "type": "summary_text"
+        }
+      ],
+      "type": "reasoning"
+    },
+    {
+      "arguments": "{\"city\":\"Berlin\"}",
+      "call_id": "call_9bcc3f233ed2435883b9bc16f75346ed",
+      "id": "fc_0ad441a8218ed540016b2bb8ef709887d2a228b4879edd9957",
+      "name": "get_weather",
+      "status": "completed",
+      "type": "function_call"
+    }
+  ],
+  "parallel_tool_calls": true,
+  "presence_penalty": 0.0,
+  "previous_response_id": null,
+  "prompt_cache_key": null,
+  "prompt_cache_retention": "24h",
+  "reasoning": {
+    "context": "current_turn",
+    "effort": "high",
+    "mode": "standard",
+    "summary": "detailed"
+  },
+  "safety_identifier": null,
+  "service_tier": "default",
+  "status": "completed",
+  "store": false,
+  "temperature": 1.0,
+  "text": {
+    "format": {
+      "type": "text"
+    },
+    "verbosity": "medium"
+  },
+  "tool_choice": "auto",
+  "tool_usage": {
+    "image_gen": {
+      "input_tokens": 0,
+      "input_tokens_details": {
+        "image_tokens": 0,
+        "text_tokens": 0
+      },
+      "output_tokens": 0,
+      "output_tokens_details": {
+        "image_tokens": 0,
+        "text_tokens": 0
+      },
+      "total_tokens": 0
+    },
+    "web_search": {
+      "num_requests": 0
+    }
+  },
+  "tools": [
+    {
+      "description": "Weather of a city",
+      "name": "get_weather",
+      "output_schema": null,
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "city": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "city"
+        ],
+        "type": "object"
+      },
+      "strict": true,
+      "type": "function"
+    }
+  ],
+  "top_logprobs": 0,
+  "top_p": 0.98,
+  "truncation": "disabled",
+  "usage": {
+    "input_tokens": 63,
+    "input_tokens_details": {
+      "cache_write_tokens": 0,
+      "cache_write_tokens_details": {
+        "ttl_12h_tokens": 0,
+        "ttl_30m_tokens": 0
+      },
+      "cached_tokens": 0
+    },
+    "output_tokens": 67,
+    "output_tokens_details": {
+      "reasoning_tokens": 47
+    },
+    "total_tokens": 130
+  },
+  "user": null,
+  "metadata": {}
+}

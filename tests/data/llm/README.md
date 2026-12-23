@@ -22,6 +22,12 @@ writes the time of each stream event to `<name>.timing` (the gaps a stream leave
 idle time limit) and sends the container of `msg-container-source` back in
 `msg-container-followup`.
 
+The Responses cases `responses-tool-*`, `-schema`, `-history`, `-incomplete`, `-err-400` and
+`responses-stream-tool`, `-reasoning`, `-incomplete`, `-err` were recorded on 2026-12-23, stateless
+(`store: false`). `responses-tool-2` sends the output items of `responses-tool-1` back unchanged
+(`scripts/responses-followup.py`); its request is kept as `responses-tool-2.request`, because the
+tests compare the request a client builds with it.
+
 The requests behind each case are in the recorder script (`record_openai`, `record_anthropic`);
 `msg-tool-followup` sends the assistant content of `msg-tool` back unchanged
 (`scripts/anthropic-followup.py`). Re-record a provider when its wire is to be checked again and

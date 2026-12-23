@@ -26,6 +26,10 @@ uses
 // - searched from the executable upwards; '' when it is not found
 function LoadLlmFixture(const aName: RawUtf8): RawUtf8;
 
+/// a file of tests/data/llm by its name with extension, e.g. the recorded
+// request openai/responses-tool-2.request; '' when it is not found
+function LoadLlmFixtureFile(const aFile: RawUtf8): RawUtf8;
+
 type
   /// keeps the usage chunks of a stream
   TUsageCollector = class
@@ -74,6 +78,11 @@ var
   LlmFixtureDir: TFileName;
 
 function LoadLlmFixture(const aName: RawUtf8): RawUtf8;
+begin
+  result := LoadLlmFixtureFile(aName + '.body');
+end;
+
+function LoadLlmFixtureFile(const aFile: RawUtf8): RawUtf8;
 var
   dir, cand: TFileName;
   i: integer;
@@ -94,7 +103,7 @@ begin
   end;
   result := '';
   if LlmFixtureDir <> '' then
-    result := StringFromFile(LlmFixtureDir + Utf8ToString(aName) + '.body');
+    result := StringFromFile(LlmFixtureDir + Utf8ToString(aFile));
 end;
 
 

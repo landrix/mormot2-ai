@@ -16,7 +16,9 @@ unit mormot.ai.llm.anthropic;
     - tools carry `input_schema` (not function/parameters); the assistant emits
       `tool_use` content blocks and tool results come back as `tool_result`
       blocks inside a user message
-    - auth is `x-api-key` + `anthropic-version` headers (not a Bearer token)
+    - auth is `x-api-key` + `anthropic-version` headers; a Bearer token only
+      when the configuration asks for it (AuthScheme = lasBearer), for an
+      endpoint in front of the provider that takes its own key that way
     - streaming SSE is event-typed (message_start / content_block_delta / ...)
       rather than self-contained OpenAI chunks
 
@@ -49,13 +51,18 @@ const
   /// Anthropic API version pinned in the `anthropic-version` header
   ANTHROPIC_VERSION = '2023-06-01';
 
+  /// the API version from which this client leaves temperature out
+  // - the recording msg-temperature-v2026 shows the 400 under this version;
+  //   whether an earlier date refuses it too is not recorded
+  ANTHROPIC_VERSION_NO_SAMPLING = '2026-10-21';
   /// `max_tokens` is required by the Messages API; used when the request omits it
   ANTHROPIC_DEFAULT_MAX_TOKENS = 4096;
 
 
 /// configuration for the Anthropic Messages API (api.anthropic.com)
-// - AuthScheme stays lasNone: TAnthropicClient sends x-api-key/anthropic-version
-//   headers itself rather than a Bearer token
+// - AuthScheme stays lasNone: TAnthropicClient then sends the key as x-api-key;
+//   set lasBearer to send it as Authorization: Bearer instead (x-api-key is
+//   left out then)
 function AnthropicConfig(const aApiKey: RawUtf8;
   const aModel: RawUtf8 = 'claude-opus-4-8'): TLlmProviderConfig;
 
@@ -66,8 +73,18 @@ function AnthropicConfig(const aApiKey: RawUtf8;
 //   ProviderRaw as its content, byte for byte (thinking with its signature,
 //   server tool blocks), when it is one strict JSON array
 // - Extra cannot replace `messages`
+// - aApiVersion is the anthropic-version the request goes out with, '' =
+//   ANTHROPIC_VERSION: from ANTHROPIC_VERSION_NO_SAMPLING on, temperature is
+//   left out, set by the request or by Extra (AnthropicVersionTakesTemperature)
 function AnthropicChatRequestJson(const aRequest: TLlmChatRequest;
-  aStream: boolean): RawUtf8;
+  aStream: boolean; const aApiVersion: RawUtf8 = ''): RawUtf8;
+
+/// false when this client leaves temperature out for the API version
+// - a decision of the client: msg-temperature-v2026 shows the 400 under
+//   ANTHROPIC_VERSION_NO_SAMPLING; a later date is taken to refuse it too, an
+//   earlier one and anything that is no date keeps the field; '' is
+//   ANTHROPIC_VERSION
+function AnthropicVersionTakesTemperature(const aApiVersion: RawUtf8): boolean;
 
 /// parse a (non-streamed) Anthropic Messages response into the neutral record
 // - concatenates text blocks; maps tool_use blocks to ToolCalls; maps
@@ -113,7 +130,8 @@ type
     // a call connected to BaseUrl + '/messages'; returns the request path
     function NewCall(const aCancel: ILlmCancel; aStream: boolean;
       const aWhat: RawUtf8; out aPath: RawUtf8): TLlmCall;
-    // the x-api-key + anthropic-version (+ Accept) header block for a request
+    // the key, anthropic-version and Accept header block for a request: the
+    // key as x-api-key, with AuthScheme = lasBearer as Authorization: Bearer
     function Headers(aStream: boolean): RawUtf8;
   public
     /// create the client for a given provider configuration
@@ -337,8 +355,20 @@ begin
   result := true;
 end;
 
+function AnthropicVersionTakesTemperature(const aApiVersion: RawUtf8): boolean;
+var
+  version: RawUtf8;
+begin
+  version := TrimU(aApiVersion);
+  if version = '' then
+    version := ANTHROPIC_VERSION;
+  // dates of one length compare as text; anything else is no known version
+  result := (length(version) <> length(ANTHROPIC_VERSION_NO_SAMPLING)) or
+            (version < ANTHROPIC_VERSION_NO_SAMPLING);
+end;
+
 function AnthropicChatRequestJson(const aRequest: TLlmChatRequest;
-  aStream: boolean): RawUtf8;
+  aStream: boolean; const aApiVersion: RawUtf8): RawUtf8;
 var
   body, messages, tools, tool, content, outputCfg: variant;
   system, marker, list: RawUtf8;
@@ -442,6 +472,9 @@ begin
     // nor are the messages: they carry the raw turns
     _Safe(body)^.AddOrUpdateValue('messages', marker);
   end;
+  // after Extra: a temperature from there is refused by the version as well
+  if not AnthropicVersionTakesTemperature(aApiVersion) then
+    _Safe(body)^.Delete('temperature');
   list := '[';
   for i := 0 to _Safe(messages)^.Count - 1 do
   begin
@@ -790,23 +823,29 @@ begin
   else
     accept := 'Accept: application/json';
   // trim the key defensively: a stray CR (e.g. from a CRLF .env) would inject a
-  // bad byte into the x-api-key header
+  // bad byte into the header
   result := accept + #13#10 +
     'Accept-Encoding: identity'#13#10 +
-    'anthropic-version: ' + version + #13#10 +
-    'x-api-key: ' + TrimU(fConfig.ApiKey);
+    'anthropic-version: ' + version + #13#10;
+  if fConfig.AuthScheme = lasBearer then
+    result := result + 'Authorization: Bearer ' + TrimU(fConfig.ApiKey)
+  else
+    result := result + 'x-api-key: ' + TrimU(fConfig.ApiKey);
 end;
 
 function TAnthropicClient.ChatComplete(
   const aRequest: TLlmChatRequest): TLlmChatResponse;
 var
   call: TLlmCall;
-  path, body: RawUtf8;
+  path, body, head: RawUtf8;
 begin
-  body := AnthropicChatRequestJson(aRequest, {stream=}false);
+  body := AnthropicChatRequestJson(aRequest, {stream=}false, fConfig.ApiVersion);
+  // before connecting: a refused key leaves no socket open
+  head := LlmIdempotencyHeaders(Headers({stream=}false), fConfig,
+    aRequest.IdempotencyKey, 'ChatComplete');
   call := NewCall(aRequest.Cancel, false, 'ChatComplete', path);
   try
-    body := LlmCallJson(call, path, Headers({stream=}false), body);
+    body := LlmCallJson(call, path, head, body);
   finally
     call.Free;
   end;
@@ -817,12 +856,14 @@ procedure TAnthropicClient.ChatStream(const aRequest: TLlmChatRequest;
   const aOnDelta: TLlmStreamDeltaEvent);
 var
   call: TLlmCall;
-  path, body: RawUtf8;
+  path, body, head: RawUtf8;
 begin
-  body := AnthropicChatRequestJson(aRequest, {stream=}true);
+  body := AnthropicChatRequestJson(aRequest, {stream=}true, fConfig.ApiVersion);
+  head := LlmIdempotencyHeaders(Headers({stream=}true), fConfig,
+    aRequest.IdempotencyKey, 'ChatStream');
   call := NewCall(aRequest.Cancel, true, 'ChatStream', path);
   try
-    LlmCallSse(call, path, Headers({stream=}true), body,
+    LlmCallSse(call, path, head, body,
       TAnthropicSseStream.Create(aOnDelta));
   finally
     call.Free;

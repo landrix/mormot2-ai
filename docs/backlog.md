@@ -16,7 +16,7 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 - Stil wie mORMot2: nicht-generischer Kern, kein `exit(wert)`, kein `with`, keine
   anonymen Methoden/Inline-Variablen, ASCII-Literale, Parameter `a…`, Felder `f…`.
   Kommentare im Code und Doku Englisch; nur dieser Backlog ist Deutsch (`CONCEPT.md` §1).
-- Compiler: FPC 3.2.2 und 3.2.4 (Referenz: WSL, `scripts/run-fpc-infer-tests.sh`), Delphi 13
+- Compiler: FPC 3.2.4 (Referenz: WSL, `scripts/run-fpc-infer-tests.sh`), Delphi 13
   (`scripts/run-delphi-tests.ps1 -Suite infer`) und Delphi 7
   (`scripts/run-delphi7-tests.ps1 -Suite infer -FastMM4 <Ordner mit FastMM4.pas>`).
   FPC zuerst; die volle Suite unter Delphi 7 auf dem RTX-Rechner erst im letzten Lauf einer

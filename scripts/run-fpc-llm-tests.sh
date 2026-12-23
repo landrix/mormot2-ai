@@ -7,6 +7,7 @@ set -euo pipefail
 #
 #   run-fpc-llm-tests.sh            # build + run
 #   VERBOSE=1 run-fpc-llm-tests.sh  # show the full compiler/test log
+#   run-fpc-llm-tests.sh --test TTestLlmResponses   # arguments go to the test program
 #
 # Logs: bin/fpc/llm.tests.buildlog (compiler)
 #       bin/fpc/llm.tests.log      (test run)
@@ -99,7 +100,7 @@ fi
 
 set +e
 LD_LIBRARY_PATH="$OUT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  "$OUT/$PROG" > "$TESTLOG" 2>&1
+  "$OUT/$PROG" "$@" > "$TESTLOG" 2>&1
 run_rc=$?
 set -e
 

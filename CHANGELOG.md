@@ -12,6 +12,30 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **FPC 3.2.4 is the only FPC target.** 3.2.4 is released; FPC 3.2.2 is no longer built or
+  tested (`scripts/fpc-env.sh`, `CONCEPT.md` §1). Earlier measurements taken with 3.2.2 stay
+  in the documents as recorded.
+
+- **`OpenAIConfig` sends `max_completion_tokens`** (gateway slice 3b):
+  `TLlmChatRequest.MaxTokens` goes out under the name in the new
+  `TLlmProviderConfig.MaxTokensField` - `max_tokens` unless set, as before for every other
+  configuration (`OllamaConfig`, `LiteLLMConfig`, a record filled by hand).
+  `OpenAIConfig` sets `max_completion_tokens`, and so does `LlmConfigFromEnv` when
+  `LLM_BASE_URL` is not set; `LLM_MAX_TOKENS_FIELD` overrides it. The reason is the
+  recorded answer of a reasoning model, which refuses `max_tokens`
+  (`tests/data/llm/openai/chat-reasoning-max-tokens`); that the provider's other models
+  take `max_completion_tokens` rests on its documentation, not on a recording -
+  `MaxTokensField := ''` gives the old name back. `OpenAIChatRequestJson` takes the name as
+  a further optional parameter.
+
+- **No `temperature` from `ApiVersion` `2026-10-21` on** (gateway slice 3b):
+  `TAnthropicClient` leaves `temperature` out when its API version is that date or a later
+  one, whether the request set it or `Extra` did
+  (`AnthropicVersionTakesTemperature`; the recording `msg-temperature-v2026` shows the
+  400 under `2026-10-21`, the later dates are the client's assumption). Under the default
+  version nothing changes. `AnthropicChatRequestJson` takes the
+  version as a further optional parameter.
+
 - **SSE framed as the standard says** (gateway slice 2, block 1): `mormot.ai.llm.sse` now
   frames events like the WHATWG HTML section on server-sent events - an event ends at its
   blank line, several `data:` lines are joined with LF, `event:` and `id:` are kept, one
@@ -59,6 +83,32 @@ the full reports of the inference engine are in
   the clients directly; `TLlmCall` wraps it.
 
 ### Added
+
+- **Client for the OpenAI Responses API** (gateway slice 3b): `mormot.ai.llm.responses`
+  with `TResponsesClient` behind `ILlmClient` and `OpenAIResponsesConfig`. `ChatComplete`
+  and `ChatStream` are always stateless (`store: false`,
+  `include: ["reasoning.encrypted_content"]`); a response keeps
+  its `output` array in `ProviderRaw` (`lprOpenAIResponsesOutput`) and an assistant
+  message carrying it sends the items back byte for byte, so a tool loop keeps its
+  reasoning items. `ChatStream` reports text, reasoning summary and function call
+  arguments as deltas and takes finish reason, usage and `ProviderRaw` from the terminal
+  event. `CreateRaw` and `StreamRaw` send a body as written, `store` as the caller set it. Built against ten new
+  recordings (`tests/data/llm/openai/responses-*`, 2026-12-23); a `refusal` part,
+  `response.failed` and an `error` event inside a stream follow the documentation only.
+  Tests: `tests/test.llm.responses.pas`.
+
+- **`Idempotency-Key` and a bearer token at the Messages wire** (gateway slice 3b), for an
+  endpoint in front of a provider: `TLlmChatRequest.IdempotencyKey` is sent as the
+  `Idempotency-Key` header by `TLlmClient`, `TAnthropicClient` and `TResponsesClient`
+  (`LlmIdempotencyKeyValid`; an invalid key fails before the call is sent), and
+  `TLlmProviderConfig.AutoIdempotencyKey` makes a random key per call that has none. Off
+  by default. `TAnthropicClient` with `AuthScheme = lasBearer` sends its key as
+  `Authorization: Bearer` instead of `x-api-key` - before, it ignored `AuthScheme` and
+  always sent `x-api-key`, which `AnthropicConfig` (`lasNone`) still gives. Tests:
+  `tests/test.llm.contract.pas`.
+
+- `scripts/run-fpc-llm-tests.sh` passes its arguments to the test program
+  (`--test TTestLlmResponses` runs one class).
 
 - **The Anthropic turn in its own form** (gateway slice 2, block 4): `ProviderRaw` and
   `ProviderRawKind` in `TLlmChatResponse`, `TLlmStreamDelta` (on the Done chunk, put together

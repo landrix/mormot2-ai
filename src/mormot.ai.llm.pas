@@ -92,6 +92,20 @@ type
     /// the API version the wire sends, '' = the driver's default
     // - Anthropic: the anthropic-version header (ANTHROPIC_VERSION when '')
     ApiVersion: RawUtf8;
+    /// send an Idempotency-Key header with every chat call, made anew per
+    // call when the request carries none (TLlmChatRequest.IdempotencyKey)
+    // - for an endpoint that requires the header; a call is sent once
+    //   (LlmPostOnce), so a key per call never joins two different calls
+    // - false by default: nothing changes towards a provider
+    AutoIdempotencyKey: boolean;
+    /// the request member TLlmChatRequest.MaxTokens goes out as on the Chat
+    // Completions wire, '' = max_tokens
+    // - OpenAIConfig sets max_completion_tokens: the recorded answer of a
+    //   reasoning model refuses max_tokens (chat-reasoning-max-tokens) and
+    //   takes the other name (chat-reasoning); that the other models of the
+    //   provider take it too rests on its documentation, not on a recording
+    // - the other configurations keep the name they sent before
+    MaxTokensField: RawUtf8;
   end;
 
   /// what went wrong in a provider request
@@ -165,8 +179,11 @@ type
 // - aStream toggles the "stream" flag; omitted fields stay absent
 // - aReasoningField: the field of TLlmMessage.Reasoning, '' = reasoning_content
 //   (TLlmProviderConfig.ReasoningField)
+// - aMaxTokensField: the member MaxTokens goes out as, '' = max_tokens
+//   (TLlmProviderConfig.MaxTokensField)
 function OpenAIChatRequestJson(const aRequest: TLlmChatRequest;
-  aStream: boolean; const aReasoningField: RawUtf8 = ''): RawUtf8;
+  aStream: boolean; const aReasoningField: RawUtf8 = '';
+  const aMaxTokensField: RawUtf8 = ''): RawUtf8;
 
 /// parse a (non-streamed) OpenAI Chat Completions response into the neutral record
 function ParseOpenAIChatResponse(const aJson: RawUtf8): TLlmChatResponse;
@@ -288,6 +305,14 @@ type
 /// BaseUrl + aEndpoint, without a doubled slash
 function LlmUrl(const aBaseUrl, aEndpoint: RawUtf8): RawUtf8;
 
+/// aHeaders with the Idempotency-Key line of a call, if it has one
+// - the key is aRequestKey, else - with aConfig.AutoIdempotencyKey - a new
+//   random one of 32 hex digits, else none (aHeaders comes back unchanged)
+// - a key that is not LlmIdempotencyKeyValid raises ELlmClient, flagged as
+//   not sent; aWhat names the call in its message
+function LlmIdempotencyHeaders(const aHeaders: RawUtf8;
+  const aConfig: TLlmProviderConfig; const aRequestKey, aWhat: RawUtf8): RawUtf8;
+
 /// POST aBody on a connected aCall and return the body of its 2xx answer
 // - raises ELlmClient with lekHttpStatus (and the start of the body) for
 //   any other status, and as TLlmCall.Post for the rest
@@ -395,9 +420,10 @@ begin
 end;
 
 function OpenAIChatRequestJson(const aRequest: TLlmChatRequest;
-  aStream: boolean; const aReasoningField: RawUtf8): RawUtf8;
+  aStream: boolean; const aReasoningField, aMaxTokensField: RawUtf8): RawUtf8;
 var
   body, messages, tools, tool, fn: variant;
+  maxField: RawUtf8;
   i: PtrInt;
 begin
   body := _ObjFast(['model', aRequest.Model, 'stream', aStream]);
@@ -408,7 +434,12 @@ begin
   if aRequest.Temperature >= 0 then
     _Safe(body)^.AddValue('temperature', aRequest.Temperature);
   if aRequest.MaxTokens > 0 then
-    _Safe(body)^.AddValue('max_tokens', aRequest.MaxTokens);
+  begin
+    maxField := aMaxTokensField;
+    if maxField = '' then
+      maxField := 'max_tokens';
+    _Safe(body)^.AddValue(maxField, aRequest.MaxTokens);
+  end;
   if length(aRequest.Tools) > 0 then
   begin
     tools := _Arr([]);
@@ -1109,6 +1140,28 @@ begin
   result := result + aEndpoint;
 end;
 
+function LlmIdempotencyHeaders(const aHeaders: RawUtf8;
+  const aConfig: TLlmProviderConfig; const aRequestKey, aWhat: RawUtf8): RawUtf8;
+var
+  key: RawUtf8;
+begin
+  result := aHeaders;
+  key := aRequestKey;
+  if key = '' then
+    if aConfig.AutoIdempotencyKey then
+      key := CardinalToHexLower(Random32) + CardinalToHexLower(Random32) +
+             CardinalToHexLower(Random32) + CardinalToHexLower(Random32)
+    else
+      exit;
+  if not LlmIdempotencyKeyValid(key) then
+    ELlmClient.RaiseKind(lekUnknown, 0, '', true,
+      '%: IdempotencyKey must be 1 to 200 characters of A-Z a-z 0-9 . _ : -',
+      [aWhat]);
+  if result <> '' then
+    result := result + #13#10;
+  result := result + 'Idempotency-Key: ' + key;
+end;
+
 function LlmCallJson(aCall: TLlmCall; const aPath, aHeaders,
   aBody: RawUtf8): RawUtf8;
 var
@@ -1191,14 +1244,18 @@ end;
 function TLlmClient.ChatComplete(const aRequest: TLlmChatRequest): TLlmChatResponse;
 var
   call: TLlmCall;
-  path, body: RawUtf8;
+  path, body, headers: RawUtf8;
 begin
-  body := OpenAIChatRequestJson(aRequest, {stream=}false, fConfig.ReasoningField);
+  body := OpenAIChatRequestJson(aRequest, {stream=}false, fConfig.ReasoningField,
+    fConfig.MaxTokensField);
+  // before connecting: a refused key leaves no socket open
+  headers := LlmIdempotencyHeaders(
+    'Accept: application/json'#13#10'Accept-Encoding: identity', fConfig,
+    aRequest.IdempotencyKey, 'ChatComplete');
   call := NewCall('/chat/completions', aRequest.Cancel, false, 'ChatComplete',
     path);
   try
-    body := LlmCallJson(call, path,
-      'Accept: application/json'#13#10'Accept-Encoding: identity', body);
+    body := LlmCallJson(call, path, headers, body);
   finally
     call.Free;
   end;
@@ -1226,17 +1283,19 @@ procedure TLlmClient.ChatStream(const aRequest: TLlmChatRequest;
   const aOnDelta: TLlmStreamDeltaEvent);
 var
   call: TLlmCall;
-  path, body: RawUtf8;
+  path, body, headers: RawUtf8;
 begin
-  body := OpenAIChatRequestJson(aRequest, {stream=}true, fConfig.ReasoningField);
+  body := OpenAIChatRequestJson(aRequest, {stream=}true, fConfig.ReasoningField,
+    fConfig.MaxTokensField);
+  // no compression: GetBody streams each chunk into the sink live, but it
+  // refuses a Content-Encoding'd body
+  headers := LlmIdempotencyHeaders(
+    'Accept: text/event-stream'#13#10'Accept-Encoding: identity', fConfig,
+    aRequest.IdempotencyKey, 'ChatStream');
   call := NewCall('/chat/completions', aRequest.Cancel, true, 'ChatStream',
     path);
   try
-    // no compression: GetBody streams each chunk into the sink live, but it
-    // refuses a Content-Encoding'd body
-    LlmCallSse(call, path,
-      'Accept: text/event-stream'#13#10'Accept-Encoding: identity', body,
-      TLlmSseStream.Create(aOnDelta));
+    LlmCallSse(call, path, headers, body, TLlmSseStream.Create(aOnDelta));
   finally
     call.Free;
   end;

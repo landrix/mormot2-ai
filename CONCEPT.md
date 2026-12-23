@@ -25,9 +25,8 @@ published as a **standalone extension in its own repository**.
   fell away with our own engine (§5).
 - **Compilers: FPC and Delphi 7 to 13**, the same range as mORMot2.
   - **FPC** is the reference and the gate: `scripts/run-fpc-*.sh`, fixed to FPC 3.2.4
-    (since 2026-09-30, before that 3.2.2; the scripts abort on any other version, see
-    `scripts/fpc-env.sh`). FPC 3.2.2 must build as well (Windows and Docker of the
-    consumer).
+    (the official release; without an explicit `FPC=<compiler>` the scripts abort on any
+    other version, see `scripts/fpc-env.sh`). FPC 3.2.2 is no longer a target since 2026-12-23.
   - **Delphi** is built and tested at both ends: Delphi 13 (Win64,
     `scripts/run-delphi-tests.ps1`) and Delphi 7 (Win32, `scripts/run-delphi7-tests.ps1`).
     mORMot2 supports the versions in between; we do not build them separately. A break

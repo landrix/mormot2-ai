@@ -4,17 +4,17 @@
 # version-separated unit cache lib/$FPC_VERSION of the build scripts).
 #
 # Why not simply `fpc` from the PATH: development machines often have several
-# FPCs side by side (release, release candidate, trunk). Which one is called `fpc`
+# FPCs side by side (release, distribution package, trunk). Which one is called `fpc`
 # is decided by the shell startup chain - a trunk default would otherwise silently switch the build.
 #
-# Baseline: FPC 3.2.4 (since 2026-09-30; the release candidate, until 3.2.4 final is released).
+# Baseline: FPC 3.2.4 (the official release).
 # Resolution:
 #   1. $FPC set     -> exactly this compiler, without baseline check (deliberate counter-check,
-#                     e.g. `FPC=fpc322 scripts/run-fpc-tests.sh`); FPC_EXPECT=<version>
+#                     e.g. `FPC=fpc331 scripts/run-fpc-tests.sh`); FPC_EXPECT=<version>
 #                     still demands a specific version in that case
-#   2. fpc324       -> wrapper in the PATH, if present (custom build with isolated config);
+#   2. fpc324       -> wrapper in the PATH, if present (the release with an isolated config);
 #                      without a login shell (`wsl -e bash ...`) directly $HOME/.local/bin/fpc324
-#   3. fpc          -> PATH default (e.g. distribution FPC in the container)
+#   3. fpc          -> PATH default (e.g. the release installed in a container)
 # In cases 2/3 the version must match the baseline, otherwise the build aborts.
 
 FPC_BASELINE="3.2.4"

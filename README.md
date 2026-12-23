@@ -445,6 +445,40 @@ driver** behind the same `ILlmClient` seam:
   `pause_turn` is `lfrPauseTurn`, and `TLlmAgent` sends a paused turn back and asks again.
   The agent loop, RAG and structured output stay provider-agnostic; only the `ILlmClient`
   instance changes.
+- **OpenAI Responses** (`mormot.ai.llm.responses`, `TResponsesClient`,
+  `OpenAIResponsesConfig`): `POST /responses`; `ChatComplete` and `ChatStream` are always
+  stateless (`store: false`, and `include: ["reasoning.encrypted_content"]`). A response keeps its `output` array as
+  written in `ProviderRaw`; an assistant message carrying it sends the items back byte for
+  byte, reasoning items with their `encrypted_content` included (a second turn built that
+  way was accepted: `responses-tool-2` in `tests/data/llm`, its request beside it). A
+  history without such items goes out as plain messages, `function_call` and
+  `function_call_output` items (`responses-history`). `MaxTokens` is `max_output_tokens`, a
+  `json_schema` `ResponseFormat` becomes `text.format`, the summary of the reasoning goes to
+  `Reasoning`, `status: incomplete` by `max_output_tokens` is `lfrLength`. A stream reports
+  text, reasoning and the arguments of each function call as deltas and ends with the
+  response of its terminal event (`response.completed` or `response.incomplete`). For
+  anything the neutral records do not carry, `CreateRaw` and `StreamRaw` send a body as
+  written and return the answer, or each event, as received - `store` included: the caller
+  sets it there.
+
+**Behind an endpoint in front of a provider** (a gateway that holds the provider keys and
+takes its own): `TLlmChatRequest.IdempotencyKey` is sent as the `Idempotency-Key` header
+by all three wire clients (1 to 200 characters of `A-Z a-z 0-9 . _ : -`, anything else
+fails before the call is sent); `TLlmProviderConfig.AutoIdempotencyKey` makes a new random
+key for every call that has none - off by default, so nothing changes towards a provider.
+A call is sent once, so a key per call never joins two different calls; a caller that
+repeats a call itself and wants both attempts to count as one sets the key. With
+`AuthScheme = lasBearer`, `TAnthropicClient` sends its key as `Authorization: Bearer` and
+no `x-api-key`. With `ApiVersion` `2026-10-21` it leaves `temperature` out, also one set
+through `Extra` (`msg-temperature-v2026` shows the 400 under that version); the client
+treats a later date the same way, which no recording shows.
+`TLlmProviderConfig.MaxTokensField` names the member `MaxTokens` goes out as on the Chat
+Completions wire: `max_tokens` unless set, `max_completion_tokens` from `OpenAIConfig`
+(`chat-reasoning-max-tokens` shows a reasoning model refusing `max_tokens`; that the
+provider's other models take the new name rests on its documentation) and from
+`LlmConfigFromEnv` when `LLM_BASE_URL` is not set; `LLM_MAX_TOKENS_FIELD` overrides it, and
+`MaxTokensField := ''` gives `max_tokens` back.
+
 - **Native** (`mormot.ai.llm.native`, `TNativeLlmClient`): a model from a folder
   (safetensors) or one GGUF file on this machine, run by the native engine - Qwen3,
   Qwen3-MoE, Qwen2.5, gpt-oss, Gemma 4 (E2B and E4B too), Qwen3.5 or Qwen3.8, on the CPU and

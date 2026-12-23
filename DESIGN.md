@@ -294,7 +294,10 @@ Add new tests in the matching runner.
       over `THttpClientSocket`; free functions `OpenAIChatRequestJson` /
       `ParseOpenAIChatResponse` (tested hermetically).
     - `mormot.ai.llm.openai` — provider configs `OpenAIConfig`/`OllamaConfig`/
-      `LiteLLMConfig`.
+      `LiteLLMConfig`/`OpenAIResponsesConfig`.
+    - `mormot.ai.llm.responses` — `TResponsesClient` for the OpenAI Responses wire
+      (stateless; free functions `ResponsesRequestJson` / `ParseResponsesResponse`,
+      `TResponsesSseStream`; `CreateRaw`/`StreamRaw` for a body as written).
     - `mormot.ai.agent` — `ILlmToolbox` (tool-source-agnostic seam) +
       `TLlmCallbackToolbox` + `TLlmAgent` (tool-calling loop: offer tools →
       execute `tool_calls` → feed `role:tool` back → until an answer, with a

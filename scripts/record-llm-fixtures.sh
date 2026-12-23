@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Records real provider responses as test fixtures under tests/data/llm/<provider>/.
 #
-#   scripts/record-llm-fixtures.sh openai      # about 13 small calls, a few cents
+#   scripts/record-llm-fixtures.sh openai      # about 23 small calls, a few cents
 #   scripts/record-llm-fixtures.sh anthropic
 #   scripts/record-llm-fixtures.sh openai reasoning   # only cases whose name holds it
 #
@@ -40,8 +40,10 @@ record() {
     return 0
   fi
   local hdr="$TMP/$name.hdr" out="$TMP/$name.body"
-  curl -sS --no-buffer --max-time 120 -o "$out" -D "$hdr" \
-    -H 'Content-Type: application/json' "$@" --data-binary "$body" "$url"
+  # the body goes in through stdin: as an argument, a native curl on Windows
+  # gets it converted to the console code page, which breaks non-ASCII text
+  printf '%s' "$body" | curl -sS --no-buffer --max-time 120 -o "$out" -D "$hdr" \
+    -H 'Content-Type: application/json' "$@" --data-binary @- "$url"
   # the last status line wins (a 100 Continue may come first); a missing
   # header is no error (|| true against pipefail)
   local status ctype te
@@ -70,6 +72,7 @@ long_prompt() {
 
 record_openai() {
   local key api=https://api.openai.com/v1 auth long
+  local rtool rfirst rsecond
   key="$(key_of OPENAI_API_KEY)"
   auth="Authorization: Bearer $key"
   long="$(long_prompt)"
@@ -128,6 +131,47 @@ record_openai() {
   sleep 2
   record responses-cache-2 "$api/responses" \
     "{\"model\":\"gpt-4.1-mini\",\"max_output_tokens\":16,\"instructions\":\"$long\",\"input\":\"Reply ok.\"}" \
+    -H "$auth"
+  # Responses API, stateless (store: false): two turns with a function tool and
+  # reasoning; the second request is kept too, the tests replay it
+  rtool='{"type":"function","name":"get_weather","description":"Weather of a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}'
+  rfirst="{\"model\":\"gpt-5.4-nano\",\"store\":false,\"max_output_tokens\":2000,\"reasoning\":{\"effort\":\"high\",\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"],\"tools\":[$rtool],\"input\":[{\"role\":\"user\",\"content\":\"Which of Berlin, Paris and Madrid lies furthest north? Get the weather of that city with the tool.\"}]}"
+  record responses-tool-1 "$api/responses" "$rfirst" -H "$auth"
+  if [ -z "$FILTER" ] || [[ "responses-tool-2" == *"$FILTER"* ]]; then
+    rsecond="$(python "$LAI/scripts/responses-followup.py" "$OUT/responses-tool-1.body" "$rfirst")"
+    record responses-tool-2 "$api/responses" "$rsecond" -H "$auth"
+    printf '%s' "$rsecond" > "$OUT/responses-tool-2.request"
+  fi
+  # structured output: text.format with a JSON schema
+  record responses-schema "$api/responses" \
+    '{"model":"gpt-5.4-nano","store":false,"max_output_tokens":2000,"text":{"format":{"type":"json_schema","name":"verdict","strict":true,"schema":{"type":"object","properties":{"prime":{"type":"boolean"}},"required":["prime"],"additionalProperties":false}}},"input":"Is 91 prime?"}' \
+    -H "$auth"
+  # a history as a client writes it without the provider's own items: a system
+  # message inside input, an assistant message as a string, a function_call
+  # without an id, its function_call_output, and temperature
+  record responses-history "$api/responses" \
+    "{\"model\":\"gpt-4.1-mini\",\"store\":false,\"max_output_tokens\":200,\"temperature\":0.2,\"tools\":[$rtool],\"input\":[{\"role\":\"system\",\"content\":\"Answer in one short sentence.\"},{\"role\":\"user\",\"content\":\"Hello.\"},{\"role\":\"assistant\",\"content\":\"Hello, how can I help?\"},{\"role\":\"user\",\"content\":\"What is the weather in Berlin?\"},{\"type\":\"function_call\",\"call_id\":\"call_fixture1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Berlin\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_fixture1\",\"output\":\"Sunny, 21 degrees Celsius.\"}]}" \
+    -H "$auth"
+  # the answer cut by max_output_tokens, and the error body of this endpoint
+  record responses-incomplete "$api/responses" \
+    '{"model":"gpt-4.1-mini","store":false,"max_output_tokens":16,"input":"Write three paragraphs about the sea."}' \
+    -H "$auth"
+  record responses-err-400 "$api/responses" \
+    '{"model":"gpt-4.1-mini","store":false,"temperature":"hot","input":"hi"}' \
+    -H "$auth"
+  # streams: a function call after reasoning, a reasoning summary, a cut answer,
+  # and a request the provider refuses
+  record responses-stream-tool "$api/responses" \
+    "{\"model\":\"gpt-5.4-nano\",\"store\":false,\"stream\":true,\"max_output_tokens\":2000,\"reasoning\":{\"effort\":\"medium\",\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"],\"tools\":[$rtool],\"input\":[{\"role\":\"user\",\"content\":\"What is the weather in Berlin and in Paris? Use the tool for each city.\"}]}" \
+    -H "$auth"
+  record responses-stream-reasoning "$api/responses" \
+    '{"model":"gpt-5.4-nano","store":false,"stream":true,"max_output_tokens":3000,"reasoning":{"effort":"high","summary":"auto"},"include":["reasoning.encrypted_content"],"input":"How many positive integers below 1000 are divisible by 7 but not by 11? Explain briefly."}' \
+    -H "$auth"
+  record responses-stream-incomplete "$api/responses" \
+    '{"model":"gpt-4.1-mini","store":false,"stream":true,"max_output_tokens":16,"input":"Write three paragraphs about the sea."}' \
+    -H "$auth"
+  record responses-stream-err "$api/responses" \
+    '{"model":"no-such-model-fixture","store":false,"stream":true,"input":"hi"}' \
     -H "$auth"
 }
 

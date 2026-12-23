@@ -8,7 +8,8 @@ unit mormot.ai.llm.openai;
 {
   *****************************************************************************
 
-    - OpenAIConfig / OllamaConfig / LiteLLMConfig: ready provider configs
+    - OpenAIConfig / OpenAIResponsesConfig / OllamaConfig / LiteLLMConfig: ready
+      provider configs
     - LlmConfigFromEnv: pick the provider config from environment variables
 
   *****************************************************************************
@@ -23,8 +24,14 @@ uses
   mormot.ai.llm;
 
 /// configuration for the OpenAI API (api.openai.com)
+// - MaxTokens goes out as max_completion_tokens (MaxTokensField)
 function OpenAIConfig(const aApiKey: RawUtf8;
   const aModel: RawUtf8 = 'gpt-4o-mini'): TLlmProviderConfig;
+
+/// configuration for the OpenAI Responses API (TResponsesClient of
+// mormot.ai.llm.responses)
+// - the model has no default: the models of this API change too fast for one
+function OpenAIResponsesConfig(const aApiKey, aModel: RawUtf8): TLlmProviderConfig;
 
 /// configuration for a local/remote Ollama via its OpenAI-compatible endpoint
 // - aBaseUrl points at the '/v1' root, e.g. 'http://localhost:11434/v1'
@@ -42,6 +49,8 @@ function LiteLLMConfig(const aBaseUrl, aApiKey, aModel: RawUtf8): TLlmProviderCo
 // - bearer auth is used when a key is present, otherwise none (e.g. local Ollama)
 // - LLM_REASONING_FIELD sets ReasoningField: reasoning for Ollama, empty (the
 //   default) for reasoning_content
+// - LLM_MAX_TOKENS_FIELD sets MaxTokensField; without it max_completion_tokens
+//   when LLM_BASE_URL is not set (the OpenAI default), else max_tokens
 // - the key is read from the environment ONLY - never hard-code or log it
 function LlmConfigFromEnv: TLlmProviderConfig;
 
@@ -61,6 +70,14 @@ begin
   result.ApiKey := aApiKey;
   result.AuthScheme := lasBearer;
   result.DefaultModel := aModel;
+  // a reasoning model refuses max_tokens (chat-reasoning-max-tokens)
+  result.MaxTokensField := 'max_completion_tokens';
+end;
+
+function OpenAIResponsesConfig(const aApiKey, aModel: RawUtf8): TLlmProviderConfig;
+begin
+  // the same root and bearer key; TResponsesClient appends /responses
+  result := OpenAIConfig(aApiKey, aModel);
 end;
 
 function OllamaConfig(const aBaseUrl, aModel: RawUtf8): TLlmProviderConfig;
@@ -92,9 +109,15 @@ begin
   FillCharFast(result, SizeOf(result), 0);
   // trim every value: a .env saved with CRLF line endings leaves a trailing CR
   // that would corrupt e.g. the Authorization header (bare CR -> 400 at the edge)
+  result.MaxTokensField :=
+    TrimU(StringToUtf8(GetEnvironmentVariable('LLM_MAX_TOKENS_FIELD')));
   result.BaseUrl := TrimU(StringToUtf8(GetEnvironmentVariable('LLM_BASE_URL')));
   if result.BaseUrl = '' then
+  begin
     result.BaseUrl := 'https://api.openai.com/v1';
+    if result.MaxTokensField = '' then
+      result.MaxTokensField := 'max_completion_tokens';
+  end;
   result.DefaultModel := TrimU(StringToUtf8(GetEnvironmentVariable('LLM_MODEL')));
   if result.DefaultModel = '' then
     result.DefaultModel := 'gpt-4o-mini';
