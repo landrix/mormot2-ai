@@ -98,6 +98,13 @@ record_openai() {
   record chat-reasoning-max-tokens "$api/chat/completions" \
     '{"model":"gpt-5.4-nano","max_tokens":200,"messages":[{"role":"user","content":"Say hi."}]}' \
     -H "$auth"
+  # the new name with models without reasoning (the default of OpenAIConfig among them)
+  record chat-max-completion-classic "$api/chat/completions" \
+    '{"model":"gpt-4.1-mini","max_completion_tokens":20,"messages":[{"role":"user","content":"Say hi in two words."}]}' \
+    -H "$auth"
+  record chat-max-completion-4o-mini "$api/chat/completions" \
+    '{"model":"gpt-4o-mini","max_completion_tokens":20,"messages":[{"role":"user","content":"Say hi in two words."}]}' \
+    -H "$auth"
   record chat-reasoning "$api/chat/completions" \
     '{"model":"gpt-5.4-nano","max_completion_tokens":400,"messages":[{"role":"user","content":"Is 91 prime? Answer yes or no."}]}' \
     -H "$auth"

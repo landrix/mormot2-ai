@@ -54,6 +54,11 @@ function LiteLLMConfig(const aBaseUrl, aApiKey, aModel: RawUtf8): TLlmProviderCo
 // - the key is read from the environment ONLY - never hard-code or log it
 function LlmConfigFromEnv: TLlmProviderConfig;
 
+/// the rules of LlmConfigFromEnv on given values ('' = the variable is not set)
+// - every value is trimmed
+function LlmConfigFromValues(const aBaseUrl, aModel, aApiKey, aReasoningField,
+  aMaxTokensField: RawUtf8): TLlmProviderConfig;
+
 
 implementation
 
@@ -101,36 +106,44 @@ begin
   result.DefaultModel := aModel;
 end;
 
-function LlmConfigFromEnv: TLlmProviderConfig;
-var
-  key: RawUtf8;
+function LlmConfigFromValues(const aBaseUrl, aModel, aApiKey, aReasoningField,
+  aMaxTokensField: RawUtf8): TLlmProviderConfig;
 begin
   Finalize(result);
   FillCharFast(result, SizeOf(result), 0);
   // trim every value: a .env saved with CRLF line endings leaves a trailing CR
   // that would corrupt e.g. the Authorization header (bare CR -> 400 at the edge)
-  result.MaxTokensField :=
-    TrimU(StringToUtf8(GetEnvironmentVariable('LLM_MAX_TOKENS_FIELD')));
-  result.BaseUrl := TrimU(StringToUtf8(GetEnvironmentVariable('LLM_BASE_URL')));
+  result.MaxTokensField := TrimU(aMaxTokensField);
+  result.BaseUrl := TrimU(aBaseUrl);
   if result.BaseUrl = '' then
   begin
     result.BaseUrl := 'https://api.openai.com/v1';
     if result.MaxTokensField = '' then
       result.MaxTokensField := 'max_completion_tokens';
   end;
-  result.DefaultModel := TrimU(StringToUtf8(GetEnvironmentVariable('LLM_MODEL')));
+  result.DefaultModel := TrimU(aModel);
   if result.DefaultModel = '' then
     result.DefaultModel := 'gpt-4o-mini';
-  key := TrimU(StringToUtf8(GetEnvironmentVariable('LLM_API_KEY')));
-  if key = '' then
-    key := TrimU(StringToUtf8(GetEnvironmentVariable('OPENAI_API_KEY')));
-  result.ApiKey := key;
-  if key <> '' then
+  result.ApiKey := TrimU(aApiKey);
+  if result.ApiKey <> '' then
     result.AuthScheme := lasBearer
   else
     result.AuthScheme := lasNone; // e.g. a local Ollama needs no key
-  result.ReasoningField :=
-    TrimU(StringToUtf8(GetEnvironmentVariable('LLM_REASONING_FIELD')));
+  result.ReasoningField := TrimU(aReasoningField);
+end;
+
+function LlmConfigFromEnv: TLlmProviderConfig;
+var
+  key: RawUtf8;
+begin
+  key := TrimU(StringToUtf8(GetEnvironmentVariable('LLM_API_KEY')));
+  if key = '' then
+    key := StringToUtf8(GetEnvironmentVariable('OPENAI_API_KEY'));
+  result := LlmConfigFromValues(
+    StringToUtf8(GetEnvironmentVariable('LLM_BASE_URL')),
+    StringToUtf8(GetEnvironmentVariable('LLM_MODEL')), key,
+    StringToUtf8(GetEnvironmentVariable('LLM_REASONING_FIELD')),
+    StringToUtf8(GetEnvironmentVariable('LLM_MAX_TOKENS_FIELD')));
 end;
 
 end.

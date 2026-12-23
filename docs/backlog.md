@@ -588,16 +588,21 @@ danach nimmt `AsyncResponseChunk` noch einen Chunk an (`acrAccepted` statt `acrC
 10 Prüfungen rot). Ob der Server den Abbruch später überhaupt bemerkt, ist offen. Gegenprobe: Der Fehler tritt
 ohne jede Änderung am Stand `2959e63` auf, also nicht durch Gateway-Schnitt 2.
 
-- **Vermutung, nicht belegt:** Der Synopse2-Bump auf `54ec2145f` (Monorepo 2026-12-21) bringt
-  rund 40 Änderungen an `mormot.net.async`/`mormot.net.sock` (u. a. `77123d4a0`
-  „remove acoNoConnectionTrack", `9c43cf316`, `2445a7801` hsoWriteDirect).
+- **Bisect (2026-12-23):** Erster fehlerhafter mORMot2-Commit ist `3c648f2a3` „net: streaming
+  proxy refactoring" (2026-12-14), der Commit davor (`b0fc5a722`) ist in Ordnung; Upstream-Master
+  `9c72a6872` (2026-12-22) zeigt den Fehler weiter. Ein eigenständiges Programm ohne landrixai
+  (ein `THttpAsyncServer`, ein `TCrtSocket`-Client) zeigt dasselbe: vor dem Commit `-1` nach
+  11 ms, danach `0` bis zum Ende der 5 s. Ein Chunk, der nach diesen 5 s geschrieben wird,
+  kommt in diesem Programm mit `acrClosed` zurück. Auch unter Delphi 7 schlägt der Test fehl.
+  Die Ursache im Commit ist nicht gefunden.
 - **Warum wichtig:** Der Gateway muss merken, dass ein Client weg ist, während das
   Upstream-LLM noch schweigt (Reasoning), sonst läuft der teure Upstream-Aufruf weiter.
-- **Nächster Schritt:** Synopse2 zwischen `88e47aee8` (letzter Pin davor) und `54ec2145f`
-  bisektieren (Suite `llm.tests`, nur diese Klasse), dann je nach Ergebnis Upstream-Issue
-  mit kleinem Reproduzierer (der Test prüft `THttpAsyncServer` direkt) oder Anpassung
-  im Test. Upstream-Issue nur
-  nach OK des Nutzers.
+- **Gemeldet:** https://github.com/synopse/mORMot2/issues/985 (2026-12-23, mit Programm und
+  beiden Ausgaben).
+- **Nächster Schritt:** auf die Antwort im Issue warten; nach einem Fix den Synopse2-Pin
+  nachziehen und die Klasse `TTestAsyncStream` auf FPC, Delphi 13 und Delphi 7 laufen lassen.
+  Bis dahin bleibt der Test rot und wird nicht angepasst. Gateway-Schnitt 4 (Streaming) braucht
+  diese Meldung.
 
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 

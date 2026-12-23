@@ -16,25 +16,22 @@ the full reports of the inference engine are in
   tested (`scripts/fpc-env.sh`, `CONCEPT.md` §1). Earlier measurements taken with 3.2.2 stay
   in the documents as recorded.
 
-- **`OpenAIConfig` sends `max_completion_tokens`** (gateway slice 3b):
+- **Breaking change: `OpenAIConfig` sends `max_completion_tokens`** (gateway slice 3b):
   `TLlmChatRequest.MaxTokens` goes out under the name in the new
   `TLlmProviderConfig.MaxTokensField` - `max_tokens` unless set, as before for every other
   configuration (`OllamaConfig`, `LiteLLMConfig`, a record filled by hand).
   `OpenAIConfig` sets `max_completion_tokens`, and so does `LlmConfigFromEnv` when
   `LLM_BASE_URL` is not set; `LLM_MAX_TOKENS_FIELD` overrides it. The reason is the
   recorded answer of a reasoning model, which refuses `max_tokens`
-  (`tests/data/llm/openai/chat-reasoning-max-tokens`); that the provider's other models
-  take `max_completion_tokens` rests on its documentation, not on a recording -
-  `MaxTokensField := ''` gives the old name back. `OpenAIChatRequestJson` takes the name as
+  (`tests/data/llm/openai/chat-reasoning-max-tokens`); `gpt-4.1-mini` and `gpt-4o-mini`
+  are recorded taking `max_completion_tokens` (`chat-max-completion-classic`,
+  `chat-max-completion-4o-mini`), for further models it rests on the provider's
+  documentation. `OpenAIChatRequestJson` takes the name as
   a further optional parameter.
-
-- **No `temperature` from `ApiVersion` `2026-10-21` on** (gateway slice 3b):
-  `TAnthropicClient` leaves `temperature` out when its API version is that date or a later
-  one, whether the request set it or `Extra` did
-  (`AnthropicVersionTakesTemperature`; the recording `msg-temperature-v2026` shows the
-  400 under `2026-10-21`, the later dates are the client's assumption). Under the default
-  version nothing changes. `AnthropicChatRequestJson` takes the
-  version as a further optional parameter.
+  **To keep the old name:** set `MaxTokensField := ''` on the configuration, or
+  `LLM_MAX_TOKENS_FIELD=max_tokens` for `LlmConfigFromEnv`. An OpenAI-compatible server that
+  knows only `max_tokens` needs this when it is reached through `OpenAIConfig`. The next
+  release is 0.2.0 for this change.
 
 - **SSE framed as the standard says** (gateway slice 2, block 1): `mormot.ai.llm.sse` now
   frames events like the WHATWG HTML section on server-sent events - an event ends at its
@@ -83,6 +80,15 @@ the full reports of the inference engine are in
   the clients directly; `TLlmCall` wraps it.
 
 ### Added
+
+- **`TLlmProviderConfig.MaxRequestBytes`**: a request body over this size fails before
+  the client connects (`lekUnknown`, not sent), in every call of the three wire clients,
+  the raw path and `Embeddings` (`LlmCheckRequestBytes`). 0, the default, is no limit.
+  For an endpoint with a body limit of its own: one that rejects a body without reading
+  it closes the connection, and the client may see that instead of the status.
+
+- **`LlmConfigFromValues`**: the rules of `LlmConfigFromEnv` on given values, so they
+  can be tested (`ConfigFromValues` in `tests/test.llm.contract.pas`).
 
 - **Client for the OpenAI Responses API** (gateway slice 3b): `mormot.ai.llm.responses`
   with `TResponsesClient` behind `ILlmClient` and `OpenAIResponsesConfig`. `ChatComplete`

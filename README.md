@@ -469,15 +469,22 @@ key for every call that has none - off by default, so nothing changes towards a 
 A call is sent once, so a key per call never joins two different calls; a caller that
 repeats a call itself and wants both attempts to count as one sets the key. With
 `AuthScheme = lasBearer`, `TAnthropicClient` sends its key as `Authorization: Bearer` and
-no `x-api-key`. With `ApiVersion` `2026-10-21` it leaves `temperature` out, also one set
-through `Extra` (`msg-temperature-v2026` shows the 400 under that version); the client
-treats a later date the same way, which no recording shows.
+no `x-api-key`. `temperature` goes out as the request or `Extra` sets it, whatever
+`ApiVersion` is: under `2026-10-21` the provider answers 400 (recording
+`msg-temperature-v2026`), so a caller of that version leaves it unset.
 `TLlmProviderConfig.MaxTokensField` names the member `MaxTokens` goes out as on the Chat
 Completions wire: `max_tokens` unless set, `max_completion_tokens` from `OpenAIConfig`
-(`chat-reasoning-max-tokens` shows a reasoning model refusing `max_tokens`; that the
-provider's other models take the new name rests on its documentation) and from
+(`chat-reasoning-max-tokens` shows a reasoning model refusing `max_tokens`;
+`chat-max-completion-classic` and `chat-max-completion-4o-mini` show `gpt-4.1-mini` and
+`gpt-4o-mini` taking the new name; for further models it rests on the provider's
+documentation) and from
 `LlmConfigFromEnv` when `LLM_BASE_URL` is not set; `LLM_MAX_TOKENS_FIELD` overrides it, and
 `MaxTokensField := ''` gives `max_tokens` back.
+`TLlmProviderConfig.MaxRequestBytes` refuses a larger request body before connecting: an
+endpoint that rejects a body without reading it closes the connection, and the client
+may then see the broken connection instead of the status. An automatic key does not
+protect a repetition by the caller: after an error with `PossiblySent`, a second call
+has a new key.
 
 - **Native** (`mormot.ai.llm.native`, `TNativeLlmClient`): a model from a folder
   (safetensors) or one GGUF file on this machine, run by the native engine - Qwen3,

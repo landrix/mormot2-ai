@@ -96,16 +96,25 @@ type
     // call when the request carries none (TLlmChatRequest.IdempotencyKey)
     // - for an endpoint that requires the header; a call is sent once
     //   (LlmPostOnce), so a key per call never joins two different calls
+    // - no protection for a caller that repeats a call: the repetition has
+    //   a new key; such a caller sets TLlmChatRequest.IdempotencyKey
     // - false by default: nothing changes towards a provider
     AutoIdempotencyKey: boolean;
     /// the request member TLlmChatRequest.MaxTokens goes out as on the Chat
     // Completions wire, '' = max_tokens
     // - OpenAIConfig sets max_completion_tokens: the recorded answer of a
     //   reasoning model refuses max_tokens (chat-reasoning-max-tokens) and
-    //   takes the other name (chat-reasoning); that the other models of the
-    //   provider take it too rests on its documentation, not on a recording
+    //   takes the other name (chat-reasoning); gpt-4.1-mini and gpt-4o-mini
+    //   are recorded taking it (chat-max-completion-classic, -4o-mini), for
+    //   further models it rests on the provider's documentation
     // - the other configurations keep the name they sent before
     MaxTokensField: RawUtf8;
+    /// optional cap on the request body in bytes (0 = unlimited)
+    // - a larger body fails before connecting (lekUnknown, not sent)
+    // - for an endpoint with a body limit of its own: a server that refuses
+    //   a body without reading it closes the connection, and the client may
+    //   then see the broken connection instead of the status
+    MaxRequestBytes: Int64;
   end;
 
   /// what went wrong in a provider request
@@ -312,6 +321,11 @@ function LlmUrl(const aBaseUrl, aEndpoint: RawUtf8): RawUtf8;
 //   not sent; aWhat names the call in its message
 function LlmIdempotencyHeaders(const aHeaders: RawUtf8;
   const aConfig: TLlmProviderConfig; const aRequestKey, aWhat: RawUtf8): RawUtf8;
+
+/// refuse a request body larger than TLlmProviderConfig.MaxRequestBytes
+// - raises ELlmClient (lekUnknown, not sent); to call before connecting
+procedure LlmCheckRequestBytes(const aConfig: TLlmProviderConfig;
+  const aBody, aWhat: RawUtf8);
 
 /// POST aBody on a connected aCall and return the body of its 2xx answer
 // - raises ELlmClient with lekHttpStatus (and the start of the body) for
@@ -1162,6 +1176,16 @@ begin
   result := result + 'Idempotency-Key: ' + key;
 end;
 
+procedure LlmCheckRequestBytes(const aConfig: TLlmProviderConfig;
+  const aBody, aWhat: RawUtf8);
+begin
+  if (aConfig.MaxRequestBytes > 0) and
+     (length(aBody) > aConfig.MaxRequestBytes) then
+    ELlmClient.RaiseKind(lekUnknown, 0, '', true,
+      '%: the request body has % bytes, MaxRequestBytes is %',
+      [aWhat, length(aBody), aConfig.MaxRequestBytes]);
+end;
+
 function LlmCallJson(aCall: TLlmCall; const aPath, aHeaders,
   aBody: RawUtf8): RawUtf8;
 var
@@ -1252,6 +1276,7 @@ begin
   headers := LlmIdempotencyHeaders(
     'Accept: application/json'#13#10'Accept-Encoding: identity', fConfig,
     aRequest.IdempotencyKey, 'ChatComplete');
+  LlmCheckRequestBytes(fConfig, body, 'ChatComplete');
   call := NewCall('/chat/completions', aRequest.Cancel, false, 'ChatComplete',
     path);
   try
@@ -1269,6 +1294,7 @@ var
   path, body: RawUtf8;
 begin
   body := OpenAIEmbeddingsRequestJson(aModel, aInput);
+  LlmCheckRequestBytes(fConfig, body, 'Embeddings');
   call := NewCall('/embeddings', nil, false, 'Embeddings', path);
   try
     body := LlmCallJson(call, path,
@@ -1292,6 +1318,7 @@ begin
   headers := LlmIdempotencyHeaders(
     'Accept: text/event-stream'#13#10'Accept-Encoding: identity', fConfig,
     aRequest.IdempotencyKey, 'ChatStream');
+  LlmCheckRequestBytes(fConfig, body, 'ChatStream');
   call := NewCall('/chat/completions', aRequest.Cancel, true, 'ChatStream',
     path);
   try

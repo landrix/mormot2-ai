@@ -723,6 +723,7 @@ begin
   // before connecting: a refused key leaves no socket open
   headers := LlmIdempotencyHeaders(RESPONSES_JSON_HEADERS, fConfig,
     aIdempotencyKey, 'CreateRaw');
+  LlmCheckRequestBytes(fConfig, aBody, 'CreateRaw');
   call := NewCall(aCancel, false, 'CreateRaw', path);
   try
     result := LlmCallJson(call, path, headers, aBody);
@@ -741,6 +742,7 @@ var
 begin
   headers := LlmIdempotencyHeaders(RESPONSES_SSE_HEADERS, fConfig,
     aIdempotencyKey, 'StreamRaw');
+  LlmCheckRequestBytes(fConfig, aBody, 'StreamRaw');
   call := NewCall(aCancel, true, 'StreamRaw', path);
   try
     // the decoder runs without a delta callback: it only watches for the
@@ -762,6 +764,7 @@ begin
   body := ResponsesRequestJson(aRequest, {stream=}false);
   headers := LlmIdempotencyHeaders(RESPONSES_JSON_HEADERS, fConfig,
     aRequest.IdempotencyKey, 'ChatComplete');
+  LlmCheckRequestBytes(fConfig, body, 'ChatComplete');
   call := NewCall(aRequest.Cancel, false, 'ChatComplete', path);
   try
     body := LlmCallJson(call, path, headers, body);
@@ -780,6 +783,7 @@ begin
   body := ResponsesRequestJson(aRequest, {stream=}true);
   headers := LlmIdempotencyHeaders(RESPONSES_SSE_HEADERS, fConfig,
     aRequest.IdempotencyKey, 'ChatStream');
+  LlmCheckRequestBytes(fConfig, body, 'ChatStream');
   call := NewCall(aRequest.Cancel, true, 'ChatStream', path);
   try
     LlmCallSse(call, path, headers, body,

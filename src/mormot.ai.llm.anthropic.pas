@@ -51,10 +51,6 @@ const
   /// Anthropic API version pinned in the `anthropic-version` header
   ANTHROPIC_VERSION = '2023-06-01';
 
-  /// the API version from which this client leaves temperature out
-  // - the recording msg-temperature-v2026 shows the 400 under this version;
-  //   whether an earlier date refuses it too is not recorded
-  ANTHROPIC_VERSION_NO_SAMPLING = '2026-10-21';
   /// `max_tokens` is required by the Messages API; used when the request omits it
   ANTHROPIC_DEFAULT_MAX_TOKENS = 4096;
 
@@ -73,18 +69,11 @@ function AnthropicConfig(const aApiKey: RawUtf8;
 //   ProviderRaw as its content, byte for byte (thinking with its signature,
 //   server tool blocks), when it is one strict JSON array
 // - Extra cannot replace `messages`
-// - aApiVersion is the anthropic-version the request goes out with, '' =
-//   ANTHROPIC_VERSION: from ANTHROPIC_VERSION_NO_SAMPLING on, temperature is
-//   left out, set by the request or by Extra (AnthropicVersionTakesTemperature)
+// - temperature goes out as the request or Extra sets it, whatever the API
+//   version: the server decides (msg-temperature-v2026 records the 400 under
+//   2026-10-21)
 function AnthropicChatRequestJson(const aRequest: TLlmChatRequest;
-  aStream: boolean; const aApiVersion: RawUtf8 = ''): RawUtf8;
-
-/// false when this client leaves temperature out for the API version
-// - a decision of the client: msg-temperature-v2026 shows the 400 under
-//   ANTHROPIC_VERSION_NO_SAMPLING; a later date is taken to refuse it too, an
-//   earlier one and anything that is no date keeps the field; '' is
-//   ANTHROPIC_VERSION
-function AnthropicVersionTakesTemperature(const aApiVersion: RawUtf8): boolean;
+  aStream: boolean): RawUtf8;
 
 /// parse a (non-streamed) Anthropic Messages response into the neutral record
 // - concatenates text blocks; maps tool_use blocks to ToolCalls; maps
@@ -355,20 +344,8 @@ begin
   result := true;
 end;
 
-function AnthropicVersionTakesTemperature(const aApiVersion: RawUtf8): boolean;
-var
-  version: RawUtf8;
-begin
-  version := TrimU(aApiVersion);
-  if version = '' then
-    version := ANTHROPIC_VERSION;
-  // dates of one length compare as text; anything else is no known version
-  result := (length(version) <> length(ANTHROPIC_VERSION_NO_SAMPLING)) or
-            (version < ANTHROPIC_VERSION_NO_SAMPLING);
-end;
-
 function AnthropicChatRequestJson(const aRequest: TLlmChatRequest;
-  aStream: boolean; const aApiVersion: RawUtf8): RawUtf8;
+  aStream: boolean): RawUtf8;
 var
   body, messages, tools, tool, content, outputCfg: variant;
   system, marker, list: RawUtf8;
@@ -472,9 +449,6 @@ begin
     // nor are the messages: they carry the raw turns
     _Safe(body)^.AddOrUpdateValue('messages', marker);
   end;
-  // after Extra: a temperature from there is refused by the version as well
-  if not AnthropicVersionTakesTemperature(aApiVersion) then
-    _Safe(body)^.Delete('temperature');
   list := '[';
   for i := 0 to _Safe(messages)^.Count - 1 do
   begin
@@ -839,10 +813,11 @@ var
   call: TLlmCall;
   path, body, head: RawUtf8;
 begin
-  body := AnthropicChatRequestJson(aRequest, {stream=}false, fConfig.ApiVersion);
+  body := AnthropicChatRequestJson(aRequest, {stream=}false);
   // before connecting: a refused key leaves no socket open
   head := LlmIdempotencyHeaders(Headers({stream=}false), fConfig,
     aRequest.IdempotencyKey, 'ChatComplete');
+  LlmCheckRequestBytes(fConfig, body, 'ChatComplete');
   call := NewCall(aRequest.Cancel, false, 'ChatComplete', path);
   try
     body := LlmCallJson(call, path, head, body);
@@ -858,9 +833,10 @@ var
   call: TLlmCall;
   path, body, head: RawUtf8;
 begin
-  body := AnthropicChatRequestJson(aRequest, {stream=}true, fConfig.ApiVersion);
+  body := AnthropicChatRequestJson(aRequest, {stream=}true);
   head := LlmIdempotencyHeaders(Headers({stream=}true), fConfig,
     aRequest.IdempotencyKey, 'ChatStream');
+  LlmCheckRequestBytes(fConfig, body, 'ChatStream');
   call := NewCall(aRequest.Cancel, true, 'ChatStream', path);
   try
     LlmCallSse(call, path, head, body,
