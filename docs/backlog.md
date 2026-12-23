@@ -594,15 +594,21 @@ ohne jede Änderung am Stand `2959e63` auf, also nicht durch Gateway-Schnitt 2.
   (ein `THttpAsyncServer`, ein `TCrtSocket`-Client) zeigt dasselbe: vor dem Commit `-1` nach
   11 ms, danach `0` bis zum Ende der 5 s. Ein Chunk, der nach diesen 5 s geschrieben wird,
   kommt in diesem Programm mit `acrClosed` zurück. Auch unter Delphi 7 schlägt der Test fehl.
-  Die Ursache im Commit ist nicht gefunden.
+  **Ursache (2026-12-23):** Seit dem Commit pausiert der Server bei `HTTP_ASYNCRESPONSE` das
+  Lesen am Socket; während eines Streams meldet das Betriebssystem das Schließen des Clients
+  deshalb nicht mehr, erst ein Schreibversuch findet es.
 - **Warum wichtig:** Der Gateway muss merken, dass ein Client weg ist, während das
   Upstream-LLM noch schweigt (Reasoning), sonst läuft der teure Upstream-Aufruf weiter.
 - **Gemeldet:** https://github.com/synopse/mORMot2/issues/985 (2026-12-23, mit Programm und
   beiden Ausgaben).
-- **Nächster Schritt:** auf die Antwort im Issue warten; nach einem Fix den Synopse2-Pin
-  nachziehen und die Klasse `TTestAsyncStream` auf FPC, Delphi 13 und Delphi 7 laufen lassen.
-  Bis dahin bleibt der Test rot und wird nicht angepasst. Gateway-Schnitt 4 (Streaming) braucht
-  diese Meldung.
+- **Fix eingereicht:** https://github.com/synopse/mORMot2/pull/988 (2026-12-23): ein
+  Lesevorgang wird nach dem Antwortkopf wieder scharf gestellt, mit Test in `mormot2tests`
+  (`HttpAsyncChunkedSilent`). Mit dem Fix am Upstream-Stand `9c72a6872` läuft
+  `TTestAsyncStream` grün (FPC 3.2.4 Linux 332/332; die LLM-Testreihe unter Delphi 7
+  2 811/2 811).
+- **Nächster Schritt:** Review des PR abwarten; nach dem Merge den Synopse2-Pin nachziehen und
+  die Klasse `TTestAsyncStream` auf FPC, Delphi 13 und Delphi 7 laufen lassen. Bis dahin bleibt
+  der Test rot und wird nicht angepasst. Gateway-Schnitt 4 (Streaming) braucht diese Meldung.
 
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
