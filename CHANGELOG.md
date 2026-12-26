@@ -547,6 +547,14 @@ the full reports of the inference engine are in
 
 ### Fixed
 
+- **A client that closes silently is reported again** (B35, fixed in mORMot2):
+  `TTestAsyncStream.SilentClientDisconnectIsReported` failed since the mORMot2 commit
+  `3c648f2a3`, which pauses the reads of a connection during `HTTP_ASYNCRESPONSE`, so that
+  only a write found the closed client. Reported as synopse/mORMot2#985, fixed with
+  synopse/mORMot2#988 (merged 2026-12-25). Against mORMot2 `f37bd386e` (2.4.18976) the class
+  passes with 332 of 332 assertions on FPC 3.2.4 (Linux aarch64), Delphi 13 (Win64) and
+  Delphi 7 (Win32).
+
 - **Half floats of `addnorm` (`-DXHALF`) match `tohalf.comp` on the RX 9060 XT** (B31; PR #7
   by flydev): one value of 4096 in check #15 of `HalfWritingKernelsMatchPlain`, a float
   exactly halfway between two half floats, came out as the other neighbour. Each half float
