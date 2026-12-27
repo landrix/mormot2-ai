@@ -553,6 +553,8 @@ the socket's timeout. A request is stopped through `TLlmChatRequest.Cancel`
 (`NewLlmCancel`), from any thread or from inside the stream callback: a TLS handshake or a
 blocking read is woken at once and no further event is delivered; during the TCP connect
 itself a cancel takes effect when the connect ends, at the latest after its limit.
+Known exception: when a direct TCP connect is cancelled, succeeds all the same and the TLS
+handshake after it stalls, that handshake is not woken.
 Every failure raises `ELlmClient` with a `Kind` (`lekConnect`, `lekTimeoutFirstByte`,
 `lekTimeoutIdle`, `lekTimeoutTotal`, `lekCancelled`, `lekTransport`, `lekHttpStatus` with
 `HttpStatus` and the start of the `Body`, `lekProvider`, `lekProtocol`) and
@@ -563,6 +565,35 @@ wait, and `TotalTimeoutMs` bounds the whole answer. The
 native client checks the token and `TotalTimeoutMs` before each new token; computing the
 prompt is not interrupted. `Embeddings` takes no token. Tests: `tests/test.llm.call.pas`,
 built on the oracles of `tests/test.llm.transport.pas`.
+
+**HTTP proxy:** `TLlmProviderConfig.Proxy` names one proxy for the three wire clients,
+`Embeddings` and `LlmGet`: `http://proxy.example:8080`, or with a Basic login
+`http://user:password@proxy.example:8080` (percent-encode any of `@ : / ? # %` in either
+part). Empty, the default, is a direct connection: no system or environment setting is
+looked at, so a caller that wants the proxy of the system finds it out and sets the field.
+An `https` endpoint is reached through a `CONNECT` tunnel - TLS runs to the provider and
+checks its certificate; a plain `http` request goes to the proxy, which reads all of it, key
+included. **The proxy login is never encrypted on its way to the proxy** (Basic over plain
+`http`), also for an `https` endpoint: whoever can read the network between the program and
+the proxy can read it. `ConnectTimeoutMs`, `TotalTimeoutMs` and a cancel cover the
+proxy handshake too. A proxy that cannot be reached, asks for another login or refuses the
+tunnel is `lekConnect` with `PossiblySent = false`; the message names host and port of the
+proxy, never the login, and not the status either: mORMot does not report it, so 407 and 502
+read the same (towards a plain `http` endpoint a 407 is `lekHttpStatus`). A list of proxies,
+a path or another scheme, an `https://` proxy included, is refused before connecting and not
+quoted in the message. Basic is the only login.
+Tests, with the oracles on mORMot's tunnel first: `tests/test.llm.proxy.pas`. That the name
+in the certificate is checked through the tunnel is tested with OpenSSL only; on Windows
+(SChannel, Win32) a manual run on 2026-12-27 showed it, with `tests/manual.llm.proxy.lpr`: a
+local proxy leads every host to `github.com:443`; `https://github.com/` answered, the same
+server as `https://wrong-name.example/` was refused at the TLS handshake (0x80090322). That
+program goes to the internet and is part of no suite; its head says how to build it.
+
+**A GET beside the calls:** `LlmGet(config, '/balance')` asks an endpoint for a small JSON
+answer on the way the calls take - bearer (`lasBearer`), proxy, time limits, cancel,
+`MaxResponseBytes`, `ELlmClient` with `HttpStatus` and `Body` - and returns the body. It
+never sends an `Idempotency-Key`; the first byte is waited for up to 120 s unless
+`FirstByteTimeoutMs` or `TimeoutMs` says otherwise.
 
 **Usage per part:** `TLlmChatResponse.UsageDetail` and `TLlmStreamDelta.UsageDetail`
 split the usage of a call into disjoint parts (`mormot.ai.llm.usage`): input not read from
@@ -734,7 +765,8 @@ mormot2-ai/
       tensor, memory, loader.{gguf,safetensors}, tokenizer[.ugm|.bpe], model.xlmr,
       decoder, model.qwen3[.vulkan|.cuda], chat, sampler, pipeline.embed,
       backend[.cpu|.vulkan|.cuda], kernels (NEON, AVX2), threads, vulkan, cuda
-  tests/    mcp.tests · llm.tests · infer.tests (mORMot TSynTests), data/ (reference data)
+  tests/    mcp.tests · llm.tests · infer.tests (mORMot TSynTests), data/ (reference data),
+            manual.llm.proxy (by hand, goes to the internet)
   demos/    stdio · http · jsonrpc · streamable · llm/* (llm-quickstart: a local model in
             a few lines) · rag/* · infer/{embed,llm}-bench · telemetry/telemetry-probe
   tools/    infer-ref (Python reference for the engine), vk and cuda (shader and kernel

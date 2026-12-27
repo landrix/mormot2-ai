@@ -122,7 +122,29 @@ the full reports of the inference engine are in
   (`LlmEllipsize`), as the stream path already did. `LlmPostOnce` is no longer called by
   the clients directly; `TLlmCall` wraps it.
 
+### Fixed
+
+- **A cancel just before the connection is no longer lost**: a call cancelled after its
+  start, but before its socket existed, fails without connecting, and the watchdog repeats
+  an abort the socket did not keep. Before, the cancel took effect only when the connect
+  had ended by itself. Test: `EarlyCancelIsNotLost` in `tests/test.llm.proxy.pas`.
+
 ### Added
+
+- **`TLlmProviderConfig.Proxy`** (gateway slice 5c): one HTTP proxy for every call of the
+  three wire clients, `Embeddings` and `LlmGet`, with an optional Basic login; an `https`
+  endpoint is reached through a `CONNECT` tunnel. Empty, the default, connects directly as
+  before. Time limits and cancel cover the proxy handshake. A proxy that cannot be reached or
+  refuses the `CONNECT` is `lekConnect`, not sent, and the message names the proxy without
+  the login; for a plain `http` endpoint there is no `CONNECT`, and a refusal such as 407 is
+  an answer, `lekHttpStatus`. The login goes to the proxy unencrypted, also for an `https`
+  endpoint. An unusable setting, an `https://` proxy included, fails before connecting
+  (`LlmParseProxy`). Tests, with oracles on mORMot's tunnel
+  against a small proxy on 127.0.0.1: `tests/test.llm.proxy.pas`.
+
+- **`LlmGet`** (gateway slice 5c): a small GET on the way the calls take, e.g. for the
+  balance of a gateway, with bearer, proxy, time limits, cancel, `MaxResponseBytes` and
+  `ELlmClient` errors, without an `Idempotency-Key`.
 
 - **`TLlmProviderConfig.MaxRequestBytes`**: a request body over this size fails before
   the client connects (`lekUnknown`, not sent), in every call of the three wire clients,

@@ -656,8 +656,10 @@ var
           openai.Embeddings('m', inputs);
         3:
           anthropic.ChatComplete(req);
+        4:
+          anthropic.ChatStream(req, nil);
       else
-        anthropic.ChatStream(req, nil);
+        LlmGet(config, '/balance');
       end;
     except
       on ELlmClient do
@@ -721,6 +723,7 @@ begin
     Expect('embeddings', 2);
     Expect('anthropic', 3);
     Expect('anthropic stream', 4);
+    Expect('get', 5);
   finally
     server.Free; // waits for the handlers still sleeping
     provider.Free;

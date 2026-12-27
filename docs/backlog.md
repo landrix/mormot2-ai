@@ -1216,6 +1216,26 @@ Scan).
   (`ggml_vec_dot_q4_0_q8_0`, MIT; NEON: Nibbles maskieren, −8, SDOT; AVX2: `maddubs` mit
   Vorzeichentrick), ARM-Repacking (block_q4_0 verschränkt) oder ein AVX2-`InferQ4Unpack`
   (höchstens etwa 1 ms je Token) - nur, wenn größere Modelle es verlangen.
+- **Status einer Proxy-Ablehnung (aus Gateway-Schnitt 5c, 2026-12-27):** Verweigert der Proxy
+  den Tunnel, steht der HTTP-Status nicht im Fehler von mORMot (`OracleRefusals` in
+  `tests/test.llm.proxy.pas`); 407 (Anmeldung fehlt) und 502 sehen für den Aufrufer gleich aus.
+  Abhilfe wäre ein kleiner Beitrag zu mORMot, der die Statuszeile in die Meldung nimmt. Erst
+  angehen, wenn Anwender die beiden Fälle auseinanderhalten müssen. Ebenso offen: Anmeldung am
+  Proxy mit dem Windows-Konto (NTLM, Kerberos), heute geht nur Basic.
+- **Abbruch im Kopf der CONNECT-Antwort (Review der Proxy-Ergänzung, 2026-12-27):** Endet die
+  Verbindung nach der Statuszeile 200, aber vor der Leerzeile (Abbruch oder Proxy weg), hält
+  mORMot den Tunnel für offen (`OracleTimeouts` in `tests/test.llm.proxy.pas`) und beginnt nach
+  dem Quelltext noch den TLS-Handshake, schickt also das ClientHello auf eine beendete
+  Verbindung. `TLlmCall` meldet trotzdem den richtigen Fehler, gesendet ist nichts vom Aufruf.
+  Unter Windows schließt der Abbruch das Socket-Handle; das System kann dieselbe Nummer sofort
+  einem anderen Socket des Prozesses geben, und der TLS-Handshake über SChannel schriebe dann in
+  dessen Verbindung. Das ist nur aus dem Quelltext gelesen, nicht nachgestellt.
+  Nächster Schritt: möglicher Beitrag zu mORMot (`DoOpenTunnel` verlangt die Leerzeile).
+- **Sperrprüfung des Zertifikats hinter einem Pflicht-Proxy (dito, 2026-12-27):** Offen ist, ob
+  und wie lange Windows (SChannel) beim Prüfen auf gesperrte Zertifikate selbst ins Netz will,
+  wenn der Rechner keinen Direktzugang hat; ob der Proxy aus `TLlmProviderConfig.Proxy` dafür
+  gilt, ist ebenso ungeprüft. Vor dem ersten Kunden mit Pflicht-Proxy in einem solchen Netz messen (Dauer des
+  Verbindungsaufbaus, Fehlerbild).
 - Weitere Ideen ohne Termin: [ideas.md](ideas.md).
 
 ---

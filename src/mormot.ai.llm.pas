@@ -13,7 +13,9 @@ unit mormot.ai.llm;
     - TLlmProviderConfig and the ILlmClient contract
     - OpenAI-wire request building and response parsing (free functions)
     - TLlmCall: one provider request with a time limit per phase, a total
-      time limit and cancellation (ILlmCancel), errors sorted by kind
+      time limit and cancellation (ILlmCancel), errors sorted by kind, direct
+      or through an HTTP proxy
+    - LlmGet: a small GET on the same way, e.g. for the balance of a gateway
     - TLlmClient: blocking ChatComplete and streaming ChatStream over
       THttpClientSocket (the SSE body is parsed live by TLlmSseStream)
 
@@ -115,11 +117,31 @@ type
     //   a body without reading it closes the connection, and the client may
     //   then see the broken connection instead of the status
     MaxRequestBytes: Int64;
+    /// the HTTP proxy to connect through, '' = connect directly
+    // - 'http://proxy.example:8080' or 'proxy.example:8080', with a login
+    //   (Basic) 'http://user:password@proxy.example:8080' - in both parts any
+    //   of @ : / ? # % is percent-encoded, e.g. p%40ss for p@ss; the port is
+    //   80 when none is given
+    // - one proxy, not a list; anything else (a list, a path, another scheme,
+    //   an https:// proxy) fails before connecting (lekUnknown, not sent)
+    // - an https BaseUrl goes through a CONNECT tunnel: the proxy sees host and
+    //   port, TLS runs to the provider and checks its certificate; a plain
+    //   http BaseUrl is sent to the proxy, which reads all of it
+    // - the login itself always goes to the proxy unencrypted (Basic over
+    //   plain http), also with an https BaseUrl: who can read the network
+    //   between this machine and the proxy can read it
+    // - ConnectTimeoutMs, TotalTimeoutMs and Cancel cover the proxy handshake
+    // - no system or environment setting is looked at, and no host is left
+    //   out: a caller that wants that decides before setting this field
+    // - no error message carries the login; the field itself does, so treat it
+    //   like ApiKey
+    Proxy: RawUtf8;
   end;
 
   /// what went wrong in a provider request
   // - lekUnknown: not sorted (e.g. a request the client refused to build)
-  // - lekConnect: no connection (DNS, refused, TLS handshake, its time limit)
+  // - lekConnect: no connection (DNS, refused, TLS handshake, its time limit),
+  //   or the proxy could not be reached or refused the tunnel
   // - lekTimeoutFirstByte / lekTimeoutIdle / lekTimeoutTotal: the time limit
   //   of TLlmProviderConfig with that name passed
   // - lekCancelled: TLlmChatRequest.Cancel was cancelled
@@ -206,6 +228,13 @@ function OpenAIEmbeddingsRequestJson(const aModel: RawUtf8;
 //   batch response is mapped back to input order rather than array position
 function ParseOpenAIEmbeddings(const aJson: RawUtf8): TLlmEmbeddingDynArray;
 
+/// parse a TLlmProviderConfig.Proxy into server, port, scheme and login
+// - false for anything but one http proxy: a list, a path, another scheme
+//   (https too), a port that is no number - aUri is cleared then
+// - user and password are percent-decoded; Address is always '', so that
+//   aUri.URI never holds a part of a badly written login
+function LlmParseProxy(const aProxy: RawUtf8; out aUri: TUri): boolean;
+
 /// POST aBody (JSON) on aSock to a provider, sent at most once
 // - THttpClientSocket.Request retries once by itself, on a new connection,
 //   when no answer comes (no headers within the timeout, connection closed
@@ -253,6 +282,8 @@ type
     fIdleMs: integer;
     fTotalMs: integer;
     fMaxBytes: Int64;
+    fProxy: RawUtf8;
+    fVia: RawUtf8; // ' through the proxy host:port' for the connect errors
     fArmedKind: TLlmErrorKind; // the time limit the socket waits with
     fArmedMs: integer;
     fArmedAt: Int64;
@@ -260,6 +291,9 @@ type
     function Limited(aMs: integer; var aKind: TLlmErrorKind): integer;
     procedure Arm(aMs: integer; aKind: TLlmErrorKind);
     procedure RaiseTripped(aKind: TLlmErrorKind; aNotSent: boolean);
+    // send one request, at most once, and receive the answer into aOut
+    function Exchange(const aMethod, aPath, aHeaders, aBody: RawUtf8;
+      aOut: TStream): integer;
     procedure Watch;
     // the watchdog: trip what passed aNow, return the next deadline (0: none)
     function CheckDeadlines(aNow: Int64): Int64;
@@ -271,9 +305,10 @@ type
       const aCancel: ILlmCancel; aStream: boolean; const aWhat: RawUtf8);
     /// unsubscribe, leave the watchdog, close the socket
     destructor Destroy; override;
-    /// connect to aUrl; returns the request path
+    /// connect to aUrl, through the configured proxy if any; returns the
+    // request path
     // - raises lekConnect, or the kind of a cancel or total time limit, all
-    //   flagged as not sent
+    //   flagged as not sent; lekUnknown for an unusable proxy setting
     procedure Connect(const aUrl: RawUtf8; out aPath: RawUtf8);
     /// POST aBody once (LlmPostOnce) and receive the answer into aOut
     // - returns the HTTP status of an answer, 2xx or not; raises ELlmClient
@@ -332,6 +367,18 @@ procedure LlmCheckRequestBytes(const aConfig: TLlmProviderConfig;
 //   any other status, and as TLlmCall.Post for the rest
 function LlmCallJson(aCall: TLlmCall; const aPath, aHeaders,
   aBody: RawUtf8): RawUtf8;
+
+/// GET aConfig.BaseUrl + aEndpoint and return the body of its 2xx answer
+// - for a small query next to the calls of a client, e.g. '/balance' of a
+//   gateway: the same way as they take - connection, proxy, time limits,
+//   cancel, MaxResponseBytes, ELlmClient with HttpStatus and Body
+// - Authorization: Bearer with AuthScheme = lasBearer, no key otherwise (also
+//   not the x-api-key of the Anthropic wire)
+// - never an Idempotency-Key, whatever AutoIdempotencyKey says; sent once
+// - the first byte is waited for as for a stream: FirstByteTimeoutMs, else
+//   TimeoutMs, else 120 seconds
+function LlmGet(const aConfig: TLlmProviderConfig; const aEndpoint: RawUtf8;
+  const aCancel: ILlmCancel = nil): RawUtf8;
 
 /// POST aBody on a connected aCall and decode its SSE answer with aSse
 // - aSse is owned (and freed) from the call on; its events go out as they
@@ -651,6 +698,46 @@ begin
     {AsRetry=}true, nil, aOut);
 end;
 
+function LlmParseProxy(const aProxy: RawUtf8; out aUri: TUri): boolean;
+var
+  i, port: PtrInt;
+
+  function Decoded(const aText: RawUtf8): RawUtf8;
+  begin
+    // a + stands for itself in a login, UrlDecode would make it a space
+    result := UrlDecode(StringReplaceAll(aText, '+', '%2B'));
+  end;
+
+begin
+  // a path is refused, not ignored: it is where the rest of a password with an
+  // unescaped / ? or # ends up
+  result := aUri.From(aProxy) and
+            (aUri.UriScheme = usHttp) and
+            (aUri.Layer = nlTcp) and
+            (aUri.Address = '');
+  if result then
+  begin
+    for i := 1 to length(aUri.Server) do
+      if aUri.Server[i] in [#0..' ', ';', ',', '=', '<', '>', '"', '%', '\'] then
+        result := false; // e.g. 'http=a:80;https=b:80' or 'a;b'
+    for i := 1 to length(aUri.Port) do
+      if not (aUri.Port[i] in ['0'..'9']) then
+        result := false; // e.g. 'a:80;b:80'
+    port := GetInteger(pointer(aUri.Port));
+    if (length(aUri.Port) > 5) or
+       (port < 1) or
+       (port > 65535) then
+      result := false;
+  end;
+  if result then
+  begin
+    aUri.User := Decoded(aUri.User);
+    aUri.Password := Decoded(aUri.Password);
+  end
+  else
+    aUri.Clear;
+end;
+
 { ************ ELlmClient }
 
 class procedure ELlmClient.RaiseKind(aKind: TLlmErrorKind; aHttpStatus: integer;
@@ -799,6 +886,8 @@ const
   LLM_DEFAULT_FIRST_BYTE_STREAM_MS = 120000;
   LLM_DEFAULT_FIRST_BYTE_MS = 600000;
   LLM_DEFAULT_IDLE_MS = 120000;
+  /// how often the watchdog aborts a connect that was stopped but goes on
+  LLM_ABORT_AGAIN_MS = 50;
 
   LLM_TRIPPED: array[TLlmErrorKind] of RawUtf8 = (
     'stopped',
@@ -840,6 +929,7 @@ begin
     LLM_DEFAULT_IDLE_MS);
   fTotalMs := aConfig.TotalTimeoutMs;
   fMaxBytes := aConfig.MaxResponseBytes;
+  fProxy := TrimU(aConfig.Proxy);
   fStart := GetTickCount64;
   if fTotalMs > 0 then
     fDeadline := fStart + fTotalMs;
@@ -880,6 +970,15 @@ begin
         Trip(lekTimeoutTotal)
       else if (result = 0) or (fDeadline < result) then
         result := fDeadline;
+    if (fConnectUntil <> 0) and
+       (fTripped <> lekUnknown) then
+    begin
+      // stopped, but Connect did not return yet: the Abort of Trip may have
+      // come before OpenBind reset the flags of the socket and be lost, so
+      // repeat it (nothing happens when the socket still knows of it)
+      fSock.Abort;
+      result := aNow + LLM_ABORT_AGAIN_MS;
+    end;
   finally
     fLock.UnLock;
   end;
@@ -921,6 +1020,8 @@ begin
     // and a TLS handshake that follows is not woken)
     if fSock <> nil then
       fSock.Abort;
+    if fConnectUntil <> 0 then
+      LlmWatchdog.fWake.SetEvent; // it looks whether the Abort was lost
   finally
     fLock.UnLock;
   end;
@@ -956,7 +1057,8 @@ begin
   end;
   if aKind = lekConnect then // only tripped by its time limit
     ELlmClient.RaiseKind(aKind, 0, '', aNotSent,
-      '%: % within the time limit of % ms', [fWhat, LLM_TRIPPED[aKind], ms])
+      '%: %% within the time limit of % ms',
+      [fWhat, LLM_TRIPPED[aKind], fVia, ms])
   else if ms > 0 then // only the time limits name their milliseconds
     ELlmClient.RaiseKind(aKind, 0, '', aNotSent, '%: ' + LLM_TRIPPED[aKind],
       [fWhat, ms])
@@ -1003,18 +1105,34 @@ end;
 procedure TLlmCall.Connect(const aUrl: RawUtf8; out aPath: RawUtf8);
 var
   s: THttpClientSocket;
+  proxy: TUri;
   kind: TLlmErrorKind;
   ms: integer;
 begin
+  proxy.Clear;
+  if fProxy <> '' then
+  begin
+    // the setting is not quoted: it may hold a password
+    if not LlmParseProxy(fProxy, proxy) then
+      ELlmClient.RaiseKind(lekUnknown, 0, '', {notsent=}true,
+        '%: Proxy must be one http://[user:password@]host:port', [fWhat]);
+    fVia := FormatUtf8(' through the proxy %:%', [proxy.Server, proxy.Port]);
+  end;
   kind := lekConnect;
   ms := Limited(fConnectMs, kind);
   s := THttpClientSocket.Create(ms);
+  s.Tunnel := proxy; // void: a direct connection
+  Watch; // before fConnectUntil is set: Trip then wakes the watchdog
   fLock.Lock;
   fSock := s; // from now on Trip can abort it
   fConnectKind := kind;
-  fConnectUntil := GetTickCount64 + ms;
+  kind := fTripped; // stopped since Create, with no socket to abort
+  if kind = lekUnknown then
+    fConnectUntil := GetTickCount64 + ms;
   fLock.UnLock;
-  Watch; // the handshake does not keep to the socket's timeout
+  if kind <> lekUnknown then
+    RaiseTripped(kind, {notsent=}true);
+  Watch; // neither the TLS nor the proxy handshake keep to the socket's timeout
   try
     try
       s.ConnectUri(aUrl, @aPath);
@@ -1033,8 +1151,8 @@ begin
       if (fConnectKind = lekTimeoutTotal) and
          (GetTickCount64 >= fDeadline - (Int64(ms) div 10)) then
         RaiseTripped(lekTimeoutTotal, {notsent=}true);
-      ELlmClient.RaiseKind(lekConnect, 0, '', {notsent=}true, '%: % - % %',
-        [fWhat, LLM_TRIPPED[lekConnect], E.ClassType, E.Message]);
+      ELlmClient.RaiseKind(lekConnect, 0, '', {notsent=}true, '%: %% - % %',
+        [fWhat, LLM_TRIPPED[lekConnect], fVia, E.ClassType, E.Message]);
     end;
   end;
   // an Abort before the socket existed only set a flag: nothing was sent
@@ -1044,6 +1162,12 @@ begin
 end;
 
 function TLlmCall.Post(const aPath, aHeaders, aBody: RawUtf8;
+  aOut: TStream): integer;
+begin
+  result := Exchange('POST', aPath, aHeaders, aBody, aOut);
+end;
+
+function TLlmCall.Exchange(const aMethod, aPath, aHeaders, aBody: RawUtf8;
   aOut: TStream): integer;
 var
   kind: TLlmErrorKind;
@@ -1055,7 +1179,12 @@ begin
     RaiseTripped(kind, {notsent=}true);
   Arm(fFirstByteMs, lekTimeoutFirstByte);
   try
-    result := LlmPostOnce(fSock, aPath, aHeaders, aBody, aOut);
+    if aMethod = 'POST' then
+      result := LlmPostOnce(fSock, aPath, aHeaders, aBody, aOut)
+    else
+      // once as well, for the same reason: no silent second request
+      result := fSock.Request(aPath, aMethod, 0, aHeaders, '', '',
+        {AsRetry=}true, nil, aOut);
   except
     on E: Exception do
     begin
@@ -1186,7 +1315,8 @@ begin
       [aWhat, length(aBody), aConfig.MaxRequestBytes]);
 end;
 
-function LlmCallJson(aCall: TLlmCall; const aPath, aHeaders,
+// the whole body of the 2xx answer to one request
+function CallBody(aCall: TLlmCall; const aMethod, aPath, aHeaders,
   aBody: RawUtf8): RawUtf8;
 var
   sink: TLlmCallStream;
@@ -1194,7 +1324,7 @@ var
 begin
   sink := TLlmCallStream.Create(aCall, TRawByteStringStream.Create);
   try
-    status := aCall.Post(aPath, aHeaders, aBody, sink);
+    status := aCall.Exchange(aMethod, aPath, aHeaders, aBody, sink);
     result := TRawByteStringStream(sink.Dest).DataString;
   finally
     sink.Free;
@@ -1202,6 +1332,30 @@ begin
   if (status < 200) or (status >= 300) then
     ELlmClient.RaiseKind(lekHttpStatus, status, result, false, '%: HTTP % - %',
       [aCall.fWhat, status, LlmEllipsize(result)]);
+end;
+
+function LlmCallJson(aCall: TLlmCall; const aPath, aHeaders,
+  aBody: RawUtf8): RawUtf8;
+begin
+  result := CallBody(aCall, 'POST', aPath, aHeaders, aBody);
+end;
+
+function LlmGet(const aConfig: TLlmProviderConfig; const aEndpoint: RawUtf8;
+  const aCancel: ILlmCancel): RawUtf8;
+var
+  call: TLlmCall;
+  path: RawUtf8;
+begin
+  call := TLlmCall.Create(aConfig, aCancel, {stream=}true, 'LlmGet');
+  try
+    call.Connect(LlmUrl(aConfig.BaseUrl, aEndpoint), path);
+    if (aConfig.AuthScheme = lasBearer) and (aConfig.ApiKey <> '') then
+      call.Socket.AuthBearer := TrimU(aConfig.ApiKey);
+    result := CallBody(call, 'GET', path,
+      'Accept: application/json'#13#10'Accept-Encoding: identity', '');
+  finally
+    call.Free;
+  end;
 end;
 
 procedure LlmCallSse(aCall: TLlmCall; const aPath, aHeaders, aBody: RawUtf8;
