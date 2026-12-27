@@ -1200,26 +1200,6 @@ Nicht aufnehmen: Ollama und LM Studio (vermutlich kaum mehr Erkenntnis als llama
 TensorRT-LLM (Aufwand zu hoch für eine Messlatte), FAISS (Recall läuft schon gegen den exakten
 Scan).
 
-## B37 — Werkzeug-Argumente unterhalb der ersten Ebene prüfen (aufgenommen 2026-12-27, Hinweis von flydev)
-
-Das erzeugte `inputSchema` beschreibt seit 2026-12-27 auch Array-Elemente und verschachtelte
-Records. `TMcpRecordTool` prüft aber weiter nur die erste Ebene (`MissingRequired`,
-`InvalidArguments`): Ein `"tomorrow"` in `lines[0].due` lädt mORMot ohne Fehler als 0, ein
-fehlendes `lines[0].qty` ebenso. Deshalb nennt das Schema dort kein `required`.
-
-Aufgeschoben, weil es Aufrufe ablehnt, die heute durchgehen. **Nächster Schritt:** beide
-Prüfungen rekursiv machen, den Pfad nennen (`lines[1].qty`), `MarkOptional` um Pfade wie
-`lines.comment` erweitern, dann `required` auch in den unteren Ebenen veröffentlichen.
-Vergleich: `mormot2-extensions` PR 13.
-
-## B38 — CORS-Preflight mit gespiegelten Werkzeug-Parametern (aufgenommen 2026-12-27, Codex-Review)
-
-`Access-Control-Allow-Headers` des Streamable-Transports nennt die festen Header, aber nicht die
-`Mcp-Param-*`-Header, die `MirrorToHeader` von einem Client verlangt. Ein Browser-Client kann ein
-solches Werkzeug deshalb auch mit erlaubter Origin nicht aufrufen. Bestand schon vorher;
-aufgeschoben, weil Programme (kein Browser) nicht betroffen sind. **Nächster Schritt:** im Preflight die
-Header-Namen (`Mcp-Param-<Name>`) aller Werkzeuge aus `ToolHeaderParams` ergänzen, Test mit `OPTIONS`.
-
 ## Weitere Punkte nur bei Bedarf
 
 - **GELU (erf) von BGE-M3 (aus Punkt 11):** Das Fast-Backend rechnet die erf-GELU des

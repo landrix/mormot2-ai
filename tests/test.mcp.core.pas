@@ -372,6 +372,8 @@ type
     procedure SchemaFromRecord;
     /// the items of an array and the fields of a nested record are described
     procedure SchemaDescribesNestedTypes;
+    /// what the schema tells about nested values is enforced, naming the path
+    procedure NestedArgumentsAreChecked;
     /// a date is ISO 8601 text, and a text that is none is refused
     procedure DateArgumentsAreIsoText;
     procedure JsonRpcProcessor;
@@ -512,7 +514,8 @@ end;
 constructor TOrderTool.Create(const aName, aDescription: RawUtf8);
 begin
   inherited CreateTyped(TypeInfo(TOrderParams), aName, aDescription);
-  MarkOptional(['Moment', 'Day', 'Lines', 'Main', 'Tags', 'Days', 'Extra']);
+  MarkOptional(['Moment', 'Day', 'Lines', 'Main', 'Tags', 'Days', 'Extra',
+    'Lines.Due']);
 end;
 
 function TOrderTool.ExecuteRecord(const aParams;
@@ -1163,7 +1166,7 @@ const
     'without time zone, e.g. 2026-01-31T14:30:00"}';
   LINE_IN = '{"type":"object","properties":{"name":{"type":"string"},' +
     '"qty":{"type":"integer","minimum":-2147483648,"maximum":2147483647},' +
-    '"due":' + MOMENT + '}}';
+    '"due":' + MOMENT + '},"required":["name","qty"]}';
   LINE_OUT = '{"type":"object","properties":{"name":{"type":"string"},' +
     '"qty":{"type":"integer"},"due":' + MOMENT + '},' +
     '"required":["name","qty","due"]}';
@@ -1175,6 +1178,7 @@ const
   REQ = '},"required":["moment","day","lines","main","tags","days","extra"]}';
 var
   reason, start: RawUtf8;
+  optional: TRawUtf8DynArray;
   schema: variant;
 begin
   EnsureOrderParamsRtti;
@@ -1183,8 +1187,11 @@ begin
     start := start + DAY_ONLY + LINES
   else
     start := start + MOMENT + LINES;
-  // a tool input: no "required" below the first level, as nothing enforces it
-  schema := TMcpSchemaGenerator.GenerateSchema(TypeInfo(TOrderParams), nil, true);
+  // a tool input, with a field that is optional below the first level
+  SetLength(optional, 2);
+  optional[0] := 'lines.due';
+  optional[1] := 'main.due';
+  schema := TMcpSchemaGenerator.GenerateSchema(TypeInfo(TOrderParams), optional, true);
   CheckEqual(VariantSaveJson(schema), start + LINE_IN + '},"main":' + LINE_IN +
     TAIL + '"extra":{}' + REQ, 'tool input');
   Check(McpCheckSchema(schema, 32, 1000, reason), 'accepted for registration');
@@ -1192,6 +1199,79 @@ begin
   schema := TMcpSchemaGenerator.GenerateSchema(TypeInfo(TOrderParams));
   CheckEqual(VariantSaveJson(schema), start + LINE_OUT + '},"main":' + LINE_OUT +
     TAIL + '"extra":{"type":"object"}' + REQ, 'structured output');
+end;
+
+procedure TTestMcpCore.NestedArgumentsAreChecked;
+var
+  server: TMcpServer;
+  tool: TOrderTool;
+  toolRef: IMcpTool;
+  id: integer;
+
+  procedure Verify(const aArgs, aExpected: RawUtf8; aRuns: boolean);
+  var
+    response: RawUtf8;
+  begin
+    inc(id);
+    response := ExecRawArgs(server, id, 'order', aArgs);
+    Check(PosEx(aExpected, response) > 0, Utf8ToString(aArgs));
+    CheckEqual(ord(PosEx('moment=', response) > 0), ord(aRuns), aArgs);
+  end;
+
+  procedure Unknown(const aName: RawUtf8);
+  var
+    raised: boolean;
+  begin
+    raised := false;
+    try
+      tool.MarkOptional([aName]);
+    except
+      on EMcpException do
+        raised := true;
+    end;
+    Check(raised, Utf8ToString(aName));
+  end;
+
+begin
+  EnsureOrderParamsRtti;
+  id := 0;
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    tool := TOrderTool.Create('order', 'Echo the lines');
+    toolRef := tool;
+    server.RegisterTool(toolRef);
+    server.Start;
+    Verify('{"Lines":[{"Name":"nail","Qty":3}]}', 'line=[nail*3 ]', true);
+    Verify('{"lines":[{"name":"nail","QTY":3,"due":null}]}', 'line=[nail*3 ]', true);
+    Verify('{"Lines":[],"Main":null,"Tags":null}', 'lines=0', true);
+    // missing, wrong and not a date: each by its path
+    Verify('{"Lines":[{"Name":"a","Qty":1},{"Name":"b"}]}',
+      'Missing required argument(s): lines[1].qty', false);
+    Verify('{"Main":{"Qty":1,"Due":"2026-12-28"}}',
+      'Missing required argument(s): main.name', false);
+    Verify('{"Main":{"Name":"a","Qty":1}}',
+      'Missing required argument(s): main.due', false); // only lines.due is not
+    Verify('{"Lines":[{"Name":"a","Qty":0.5}]}',
+      'lines[0].qty (expected an integer)', false);
+    Verify('{"Lines":[{"Name":"a","Qty":4294967297}]}',
+      'lines[0].qty (expected an integer in [', false);
+    Verify('{"Lines":[{"Name":"a","Qty":1,"Due":"tomorrow"}]}',
+      'lines[0].due (expected an ISO 8601 date and time)', false);
+    Verify('{"Days":["2026-12-27","tomorrow"]}',
+      'days[1] (expected an ISO 8601 date and time)', false);
+    Verify('{"Tags":["a",5]}', 'tags[1] (expected a string)', false);
+    // the wrong shape
+    Verify('{"Lines":{"Name":"a","Qty":1}}', 'lines (expected an array)', false);
+    Verify('{"Lines":[null]}', 'lines[0] (expected an object)', false);
+    Verify('{"Main":"a"}', 'main (expected an object)', false);
+    // a path is checked when it is declared
+    Unknown('Lines.Nope');
+    Unknown('Lines.Name.x');
+    Unknown('Lines.');
+    Unknown('');
+  finally
+    server.Free;
+  end;
 end;
 
 procedure TTestMcpCore.DateArgumentsAreIsoText;

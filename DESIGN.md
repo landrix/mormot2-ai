@@ -890,7 +890,7 @@ Since round 5b `required` was enforced, but the **types** of the `inputSchema` w
 `RecordLoadJson` converts deliberately tolerantly — `0.5` became 0, `"5"` became 5, and a
 `4294967297` overflowed to 1 in a 32-bit field. The client silently got a different result
 instead of an error from which a model can learn. Now `TMcpToolBase<T>.Execute` checks every
-**sent** argument before loading (`InvalidArguments` → `TMcpSchemaGenerator.ArgumentTypeError`)
+**sent** argument before loading (`InvalidArguments`, today `CheckArguments`, → `TMcpSchemaGenerator.ArgumentTypeError`)
 and rejects deviations as `isError` with field names and the expected type.
 
 The way there was instructive, because three versions failed on mORMot's peculiarities:
@@ -1016,13 +1016,19 @@ were correct:
   that suggested a protection there was not.
 - **Dates**: told in `description`, not in `format`. `date-time` requires a time zone, which
   `TDateTime` has not, and the grammar of the native engine refuses `format`. Texts mORMot
-  loads as 0 are refused by `ArgumentTypeError`, on the first level only (B37) and except
-  the empty string, which stands for no date. A time zone in the text is ignored by the
+  loads as 0 are refused by `ArgumentTypeError`, except the empty string, which stands
+  for no date. A time zone in the text is ignored by the
   loader.
-- **Nested levels have no `required` in a tool input**: `MissingRequired` and
-  `InvalidArguments` look at the first level only, and a schema must not ask for more than
-  the server enforces. In a structured output every nested field is required, since the
-  schema is all that guides the model there.
+- **What the schema describes is what is checked** (B37): `SchemaHasItems` and
+  `SchemaHasFields` decide for the generator and for `TMcpRecordTool.CheckArguments`
+  alike, including the depth limit, so a schema never asks for more than the server
+  enforces. One tolerance goes the other way: `null` for an optional field counts as
+  absent, although the schema lists its type only. `CheckArguments` replaces `MissingRequired` and `InvalidArguments`.
+  `ChatStructured` still demands the first level only from the model's answer.
+- **The preflight repeats the `Mcp-Param-*` headers it is asked for** (B38), instead of
+  listing those of the registered tools: a preflight carries no token, so such a list would
+  tell anybody which parameters exist. Allowing a header grants nothing, the POST is
+  checked as before.
 
 ### Contributions from PR #3 and #4 (flydev, 2026-11-05)
 

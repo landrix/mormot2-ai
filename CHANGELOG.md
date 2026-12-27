@@ -28,9 +28,20 @@ the full reports of the inference engine are in
   `string` described as ISO 8601 (was `number`, although mORMot writes text), an array has
   its `items`, and a nested record its `properties`, down to `MCP_SCHEMA_MAX_DEPTH` levels.
   A `variant` field of a tool input is published with no type, as it takes any value (was
-  `object`). A date argument on the first level that mORMot cannot read, e.g. `"tomorrow"`,
-  is refused by name: it was loaded as 0 with no error. A number and the empty string (no
-  date) are still accepted; dates inside nested records are not checked yet (backlog B37).
+  `object`). A date argument that mORMot cannot read, e.g. `"tomorrow"`, is refused by name: it was
+  loaded as 0 with no error. A number and the empty string (no date) are still accepted.
+
+- **Breaking change: tool arguments are checked below the first level too** (B37): a
+  missing or wrong field of a nested record, or of the records of an array, is refused with
+  its path, e.g. `lines[1].qty (expected an integer)`, where it was loaded as zero before.
+  `null` for a required array or nested record is refused as well, where the schema
+  describes its content (not for an array of `variant`, nor at the depth limit).
+  **To accept calls without such a field:** `MarkOptional(['lines.comment'])`, the path
+  having no index. The nested fields are listed as `required` in the schema accordingly.
+
+- **Browser clients can call tools with mirrored parameters** (B38): the CORS preflight of
+  `TMcpStreamableHttpTransport` allows the `Mcp-Param-*` headers it is asked for. Before, a
+  browser could not call a tool using `MirrorToHeader`, even from a listed origin.
 
 - **FPC 3.2.4 is the only FPC target.** 3.2.4 is released; FPC 3.2.2 is no longer built or
   tested (`scripts/fpc-env.sh`, `CONCEPT.md` §1). Earlier measurements taken with 3.2.2 stay

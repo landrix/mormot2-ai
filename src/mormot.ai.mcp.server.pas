@@ -829,6 +829,27 @@ begin
   result := aStatus;
 end;
 
+// the Mcp-Param-* headers a CORS preflight asks for, as ', name, name'
+// - given back as asked, not compared with the registered tools: a preflight has
+//   no token, so the answer must not tell which parameters exist. Allowing a
+//   header grants nothing: McpValidateRequestHeaders checks it on the POST
+function RequestedParamHeaders(const aInHeaders: RawUtf8): RawUtf8;
+var
+  p: PUtf8Char;
+  list, name: RawUtf8;
+begin
+  result := '';
+  list := McpHeaderValue(aInHeaders, 'ACCESS-CONTROL-REQUEST-HEADERS');
+  p := pointer(list);
+  while p <> nil do
+  begin
+    GetNextItemTrimed(p, ',', name);
+    if IdemPChar(pointer(name), 'MCP-PARAM-') and
+       McpIsHeaderToken(name) then
+      result := result + ', ' + name;
+  end;
+end;
+
 function TMcpStreamableHttpTransport.mcp(Ctxt: THttpServerRequest): cardinal;
 var
   body, contentType, headerError, errorJson: RawUtf8;
@@ -842,9 +863,11 @@ begin
   // --- Origin validation (DNS rebinding protection), then CORS headers ---
   // First of all and for every method: "Servers MUST validate the Origin header
   // on all incoming connections". The standard request headers of this revision
-  // must be allowed, or a browser client cannot send them at all.
+  // must be allowed, or a browser client cannot send them at all - and so must
+  // the headers of the mirrored parameters it asks for.
   if not CheckOrigin(Ctxt, 'Content-Type, Authorization, ' +
-       'MCP-Protocol-Version, Mcp-Method, Mcp-Name') then
+       'MCP-Protocol-Version, Mcp-Method, Mcp-Name' +
+       RequestedParamHeaders(Ctxt.InHeaders)) then
   begin
     result := HTTP_FORBIDDEN;
     exit;

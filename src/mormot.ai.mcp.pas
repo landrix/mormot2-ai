@@ -932,7 +932,9 @@ type
     /// Returns a TDocVariantData with schema structure
     // - aOptional names the properties (case-insensitive) that must NOT be
     //   listed as required: RTTI carries no optional marker, so the tool has
-    //   to say which of its fields a caller may leave out
+    //   to say which of its fields a caller may leave out. A field of a nested
+    //   record, or of the records of an array, is named by its path, e.g.
+    //   'lines.comment'
     // - aToolInput: the schema is a TOOL's inputSchema, which TMcpToolBase
     //   enforces. Only then do integer properties publish `minimum`/`maximum`
     //   and does a RawJson property publish no type at all. Without it - the
@@ -945,9 +947,6 @@ type
     //   an array of itself). The nested record needs its own RTTI: without
     //   extended record RTTI, call Rtti.RegisterFromText for it first, or it
     //   stays a plain "object"
-    // - a nested level has a "required" list only without aToolInput: TMcpRecordTool
-    //   does not refuse a call for a field missing there, so listing it would
-    //   make a client reject what the server accepts
     // - TDateTime, TDateTimeMS, TDate and TTimeLog are ISO 8601 text, told in
     //   the "description": the "date-time" format requires a time zone, which
     //   none of them has, and the native engine refuses the keyword "format".
@@ -1133,13 +1132,15 @@ type
     fMirrored: TMcpHeaderParamDynArray;
     // lowercased names of the parameters a caller may omit (MarkOptional)
     fOptional: TRawUtf8DynArray;
-    /// '' when every required parameter is present, else their names
-    function MissingRequired(aArgs: PDocVariantData): RawUtf8;
-    /// '' when every SENT parameter matches the type its schema publishes, else
-    /// "name (expected …)" for each one that does not
+    /// compare the arguments with what the schema publishes
+    // - aMissing lists the required parameters which are absent, aInvalid
+    //   "name (expected ...)" for each SENT one of another type, '' for none
+    // - walks the nested records and arrays the schema describes, and names
+    //   what it finds there by its path, e.g. 'lines[1].qty'
     // - arguments the record does not declare are not judged here: they are
     //   tolerated on purpose (see TypedToolRefusesArgumentsThatDoNotParse)
-    function InvalidArguments(aArgs: PDocVariantData): RawUtf8;
+    procedure CheckArguments(aArgs: PDocVariantData;
+      out aMissing, aInvalid: RawUtf8);
     /// the RTTI of the argument record
     // - raises EMcpException when the tool was built without CreateTyped (the
     //   inherited parameterless Create): no record, nothing to publish or parse
@@ -1180,6 +1181,8 @@ type
     //   running the tool on a zero the caller never sent
     // - names are matched case-insensitively; every one MUST be a real
     //   property of the parameter record, or this raises at wiring time
+    // - a field of a nested record, or of the records of an array, is named by
+    //   its path with no index: 'lines.comment'
     procedure MarkOptional(const aPropertyNames: array of RawUtf8);
     /// IMcpTool implementation
     function GetName: RawUtf8;
@@ -2442,12 +2445,37 @@ begin
   end;
 end;
 
-procedure SchemaAddFields(aRtti: TRttiCustom; const aOptional: TRawUtf8DynArray;
-  aToolInput: boolean; aDepth: integer; var aNode: TDocVariantData); forward;
+// whether the schema describes the items of this array: TMcpRecordTool checks the
+// arguments with the same two functions, so it enforces what is published
+function SchemaHasItems(aRtti: TRttiCustom; aDepth: integer): boolean;
+begin
+  result := (aRtti <> nil) and
+            (aRtti.Parser in [ptArray, ptDynArray]) and
+            (aRtti.ArrayRtti <> nil) and
+            (aRtti.JsonReader.Code = nil) and // a form of its own: nothing to tell
+            not (aRtti.ArrayRtti.Parser in [ptVariant, ptCustom]) and // any value
+            (aDepth < MCP_SCHEMA_MAX_DEPTH);
+end;
+
+// whether the schema describes the fields of this nested record
+function SchemaHasFields(aRtti: TRttiCustom; aDepth: integer): boolean;
+begin
+  result := (aRtti <> nil) and
+            (aRtti.Parser = ptRecord) and
+            (aRtti.Props.Count <> 0) and
+            (aRtti.JsonReader.Code = nil) and
+            (aDepth < MCP_SCHEMA_MAX_DEPTH);
+end;
+
+// aPath is what MarkOptional() names the value, with no array index
+procedure SchemaAddFields(aRtti: TRttiCustom; const aPath: RawUtf8;
+  const aOptional: TRawUtf8DynArray; aToolInput: boolean; aDepth: integer;
+  var aNode: TDocVariantData); forward;
 
 // complete aNode, a void object, with the schema of one value
-procedure SchemaAddValue(aRtti: TRttiCustom; aToolInput: boolean;
-  aDepth: integer; var aNode: TDocVariantData);
+procedure SchemaAddValue(aRtti: TRttiCustom; const aPath: RawUtf8;
+  const aOptional: TRawUtf8DynArray; aToolInput: boolean; aDepth: integer;
+  var aNode: TDocVariantData);
 var
   jsonType: RawUtf8;
   lo, hi: Int64;
@@ -2488,26 +2516,24 @@ begin
       // the names of the elements, which the loader takes beside the ordinal
       aNode.AddValue('items', _ObjFast(['type', 'string']));
     ptArray, ptDynArray:
-      if (aRtti.ArrayRtti <> nil) and
-         (aRtti.JsonReader.Code = nil) and // a form of its own: nothing to tell
-         not (aRtti.ArrayRtti.Parser in [ptVariant, ptCustom]) and // any value
-         (aDepth < MCP_SCHEMA_MAX_DEPTH) then
+      if SchemaHasItems(aRtti, aDepth) then
       begin
         items.InitObject([], JSON_FAST);
-        SchemaAddValue(aRtti.ArrayRtti, aToolInput, aDepth + 1, items);
+        SchemaAddValue(aRtti.ArrayRtti, aPath, aOptional, aToolInput,
+          aDepth + 1, items);
         aNode.AddValue('items', variant(items));
       end;
     ptRecord:
-      if (aRtti.Props.Count <> 0) and
-         (aRtti.JsonReader.Code = nil) and
-         (aDepth < MCP_SCHEMA_MAX_DEPTH) then
-        SchemaAddFields(aRtti, nil, aToolInput, aDepth + 1, aNode);
+      if SchemaHasFields(aRtti, aDepth) then
+        SchemaAddFields(aRtti, aPath + '.', aOptional, aToolInput,
+          aDepth + 1, aNode);
   end;
 end;
 
 // add the "properties" of a record to aNode, and its "required" fields
-procedure SchemaAddFields(aRtti: TRttiCustom; const aOptional: TRawUtf8DynArray;
-  aToolInput: boolean; aDepth: integer; var aNode: TDocVariantData);
+procedure SchemaAddFields(aRtti: TRttiCustom; const aPath: RawUtf8;
+  const aOptional: TRawUtf8DynArray; aToolInput: boolean; aDepth: integer;
+  var aNode: TDocVariantData);
 var
   prop: PRttiCustomProp;
   props, required, one: TDocVariantData;
@@ -2522,8 +2548,9 @@ begin
     if prop^.Name = '' then
       continue;
     one.InitObject([], JSON_FAST);
-    SchemaAddValue(prop^.Value, aToolInput, aDepth, one);
     propName := LowerCaseU(prop^.Name);
+    SchemaAddValue(prop^.Value, aPath + propName, aOptional, aToolInput,
+      aDepth, one);
     props.AddValue(propName, variant(one));
     // release our reference before the next InitObject: Init* nils VName/VValue
     // without freeing them, so every field leaked its predecessor's arrays - on
@@ -2535,11 +2562,7 @@ begin
     // marker, and listing everything was a contract this code did not keep:
     // a client validating against the schema (which the spec tells it to do)
     // rejected calls the server would have accepted happily.
-    // The same holds for the fields of a nested record in a tool input, which
-    // TMcpRecordTool.MissingRequired does not look at.
-    if ((aDepth = 0) or
-        not aToolInput) and
-       (FindPropName(aOptional, propName) < 0) then
+    if FindPropName(aOptional, aPath + propName) < 0 then
       required.AddItem(propName);
   end;
   aNode.AddValue('properties', variant(props));
@@ -2558,7 +2581,7 @@ begin
   if aTypeInfo <> nil then
     rc := Rtti.RegisterType(aTypeInfo);
   if rc <> nil then
-    SchemaAddFields(rc, aOptional, aToolInput, 0, schema);
+    SchemaAddFields(rc, '', aOptional, aToolInput, 0, schema);
   result := variant(schema);
 end;
 
@@ -2930,28 +2953,50 @@ begin
   GetInputSchema;
 end;
 
+// find a field from its MarkOptional() path, through arrays and nested records
+function FindFieldPath(aRtti: TRttiCustom; const aPath: RawUtf8): boolean;
+var
+  p: PUtf8Char;
+  step: RawUtf8;
+  prop: PRttiCustomProp;
+  depth: integer;
+begin
+  result := false;
+  depth := 0;
+  p := pointer(aPath);
+  while p <> nil do
+  begin
+    GetNextItem(p, '.', step);
+    prop := aRtti.Props.Find(step);
+    if (step = '') or
+       (prop = nil) then
+      exit;
+    aRtti := prop^.Value;
+    if p = nil then
+      break;
+    while SchemaHasItems(aRtti, depth) do
+    begin
+      aRtti := aRtti.ArrayRtti;
+      inc(depth);
+    end;
+    if not SchemaHasFields(aRtti, depth) then
+      exit; // nothing published nor checked below
+    inc(depth);
+  end;
+  result := aPath <> '';
+end;
+
 procedure TMcpRecordTool.MarkOptional(const aPropertyNames: array of RawUtf8);
 var
-  rc: TRttiCustom;
-  i, k: PtrInt;
+  i: PtrInt;
   name: RawUtf8;
-  known: boolean;
 begin
-  rc := ParamsRtti;
   for i := 0 to high(aPropertyNames) do
   begin
     name := LowerCaseU(aPropertyNames[i]);
     // checked against the record NOW: a typo would otherwise silently leave
     // the field required forever, and the tool would refuse valid calls
-    known := false;
-    if rc <> nil then
-      for k := 0 to rc.Props.Count - 1 do
-        if LowerCaseU(rc.Props.List[k].Name) = name then
-        begin
-          known := true;
-          break;
-        end;
-    if not known then
+    if not FindFieldPath(ParamsRtti, name) then
       raise EMcpException.CreateUtf8(
         '%.MarkOptional: "%" is not a property of the parameter record',
         [self, aPropertyNames[i]]);
@@ -2960,63 +3005,108 @@ begin
   end;
 end;
 
-function TMcpRecordTool.MissingRequired(aArgs: PDocVariantData): RawUtf8;
-var
-  rc: TRttiCustom;
-  i: PtrInt;
-  name: RawUtf8;
-begin
-  result := '';
-  rc := ParamsRtti;
-  if rc = nil then
-    exit;
-  for i := 0 to rc.Props.Count - 1 do
-  begin
-    if rc.Props.List[i].Name = '' then
-      continue;
-    name := LowerCaseU(rc.Props.List[i].Name);
-    if FindPropName(fOptional, name) >= 0 then
-      continue;
-    // absent, not empty: `"query": ""` is a value the caller chose and the
-    // tool may well accept it. Only a key that never arrived is missing.
-    if (aArgs = nil) or
-       (aArgs^.GetValueIndex(name) < 0) then
-      result := result + name + ', ';
+type
+  // walk the arguments along the record they are loaded into, as deep as the
+  // schema describes it
+  // - aPath names a value in the messages ('lines[1].qty'), aName is the same
+  //   with no index, as in MarkOptional ('lines.qty')
+  TMcpArgumentCheck = object
+    Optional: TRawUtf8DynArray;
+    Missing, Invalid: RawUtf8;
+    procedure CheckRecord(aRtti: TRttiCustom; aDoc: PDocVariantData;
+      const aPath, aName: RawUtf8; aDepth: integer);
+    procedure CheckValue(aRtti: TRttiCustom; const aValue: variant;
+      const aPath, aName: RawUtf8; aDepth: integer);
   end;
-  if result <> '' then
-    SetLength(result, length(result) - 2);
+
+procedure TMcpArgumentCheck.CheckValue(aRtti: TRttiCustom;
+  const aValue: variant; const aPath, aName: RawUtf8; aDepth: integer);
+var
+  doc: PDocVariantData;
+  expected: RawUtf8;
+  isOptional: boolean;
+  i: PtrInt;
+begin
+  // an item of an array is never optional: only the array itself may be
+  isOptional := (aPath <> '') and
+                (aPath[length(aPath)] <> ']') and
+                (FindPropName(Optional, aName) >= 0);
+  if SchemaHasItems(aRtti, aDepth) then
+  begin
+    if _Safe(aValue, doc) and
+       doc^.IsArray then
+      for i := 0 to doc^.Count - 1 do
+        CheckValue(aRtti.ArrayRtti, doc^.Values[i],
+          FormatUtf8('%[%]', [aPath, i]), aName, aDepth + 1)
+    else if not (isOptional and
+                 VarIsEmptyOrNull(aValue)) then
+      expected := 'an array';
+  end
+  else if SchemaHasFields(aRtti, aDepth) then
+  begin
+    if _Safe(aValue, doc) and
+       not doc^.IsArray then
+      CheckRecord(aRtti, doc, aPath + '.', aName + '.', aDepth + 1)
+    else if not (isOptional and
+                 VarIsEmptyOrNull(aValue)) then
+      expected := 'an object';
+  end
+  else
+    expected := TMcpSchemaGenerator.ArgumentTypeError(aRtti, aValue, isOptional);
+  if expected = '' then
+    exit;
+  if Invalid <> '' then
+    Invalid := Invalid + ', ';
+  Invalid := FormatUtf8('%% (expected %)', [Invalid, aPath, expected]);
 end;
 
-function TMcpRecordTool.InvalidArguments(aArgs: PDocVariantData): RawUtf8;
+procedure TMcpArgumentCheck.CheckRecord(aRtti: TRttiCustom;
+  aDoc: PDocVariantData; const aPath, aName: RawUtf8; aDepth: integer);
 var
-  rc: TRttiCustom;
   i, j: PtrInt;
-  name, expected: RawUtf8;
+  name: RawUtf8;
+  found: boolean;
 begin
-  result := '';
-  if (aArgs = nil) or
+  for i := 0 to aRtti.Props.Count - 1 do
+  begin
+    if aRtti.Props.List[i].Name = '' then
+      continue;
+    name := LowerCaseU(aRtti.Props.List[i].Name);
+    found := false;
+    // every entry which was SENT for this field: the loader matches names
+    // case-insensitively and takes all of them, so {"limit":1,"Limit":9e9} would
+    // otherwise get its first value checked and its second one loaded
+    if aDoc <> nil then
+      for j := 0 to aDoc^.Count - 1 do
+        if IdemPropNameU(aRtti.Props.List[i].Name, aDoc^.Names[j]) then
+        begin
+          found := true;
+          CheckValue(aRtti.Props.List[i].Value, aDoc^.Values[j],
+            aPath + name, aName + name, aDepth);
+        end;
+    // absent, not empty: `"query": ""` is a value the caller chose and the
+    // tool may well accept it. Only a key that never arrived is missing.
+    if found or
+       (FindPropName(Optional, aName + name) >= 0) then
+      continue;
+    if Missing <> '' then
+      Missing := Missing + ', ';
+    Missing := Missing + aPath + name;
+  end;
+end;
+
+procedure TMcpRecordTool.CheckArguments(aArgs: PDocVariantData;
+  out aMissing, aInvalid: RawUtf8);
+var
+  check: TMcpArgumentCheck;
+begin
+  if (aArgs <> nil) and
      not aArgs^.IsObject then
-    exit; // not an object at all: RecordLoadJson refuses it below
-  rc := ParamsRtti;
-  if rc = nil then
-    exit;
-  // walk what was SENT, not what the record declares: the loader matches names
-  // case-insensitively and takes EVERY entry, so {"limit":1,"Limit":9e9} would
-  // otherwise get its first value checked and its second one loaded
-  for j := 0 to aArgs^.Count - 1 do
-    for i := 0 to rc.Props.Count - 1 do
-      if (rc.Props.List[i].Name <> '') and
-         IdemPropNameU(rc.Props.List[i].Name, aArgs^.Names[j]) then
-      begin
-        name := LowerCaseU(rc.Props.List[i].Name);
-        expected := TMcpSchemaGenerator.ArgumentTypeError(rc.Props.List[i].Value,
-          aArgs^.Values[j], FindPropName(fOptional, name) >= 0);
-        if expected <> '' then
-          result := FormatUtf8('%% (expected %)', [result, name, expected]) + ', ';
-        break;
-      end;
-  if result <> '' then
-    SetLength(result, length(result) - 2);
+    aArgs := nil; // everything is missing; RecordLoadJson refuses it below
+  check.Optional := fOptional;
+  check.CheckRecord(ParamsRtti, aArgs, '', '', 0);
+  aMissing := check.Missing;
+  aInvalid := check.Invalid;
 end;
 
 function TMcpRecordTool.GetInputSchema: variant;
@@ -3073,7 +3163,7 @@ begin
   // ran on a number the caller never sent. Declaring a field optional
   // (MarkOptional) is how a tool opts out - and then it does not appear in
   // `required` either, so the published contract and this check agree.
-  missing := MissingRequired(doc);
+  CheckArguments(doc, missing, invalid);
   if missing <> '' then
   begin
     result := _ObjFast([
@@ -3090,7 +3180,6 @@ begin
   // one thing silently got another. Checked on the parsed values, before that
   // conversion can hide the mismatch; refused as a tool error like the line
   // above, naming every offending field and what it should have been.
-  invalid := InvalidArguments(doc);
   if invalid <> '' then
   begin
     result := _ObjFast([

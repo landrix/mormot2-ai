@@ -403,7 +403,8 @@ Transports: stdio, HTTP, Streamable HTTP, in-process. Tools register via
 `TMcpServer.RegisterTool(IMcpTool)`; the input schema is generated **from RTTI** out of a
 typed record (`TMcpToolBase<T: record>`), so there is no hand-written JSON Schema to drift.
 It lists the items of an array and the fields of a nested record too, and describes
-`TDateTime` as ISO 8601 text.
+`TDateTime` as ISO 8601 text. The arguments of a call are checked against it on every level;
+`MarkOptional(['note', 'lines.comment'])` names the fields a caller may leave out.
 
 **Local by default.** The two HTTP transports listen on `127.0.0.1` and refuse a request
 with an `Origin` header, i.e. from a web page, with 403. Set `BindAddress := '0.0.0.0'` for

@@ -1796,7 +1796,7 @@ var
   tool: TCalcTool;
   port, status: integer;
   client: THttpClientSocket;
-  stdHeaders: RawUtf8;
+  stdHeaders, allowed: RawUtf8;
 
   // a tools/call for 'calc' with the given arguments and the given extra headers
   function CallWith(const aArguments, aExtraHeaders: RawUtf8): integer;
@@ -1869,6 +1869,20 @@ begin
       'Mcp-Param-A-Value: 1'#13#10 +
       'Mcp-Param-Who: =?base64?TcO8bGxlcg==?='#13#10);
     CheckEqual(status, HTTP_SUCCESS, 'a base64 sentinel value is decoded first');
+
+    // a browser asks for these headers first, or it cannot send them; what is
+    // asked beside them is not allowed
+    transport.CorsOrigins := 'https://app.example.com';
+    status := client.Request('/mcp', 'OPTIONS', HTTP_KEEPALIVE_MS,
+      'Origin: https://app.example.com'#13#10 +
+      'Access-Control-Request-Method: POST'#13#10 +
+      'Access-Control-Request-Headers: content-type,mcp-param-a-value, ' +
+      'mcp-param-who,x-other');
+    CheckEqual(status, HTTP_NOCONTENT, 'preflight');
+    Check(FindNameValue(client.Headers, 'ACCESS-CONTROL-ALLOW-HEADERS:', allowed),
+      'allowed headers');
+    CheckEqual(allowed, 'Content-Type, Authorization, MCP-Protocol-Version, ' +
+      'Mcp-Method, Mcp-Name, mcp-param-a-value, mcp-param-who', 'the mirrored ones');
   finally
     client.Free;
     transport.Free;
