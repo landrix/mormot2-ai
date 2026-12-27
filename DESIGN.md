@@ -1003,6 +1003,27 @@ were correct:
 - **`AdvertiseListNotifications`** (processor, default `true`): see the
   section on `subscriptions/listen`.
 
+### Origin, bind address and schema details (reported by flydev, 2026-12-27)
+
+- **One Origin check for both HTTP transports** (`TMcpTransportBase.CheckOrigin`), before
+  the method, the token and the body: the spec asks for it on all incoming connections
+  (`basic/transports/streamable-http.mdx`, "Security & Endpoint"). `TMcpHttpTransport` is
+  not a transport of the spec, but a web page reaches it the same way. The old default `'*'`
+  made the check of the Streamable transport void, so the default is now an empty list, and
+  `BindAddress` is `127.0.0.1`. The RFC 9728 metadata stays readable from any origin: it is
+  public and has to be read before there is a token.
+- **`Host` is `BindAddress`**: it was a property nothing read, with the value `localhost`
+  that suggested a protection there was not.
+- **Dates**: told in `description`, not in `format`. `date-time` requires a time zone, which
+  `TDateTime` has not, and the grammar of the native engine refuses `format`. Texts mORMot
+  loads as 0 are refused by `ArgumentTypeError`, on the first level only (B37) and except
+  the empty string, which stands for no date. A time zone in the text is ignored by the
+  loader.
+- **Nested levels have no `required` in a tool input**: `MissingRequired` and
+  `InvalidArguments` look at the first level only, and a schema must not ask for more than
+  the server enforces. In a structured output every nested field is required, since the
+  schema is all that guides the model there.
+
 ### Contributions from PR #3 and #4 (flydev, 2026-11-05)
 
 - **Header without separator (PR #3)**: `SetOutCustomHeader` is only an

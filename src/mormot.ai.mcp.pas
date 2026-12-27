@@ -28,6 +28,7 @@ uses
   mormot.core.os,
   mormot.core.unicode,
   mormot.core.text,
+  mormot.core.datetime, // ISO 8601 parsers for the date arguments
   mormot.core.rtti,
   mormot.core.buffers,
   mormot.core.data,
@@ -917,9 +918,15 @@ procedure McpPageRange(const aNames: TRawUtf8DynArray; const aCursor: RawUtf8;
 
 { ************ RTTI-based Schema Generation }
 
+const
+  /// how many levels of nested records and arrays a generated schema describes
+  // - what is below is published by its type only
+  MCP_SCHEMA_MAX_DEPTH = 8;
+
 type
   /// Generate JSON schema from Object RTTI
-  // - generates basic schema with type, properties, and required fields
+  // - type, properties and required fields, the items of the arrays and the
+  //   fields of the nested records
   TMcpSchemaGenerator = class
   public
     /// Returns a TDocVariantData with schema structure
@@ -933,6 +940,19 @@ type
     //   LLM provider's structured-output mode - the output stays as before:
     //   providers reject numeric bounds or a missing `type` in strict mode, and
     //   nothing on that path would enforce them anyway
+    // - the fields of a nested record, and of the records of an array, are
+    //   listed as well, down to MCP_SCHEMA_MAX_DEPTH levels (a record may hold
+    //   an array of itself). The nested record needs its own RTTI: without
+    //   extended record RTTI, call Rtti.RegisterFromText for it first, or it
+    //   stays a plain "object"
+    // - a nested level has a "required" list only without aToolInput: TMcpRecordTool
+    //   does not refuse a call for a field missing there, so listing it would
+    //   make a client reject what the server accepts
+    // - TDateTime, TDateTimeMS, TDate and TTimeLog are ISO 8601 text, told in
+    //   the "description": the "date-time" format requires a time zone, which
+    //   none of them has, and the native engine refuses the keyword "format".
+    //   Rtti.RegisterFromText reads "TDate" as TDateTime, so such a field is
+    //   described with a time
     class function GenerateSchema(aTypeInfo: PRttiInfo;
       const aOptional: TRawUtf8DynArray = nil; aToolInput: boolean = false): variant;
     /// the JSON Schema `type` published for a record field
@@ -952,8 +972,12 @@ type
     //   string, UnicodeString, WideString, Double, Single, Currency. Not
     //   ShortInt/SmallInt: mORMot files them under ptByte/ptWord and loads them
     //   UNSIGNED (GetCardinal), so -1 arrives as 0 - judging the sent value would
-    //   approve a number the tool never sees. Any type of its own - `type TTimeLog = type Int64`,
-    //   TDateTime, enumerations, chars, RawJson, records, sets, arrays - has a
+    //   approve a number the tool never sees
+    // - TDateTime, TDateTimeMS and TDate are judged too, but take both forms the
+    //   loader reads, a number and ISO 8601 text: any other text ("tomorrow",
+    //   "31.12.2026") is loaded as 0 with no error, so the tool would run on a
+    //   date nobody sent. A time zone in the text is ignored by the loader
+    // - any other type of its own - `type TTimeLog = type Int64`, enumerations, chars, RawJson, records, sets, arrays - has a
     //   distinct TypeInfo and may have a second valid JSON form (ISO text, a
     //   name, any JSON value) or a custom serializer; RecordLoadJson stays the
     //   judge for those. Deciding by RTTI kind or parser id was tried and was
@@ -2208,12 +2232,12 @@ begin
       result := 'boolean';
     ptByte, ptCardinal, ptInt64, ptInteger, ptQWord, ptWord, ptOrm:
       result := 'integer';
-    ptCurrency, ptDouble, ptExtended, ptSingle, ptDateTime, ptDateTimeMS,
-    ptUnixTime, ptUnixMSTime:
+    ptCurrency, ptDouble, ptExtended, ptSingle, ptUnixTime, ptUnixMSTime:
       result := 'number';
     ptRawByteString, ptRawUtf8, ptString, ptSynUnicode,
     ptUnicodeString, ptWideString, ptWinAnsi, ptGuid, ptHash128, ptHash256,
-    ptHash512, ptTimeLog, ptPUtf8Char, ptEnumeration:
+    ptHash512, ptTimeLog, ptPUtf8Char, ptEnumeration,
+    ptDateTime, ptDateTimeMS: // ISO 8601 text, as mORMot writes them
       result := 'string';
     ptSet, ptArray, ptDynArray:
       result := 'array';
@@ -2268,12 +2292,14 @@ end;
 class function TMcpSchemaGenerator.ArgumentTypeError(aRtti: TRttiCustom;
   const aValue: variant; aOptional: boolean): RawUtf8;
 type
-  TJudged = (jNone, jInteger, jBoolean, jString, jNumber, jCurrency);
+  TJudged = (jNone, jInteger, jBoolean, jString, jNumber, jCurrency, jDate);
 var
   info: PRttiInfo;
   judged: TJudged;
   vt: cardinal;
   i64, lo, hi: Int64;
+  text: RawUtf8;
+  date: TDateTime;
 
   function IsIntVType(v: cardinal): boolean;
   begin
@@ -2321,6 +2347,10 @@ begin
     judged := jNumber
   else if info = TypeInfo(Currency) then
     judged := jCurrency
+  else if (info = TypeInfo(TDateTime)) or
+          (info = TypeInfo(TDateTimeMS)) or
+          (info = TypeInfo(TDate)) then
+    judged := jDate
   else
     exit; // a type of its own: RecordLoadJson decides (see the declaration)
   vt := TVarData(aValue).VType;
@@ -2385,89 +2415,150 @@ begin
            (i64 < -922337203685477) then
           result := 'a number within the Currency range';
       end;
+    jDate:
+      if not (IsIntVType(vt) or
+              IsFloatVType(vt)) then
+      begin
+        // read by the very parsers of the loader: the one for TDate wants a
+        // full date, the other one takes '2026-12' as well
+        date := 0;
+        if vt <> varBoolean then
+        begin
+          VariantToUtf8(aValue, text);
+          if info = TypeInfo(TDate) then
+            Iso8601ToDatePUtf8CharVar(pointer(text), length(text), TDate(date))
+          else
+            Iso8601ToDateTimePUtf8CharVar(pointer(text), length(text), date);
+        end;
+        // '' is how mORMot may write a void date
+        if (vt = varBoolean) or
+           ((text <> '') and
+            (date = 0)) then
+          if info = TypeInfo(TDate) then
+            result := 'an ISO 8601 date'
+          else
+            result := 'an ISO 8601 date and time';
+      end;
   end;
+end;
+
+procedure SchemaAddFields(aRtti: TRttiCustom; const aOptional: TRawUtf8DynArray;
+  aToolInput: boolean; aDepth: integer; var aNode: TDocVariantData); forward;
+
+// complete aNode, a void object, with the schema of one value
+procedure SchemaAddValue(aRtti: TRttiCustom; aToolInput: boolean;
+  aDepth: integer; var aNode: TDocVariantData);
+var
+  jsonType: RawUtf8;
+  lo, hi: Int64;
+  items: TDocVariantData;
+begin
+  // Determine JSON type from RTTI ('' = any JSON value, e.g. RawJson)
+  jsonType := TMcpSchemaGenerator.JsonTypeOf(aRtti);
+  if aToolInput then
+  begin
+    if (aRtti <> nil) and
+       (aRtti.Parser = ptVariant) then
+      jsonType := ''; // as RawJson: a variant takes any JSON value
+  end
+  else if jsonType = '' then
+    jsonType := 'string'; // structured output: see the declaration
+  if jsonType = '' then
+    exit;
+  aNode.AddValue('type', jsonType);
+  if aRtti = nil then
+    exit;
+  // the bound TMcpRecordTool enforces (ArgumentTypeError), published so a client
+  // learns it from the schema instead of from a refused call - tool input only
+  if aToolInput and
+     (jsonType = 'integer') and
+     TMcpSchemaGenerator.IntegerRange(aRtti, lo, hi) then
+  begin
+    aNode.AddValue('minimum', lo);
+    aNode.AddValue('maximum', hi);
+  end;
+  case aRtti.Parser of
+    ptDateTime, ptDateTimeMS, ptTimeLog:
+      if aRtti.Info = TypeInfo(TDate) then
+        aNode.AddValue('description', 'ISO 8601 date, e.g. 2026-01-31')
+      else
+        aNode.AddValue('description', 'ISO 8601 date and time, ' +
+          'without time zone, e.g. 2026-01-31T14:30:00');
+    ptSet:
+      // the names of the elements, which the loader takes beside the ordinal
+      aNode.AddValue('items', _ObjFast(['type', 'string']));
+    ptArray, ptDynArray:
+      if (aRtti.ArrayRtti <> nil) and
+         (aRtti.JsonReader.Code = nil) and // a form of its own: nothing to tell
+         not (aRtti.ArrayRtti.Parser in [ptVariant, ptCustom]) and // any value
+         (aDepth < MCP_SCHEMA_MAX_DEPTH) then
+      begin
+        items.InitObject([], JSON_FAST);
+        SchemaAddValue(aRtti.ArrayRtti, aToolInput, aDepth + 1, items);
+        aNode.AddValue('items', variant(items));
+      end;
+    ptRecord:
+      if (aRtti.Props.Count <> 0) and
+         (aRtti.JsonReader.Code = nil) and
+         (aDepth < MCP_SCHEMA_MAX_DEPTH) then
+        SchemaAddFields(aRtti, nil, aToolInput, aDepth + 1, aNode);
+  end;
+end;
+
+// add the "properties" of a record to aNode, and its "required" fields
+procedure SchemaAddFields(aRtti: TRttiCustom; const aOptional: TRawUtf8DynArray;
+  aToolInput: boolean; aDepth: integer; var aNode: TDocVariantData);
+var
+  prop: PRttiCustomProp;
+  props, required, one: TDocVariantData;
+  propName: RawUtf8;
+  i: PtrInt;
+begin
+  props.InitObject([], JSON_FAST);
+  required.InitArray([], JSON_FAST);
+  for i := 0 to aRtti.Props.Count - 1 do
+  begin
+    prop := @aRtti.Props.List[i];
+    if prop^.Name = '' then
+      continue;
+    one.InitObject([], JSON_FAST);
+    SchemaAddValue(prop^.Value, aToolInput, aDepth, one);
+    propName := LowerCaseU(prop^.Name);
+    props.AddValue(propName, variant(one));
+    // release our reference before the next InitObject: Init* nils VName/VValue
+    // without freeing them, so every field leaked its predecessor's arrays - on
+    // every tools/list, tools/call and header check of a typed tool (issue #2).
+    // AFTER the AddValue, not before the Init: on the first pass the record is
+    // not initialized yet, and Clear on stack garbage raises under Delphi.
+    one.Clear;
+    // Required unless the tool declared it optional. RTTI carries no such
+    // marker, and listing everything was a contract this code did not keep:
+    // a client validating against the schema (which the spec tells it to do)
+    // rejected calls the server would have accepted happily.
+    // The same holds for the fields of a nested record in a tool input, which
+    // TMcpRecordTool.MissingRequired does not look at.
+    if ((aDepth = 0) or
+        not aToolInput) and
+       (FindPropName(aOptional, propName) < 0) then
+      required.AddItem(propName);
+  end;
+  aNode.AddValue('properties', variant(props));
+  if required.Count > 0 then
+    aNode.AddValue('required', variant(required));
 end;
 
 class function TMcpSchemaGenerator.GenerateSchema(aTypeInfo: PRttiInfo;
   const aOptional: TRawUtf8DynArray; aToolInput: boolean): variant;
 var
   rc: TRttiCustom;
-  prop: PRttiCustomProp;
-  props, schema: TDocVariantData;
-  required: TDocVariantData;
-  i: PtrInt;
-  propSchema: TDocVariantData;
-  jsonType, propName: RawUtf8;
-  lo, hi: Int64;
+  schema: TDocVariantData;
 begin
-  // Initialize schema structure
   schema.InitObject(['type', 'object'], JSON_FAST);
-  props.InitObject([], JSON_FAST);
-  required.InitArray([], JSON_FAST);
-
-  // Get RTTI context for the supplied type
-  if aTypeInfo = nil then
-  begin
-    result := variant(schema);
-    exit;
-  end;
-  rc := Rtti.RegisterType(aTypeInfo);
-  if rc = nil then
-  begin
-    result := variant(schema);
-    exit;
-  end;
-
-  // Iterate through properties
-  for i := 0 to rc.Props.Count - 1 do
-  begin
-    prop := @rc.Props.List[i];
-    if prop.Name = '' then
-      continue;
-
-    // Initialize property schema
-    propSchema.InitObject([], JSON_FAST);
-
-    // Determine JSON type from RTTI ('' = any JSON value, e.g. RawJson)
-    jsonType := JsonTypeOf(prop.Value);
-    if (jsonType = '') and
-       not aToolInput then
-      jsonType := 'string'; // structured output: unchanged, see the declaration
-
-    if jsonType <> '' then
-      propSchema.AddValue('type', jsonType);
-    // the bound TMcpToolBase enforces (ArgumentTypeError), published so a client
-    // learns it from the schema instead of from a refused call - tool input only
-    if aToolInput and
-       (jsonType = 'integer') and
-       IntegerRange(prop.Value, lo, hi) then
-    begin
-      propSchema.AddValue('minimum', lo);
-      propSchema.AddValue('maximum', hi);
-    end;
-
-    // Add to properties
-    propName := LowerCaseU(prop.Name);
-    props.AddValue(propName, variant(propSchema));
-    // release our reference before the next InitObject: Init* nils VName/VValue
-    // without freeing them, so every field leaked its predecessor's arrays - on
-    // every tools/list, tools/call and header check of a typed tool (issue #2).
-    // AFTER the AddValue, not before the Init: on the first pass the record is
-    // not initialized yet, and Clear on stack garbage raises under Delphi.
-    propSchema.Clear;
-
-    // Required unless the tool declared it optional. RTTI carries no such
-    // marker, and listing everything was a contract this code did not keep:
-    // a client validating against the schema (which the spec tells it to do)
-    // rejected calls the server would have accepted happily.
-    if FindPropName(aOptional, propName) < 0 then
-      required.AddItem(propName);
-  end;
-
-  schema.AddValue('properties', variant(props));
-  if required.Count > 0 then
-    schema.AddValue('required', variant(required));
-
+  rc := nil;
+  if aTypeInfo <> nil then
+    rc := Rtti.RegisterType(aTypeInfo);
+  if rc <> nil then
+    SchemaAddFields(rc, aOptional, aToolInput, 0, schema);
   result := variant(schema);
 end;
 

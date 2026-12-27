@@ -33,9 +33,9 @@ begin
 
   // SECURITY: the 'ask_claude' tool hands arbitrary remote prompts to the local
   // Claude CLI (cost abuse + workspace/data exfiltration if reachable). This
-  // transport ships with CORS '*' and NO authentication, so the tool is DISABLED
-  // by default and must be opted into explicitly. Even then we bind loopback
-  // only, so it is never exposed beyond this machine.
+  // demo has NO authentication, so the tool is DISABLED by default and must be
+  // opted into explicitly. Even then we bind loopback only, so it is never
+  // exposed beyond this machine, and no web page is allowed (CorsOrigins).
   allowClaude := GetEnvironmentVariable('MCP_ENABLE_ASK_CLAUDE') = '1';
 
   streamer := nil;

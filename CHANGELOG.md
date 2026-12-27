@@ -12,6 +12,26 @@ the full reports of the inference engine are in
 
 ### Changed
 
+- **Breaking change: the MCP HTTP transports are local by default** (reported by flydev).
+  `TMcpHttpTransport` and `TMcpStreamableHttpTransport` listen on `127.0.0.1` instead of
+  all interfaces, and refuse every `Origin` header not listed in `CorsOrigins` with 403,
+  for any method and before the token is looked at. `CorsOrigins` is empty by default (was
+  `'*'`) and takes a CSV list; the answer names the origin that asked, with
+  `Vary: Origin`. Before, `TMcpHttpTransport` never checked the header and always listened
+  on all interfaces, and its `Host` property had no effect: it is now the same value as
+  `BindAddress`. Requests with no `Origin` header, i.e. from programs, are not concerned.
+  **To keep the old behavior:** `BindAddress := '0.0.0.0'` and `CorsOrigins := '*'`, which
+  switches the protection against DNS rebinding off.
+
+- **The generated JSON schema describes dates and nested types** (reported by flydev), for
+  tool inputs and `ChatStructured` alike: `TDateTime`, `TDateTimeMS` and `TDate` are a
+  `string` described as ISO 8601 (was `number`, although mORMot writes text), an array has
+  its `items`, and a nested record its `properties`, down to `MCP_SCHEMA_MAX_DEPTH` levels.
+  A `variant` field of a tool input is published with no type, as it takes any value (was
+  `object`). A date argument on the first level that mORMot cannot read, e.g. `"tomorrow"`,
+  is refused by name: it was loaded as 0 with no error. A number and the empty string (no
+  date) are still accepted; dates inside nested records are not checked yet (backlog B37).
+
 - **FPC 3.2.4 is the only FPC target.** 3.2.4 is released; FPC 3.2.2 is no longer built or
   tested (`scripts/fpc-env.sh`, `CONCEPT.md` §1). Earlier measurements taken with 3.2.2 stay
   in the documents as recorded.

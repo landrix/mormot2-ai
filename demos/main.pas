@@ -406,9 +406,9 @@ begin
       transport.Port := 8080;
       transport.Start;
       
-      ConsoleWrite('SUCCESS - listening on http://localhost:%/mcp', [transport.Port], ccLightGreen);
+      ConsoleWrite('SUCCESS - listening on http://127.0.0.1:%/mcp', [transport.Port], ccLightGreen);
       ConsoleWrite('Quick test:', ccLightGray);
-      ConsoleWrite('  curl -X POST http://localhost:%/mcp -H "Content-Type: application/json" -d ''{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}''', [transport.Port], ccYellow);
+      ConsoleWrite('  curl -X POST http://127.0.0.1:%/mcp -H "Content-Type: application/json" -d ''{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}''', [transport.Port], ccYellow);
       ConsoleWrite('Stop: press Enter to stop the server.', ccLightGray);
       ConsoleWaitForEnterKey;
       ConsoleWrite('Status: stopped.', ccLightGray);

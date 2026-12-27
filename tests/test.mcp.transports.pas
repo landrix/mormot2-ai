@@ -77,6 +77,10 @@ type
     procedure HttpTransportAuthHeaders;
     /// MaximumAllowedContentLength bounds the plain HTTP transport too
     procedure HttpTransportRefusesOversizedBody;
+    /// the plain HTTP transport checks the Origin header as well
+    procedure HttpTransportOrigin;
+    /// both transports listen on the loopback interface unless told otherwise
+    procedure BindAddressDefaultsToLoopback;
     procedure HttpTransportPost;
     procedure HttpTransportAcceptHeader;
     procedure HttpTransportOptions;
@@ -540,7 +544,8 @@ begin
     client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
     status := client.Request('/mcp', 'OPTIONS', HTTP_KEEPALIVE_MS, JSON_CONTENT_TYPE_HEADER);
     CheckEqual(status, HTTP_NOCONTENT);
-    Check(PosEx('Access-Control-Allow-Origin', client.Headers) > 0);
+    Check(PosEx('Access-Control-Allow-Origin', client.Headers) = 0,
+      'no web page is allowed by default');
   finally
     client.Free;
     if transport <> nil then
@@ -1533,38 +1538,189 @@ begin
   end;
 end;
 
+// the Origin contract both HTTP transports share (TMcpTransportBase.CheckOrigin)
+procedure CheckOriginContract(aTest: TSynTestCase;
+  aTransport: TMcpTransportBase; aPort: integer);
+const
+  LISTED = 'https://b.example.com:8443';
+  EVIL = 'https://evil.example.com';
+var
+  client: THttpClientSocket;
+  allowed, SseStart: RawUtf8;
+
+  function Send(const aMethod, aOrigin: RawUtf8): integer;
+  var
+    head, body: RawUtf8;
+    doc: TDocVariantData;
+  begin
+    head := 'Accept: application/json, text/event-stream'#13#10 +
+      'MCP-Protocol-Version: ' + MCP_PROTOCOL_VERSION + #13#10 +
+      'Mcp-Method: server/discover';
+    if aOrigin <> '' then
+      head := head + #13#10'Origin: ' + aOrigin;
+    if aMethod = 'POST' then
+    begin
+      doc.InitJson('{"jsonrpc":"2.0","id":1,"method":"server/discover"}', JSON_FAST);
+      doc.AddOrUpdateValue('params',
+        McpRequestParams(_ObjFast([]), 'mcp.tests', '1.0'));
+      body := doc.ToJson;
+      result := client.Post('/mcp', body, JSON_CONTENT_TYPE,
+        HTTP_KEEPALIVE_MS, head);
+    end
+    else
+      result := client.Request('/mcp', aMethod, HTTP_KEEPALIVE_MS, head);
+    allowed := '';
+    FindNameValue(client.Headers, 'ACCESS-CONTROL-ALLOW-ORIGIN:', allowed);
+  end;
+
+begin
+  client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(aPort));
+  try
+    if aTransport.InheritsFrom(TMcpStreamableHttpTransport) then
+      SseStart := 'event: message'
+    else
+      SseStart := '{';
+    // the default: programs pass, web pages do not
+    aTest.CheckEqual(aTransport.CorsOrigins, '', 'no origin listed by default');
+    aTest.CheckEqual(Send('POST', ''), HTTP_SUCCESS, 'no Origin header');
+    aTest.CheckEqual(Send('POST', EVIL), HTTP_FORBIDDEN, 'a web page');
+    aTest.CheckEqual(allowed, '', 'a refusal has no CORS header');
+    aTest.Check(PosEx('Origin not allowed', client.Content) > 0, 'says why');
+    aTest.Check(PosEx('"id"', client.Content) = 0, 'an error with no id');
+    aTest.CheckEqual(Send('POST', 'null'), HTTP_FORBIDDEN, 'an opaque origin');
+    // refused before anything else is looked at, whatever the method
+    aTest.CheckEqual(Send('OPTIONS', EVIL), HTTP_FORBIDDEN, 'preflight');
+    aTest.CheckEqual(Send('GET', EVIL), HTTP_FORBIDDEN, 'GET');
+    // a list, with blanks: the answer names the one that asked
+    aTransport.CorsOrigins := 'https://a.example.com, ' + LISTED;
+    aTest.CheckEqual(Send('POST', LISTED), HTTP_SUCCESS, 'listed');
+    aTest.CheckEqual(allowed, LISTED, 'answered with this one origin');
+    aTest.Check(PosEx('Vary: Origin', client.Headers) > 0, 'told to the caches');
+    // the CORS lines are part of the head of an SSE answer: were the last one
+    // not closed, the start of the body would be read as a header
+    aTest.CheckEqual(PosEx(SseStart, client.Content), 1, 'the body is complete');
+    aTest.Check(PosEx('"resultType"', client.Content) > 0, 'and has the result');
+    aTest.CheckEqual(Send('OPTIONS', LISTED), HTTP_NOCONTENT, 'listed preflight');
+    aTest.CheckEqual(allowed, LISTED, 'preflight answered with this origin');
+    aTest.CheckEqual(Send('POST', 'HTTPS://A.example.com'), HTTP_SUCCESS,
+      'scheme and host are not case sensitive');
+    aTest.CheckEqual(Send('POST', EVIL), HTTP_FORBIDDEN, 'not listed');
+    aTest.CheckEqual(Send('POST', 'https://b.example.com'), HTTP_FORBIDDEN,
+      'another port is another origin');
+    aTest.CheckEqual(Send('POST', LISTED + '.evil.com'), HTTP_FORBIDDEN,
+      'a listed origin as prefix');
+    // CorsEnabled is about the headers only
+    aTransport.CorsEnabled := false;
+    aTest.CheckEqual(Send('POST', EVIL), HTTP_FORBIDDEN, 'still checked');
+    aTest.CheckEqual(Send('POST', LISTED), HTTP_SUCCESS, 'still allowed');
+    aTest.CheckEqual(allowed, '', 'without CORS header');
+    aTransport.CorsEnabled := true;
+    // everything, when asked for
+    aTransport.CorsOrigins := '*';
+    aTest.CheckEqual(Send('POST', EVIL), HTTP_SUCCESS, 'any origin');
+    aTest.CheckEqual(allowed, '*', 'any origin header');
+  finally
+    client.Free;
+  end;
+end;
+
+procedure TTestMcpTransports.HttpTransportOrigin;
+var
+  server: TMcpServer;
+  transport: TMcpHttpTransport;
+  port: integer;
+begin
+  server := TMcpServer.Create('HttpTestServer', '1.0');
+  transport := nil;
+  try
+    server.Start;
+    port := StartHttpTransport(server, transport);
+    if transport <> nil then
+      CheckOriginContract(self, transport, port);
+  finally
+    transport.Free;
+    server.Free;
+  end;
+end;
+
+procedure TTestMcpTransports.BindAddressDefaultsToLoopback;
+var
+  server: TMcpServer;
+  http: TMcpHttpTransport;
+  streamable: TMcpStreamableHttpTransport;
+
+  // 127.0.0.2 is another address of this machine: a socket bound to 127.0.0.1
+  // does not answer there, one bound to all interfaces does
+  function Reachable(const aAddress: RawUtf8; aPort: integer): boolean;
+  var
+    client: THttpClientSocket;
+  begin
+    result := false;
+    try
+      client := THttpClientSocket.Open(aAddress, UInt32ToUtf8(aPort),
+        nlTcp, {timeoutms=}2000);
+      result := true;
+      client.Free;
+    except
+      on Exception do
+        ; // refused
+    end;
+  end;
+
+  procedure Verify(aTransport: TMcpTransportBase; const aName: RawUtf8);
+  begin
+    CheckEqual(aTransport.BindAddress, '127.0.0.1', aName);
+    Check(Reachable('127.0.0.1', aTransport.Port), 'loopback');
+    Check(not Reachable('127.0.0.2', aTransport.Port), 'not another address');
+    aTransport.Stop;
+    // Host is the same value, and a name is not resolved
+    aTransport.Host := 'localhost';
+    CheckEqual(aTransport.BindAddress, 'localhost', 'Host = BindAddress');
+    aTransport.Start;
+    Check(Reachable('127.0.0.1', aTransport.Port), 'localhost');
+    Check(not Reachable('127.0.0.2', aTransport.Port), 'localhost only');
+    {$ifndef OSDARWIN} // macOS has no 127.0.0.2 unless configured
+    aTransport.Stop;
+    aTransport.BindAddress := '';
+    aTransport.Start;
+    Check(Reachable('127.0.0.2', aTransport.Port), 'all interfaces');
+    {$endif OSDARWIN}
+  end;
+
+begin
+  server := TMcpServer.Create('HttpTestServer', '1.0');
+  http := nil;
+  streamable := nil;
+  try
+    server.Start;
+    StartHttpTransport(server, http);
+    if http <> nil then
+      Verify(http, 'http');
+    streamable := TMcpStreamableHttpTransport.Create(server);
+    streamable.Port := 21500 + integer(GetTickCount64 mod 1000);
+    streamable.Start;
+    Verify(streamable, 'streamable');
+  finally
+    streamable.Free;
+    http.Free;
+    server.Free;
+  end;
+end;
+
 procedure TTestMcpStreamableTransport.OriginValidation;
 var
   server: TMcpServer;
   transport: TMcpStreamableHttpTransport;
   port: integer;
-  client: THttpClientSocket;
-  status: integer;
-  request: RawUtf8;
 begin
   server := TMcpServer.Create('StreamableTestServer', '1.0');
   transport := nil;
-  client := nil;
   try
     server.Start;
     port := StartStreamableTransport(server, transport);
-    // Set specific CORS origin
-    transport.CorsOrigins := 'https://allowed.example.com';
-    client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
-
-    // Request with wrong Origin should get 403
-    request := '{"jsonrpc":"2.0","id":1,"method":"server/discover"}';
-    status := client.Post(transport.Endpoint, request, JSON_CONTENT_TYPE,
-      HTTP_KEEPALIVE_MS,
-      'Accept: text/event-stream, application/json'#13#10 +
-      'MCP-Protocol-Version: ' + MCP_PROTOCOL_VERSION + #13#10 +
-      'Mcp-Method: server/discover'#13#10 +
-      'Origin: https://evil.example.com');
-    CheckEqual(status, HTTP_FORBIDDEN, 'wrong origin should return 403');
-  finally
-    client.Free;
     if transport <> nil then
-      transport.Stop;
+      CheckOriginContract(self, transport, port);
+  finally
     transport.Free;
     server.Free;
   end;

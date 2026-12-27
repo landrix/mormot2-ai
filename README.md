@@ -402,6 +402,14 @@ extensions, OTel `_meta` keys, `x-mcp-header`, JSON Schema 2020-12 in `inputSche
 Transports: stdio, HTTP, Streamable HTTP, in-process. Tools register via
 `TMcpServer.RegisterTool(IMcpTool)`; the input schema is generated **from RTTI** out of a
 typed record (`TMcpToolBase<T: record>`), so there is no hand-written JSON Schema to drift.
+It lists the items of an array and the fields of a nested record too, and describes
+`TDateTime` as ISO 8601 text.
+
+**Local by default.** The two HTTP transports listen on `127.0.0.1` and refuse a request
+with an `Origin` header, i.e. from a web page, with 403. Set `BindAddress := '0.0.0.0'` for
+the other interfaces (with a token verifier, see below) and list the web origins you serve
+in `CorsOrigins`, e.g. `'https://app.example.com,http://localhost:5173'`; `'*'` allows every
+page. Programs send no `Origin` and are not concerned.
 
 **Authorization is opt-in, and closed once it is on.** The core is an OAuth 2.1 resource
 server (RFC 9728 metadata, token validation before dispatch, audience binding, 401/403

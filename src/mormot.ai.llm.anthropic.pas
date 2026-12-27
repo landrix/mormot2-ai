@@ -313,10 +313,9 @@ end;
 // to {format:{type:'json_schema',schema:<schema>}}, while a json_object one has no
 // wire equivalent and is dropped (the prompt still guides the model). Returns
 // false when there is nothing to emit.
-// NOTE: a nested-record schema must already be fully expanded by the caller - the
-// RTTI generator (mormot.ai.llm.structured) currently emits only flat schemas, the
-// same limitation OpenAI strict mode has; this function closes whatever objects it
-// is given but does not synthesize missing nested schemas.
+// NOTE: this function closes whatever objects the schema has, nested ones
+// included, but does not add missing nested schemas. The RTTI generator describes
+// nested records and arrays (TMcpSchemaGenerator.GenerateSchema).
 function AnthropicOutputConfig(const aResponseFormat: RawUtf8;
   out aOutputConfig: variant): boolean;
 var

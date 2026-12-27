@@ -12,6 +12,7 @@ uses
   mormot.core.os,
   mormot.core.unicode,
   mormot.core.text,
+  mormot.core.datetime,
   mormot.core.buffers,
   mormot.core.rtti,
   mormot.core.variants,
@@ -71,6 +72,31 @@ type
     Tags: TRawUtf8DynArray;
     Counts: TIntegerDynArray;
     Target: TBagTarget;
+  end;
+
+  /// what a schema has to describe below its first level, and the dates
+  TOrderLine = packed record
+    Name: RawUtf8;
+    Qty: integer;
+    Due: TDateTime;
+  end;
+  TOrderLineDynArray = array of TOrderLine;
+  TOrderParams = packed record
+    Moment: TDateTime;
+    Day: TDate;
+    Lines: TOrderLineDynArray;
+    Main: TOrderLine;
+    Tags: TRawUtf8DynArray;
+    Days: TDateTimeDynArray;
+    Extra: variant;
+  end;
+
+  TOrderTool = class(TMcpRecordTool)
+  protected
+    function ExecuteRecord(const aParams;
+      const aAuthCtx: TMcpAuthContext): variant; override;
+  public
+    constructor Create(const aName, aDescription: RawUtf8);
   end;
 
   TBagToolBase = class(TMcpRecordTool)
@@ -318,6 +344,10 @@ type
   protected
     procedure EnsureCalcParamsRtti;
     procedure EnsureBagParamsRtti;
+    procedure EnsureOrderParamsRtti;
+    // Rtti.RegisterFromText reads "TDate" as TDateTime: only a record described
+    // by the compiler has a real TDate field
+    function OrderDayIsDate: boolean;
     function VariantToInt64Loose(const V: variant; out aValue: Int64): boolean;
     procedure CheckErrorResponse(const aResponse: RawUtf8;
       aExpectedCode: integer; const aMessageContains: RawUtf8);
@@ -340,6 +370,10 @@ type
       const aCapabilities: variant): RawUtf8;
   published
     procedure SchemaFromRecord;
+    /// the items of an array and the fields of a nested record are described
+    procedure SchemaDescribesNestedTypes;
+    /// a date is ISO 8601 text, and a text that is none is refused
+    procedure DateArgumentsAreIsoText;
     procedure JsonRpcProcessor;
     procedure ServerToolsResources;
     procedure ResponseBuilderTextAndFile;
@@ -467,6 +501,35 @@ begin
   try
     builder.AddText(FormatUtf8('mode=% payload=% amount=% price=%',
       [ord(aParams.Mode), aParams.Payload, aParams.Amount, Curr64ToString(PInt64(@aParams.Price)^)]));
+    result := builder.Build;
+  finally
+    builder.Free;
+  end;
+end;
+
+{ TOrderTool }
+
+constructor TOrderTool.Create(const aName, aDescription: RawUtf8);
+begin
+  inherited CreateTyped(TypeInfo(TOrderParams), aName, aDescription);
+  MarkOptional(['Moment', 'Day', 'Lines', 'Main', 'Tags', 'Days', 'Extra']);
+end;
+
+function TOrderTool.ExecuteRecord(const aParams;
+  const aAuthCtx: TMcpAuthContext): variant;
+var
+  p: TOrderParams absolute aParams;
+  builder: TMcpResponseBuilder;
+  line: RawUtf8;
+begin
+  if p.Lines <> nil then
+    line := FormatUtf8('%*% %', [p.Lines[0].Name, p.Lines[0].Qty,
+      DateTimeToIso8601Text(p.Lines[0].Due)]);
+  builder := TMcpResponseBuilder.Create;
+  try
+    builder.AddText(FormatUtf8('moment=[%] day=[%] lines=% line=[%]',
+      [DateTimeToIso8601Text(p.Moment), DateToIso8601Text(p.Day),
+       length(p.Lines), line]));
     result := builder.Build;
   finally
     builder.Free;
@@ -961,6 +1024,25 @@ begin
   //{$endif HASEXTRECORDRTTI}
 end;
 
+procedure TTestMcpCore.EnsureOrderParamsRtti;
+begin
+  // the line first: it needs its fields before a schema can list them
+  if not RecordHasFields(TypeInfo(TOrderLine)) then
+    Rtti.RegisterFromText(TypeInfo(TOrderLine),
+      'Name:RawUtf8 Qty:integer Due:TDateTime');
+  Rtti.RegisterType(TypeInfo(TOrderLineDynArray));
+  if not RecordHasFields(TypeInfo(TOrderParams)) then
+    Rtti.RegisterFromText(TypeInfo(TOrderParams), 'Moment:TDateTime Day:TDate ' +
+      'Lines:TOrderLineDynArray Main:TOrderLine Tags:TRawUtf8DynArray ' +
+      'Days:TDateTimeDynArray Extra:variant');
+end;
+
+function TTestMcpCore.OrderDayIsDate: boolean;
+begin
+  result := Rtti.RegisterType(TypeInfo(TOrderParams)).
+    Props.Find('Day')^.Value.Info = TypeInfo(TDate);
+end;
+
 procedure TTestMcpCore.EnsureBagParamsRtti;
 begin
   // a compiler without extended record RTTI (Delphi 7) needs the layout as text
@@ -1073,6 +1155,102 @@ begin
   CheckEqual(DocPropType(props, 'b'), 'integer');
   CheckEqual(DocPropType(props, 'enabled'), 'boolean');
   CheckEqual(DocPropType(props, 'name'), 'string');
+end;
+
+procedure TTestMcpCore.SchemaDescribesNestedTypes;
+const
+  MOMENT = '{"type":"string","description":"ISO 8601 date and time, ' +
+    'without time zone, e.g. 2026-01-31T14:30:00"}';
+  LINE_IN = '{"type":"object","properties":{"name":{"type":"string"},' +
+    '"qty":{"type":"integer","minimum":-2147483648,"maximum":2147483647},' +
+    '"due":' + MOMENT + '}}';
+  LINE_OUT = '{"type":"object","properties":{"name":{"type":"string"},' +
+    '"qty":{"type":"integer"},"due":' + MOMENT + '},' +
+    '"required":["name","qty","due"]}';
+  HEAD = '{"type":"object","properties":{"moment":' + MOMENT + ',"day":';
+  DAY_ONLY = '{"type":"string","description":"ISO 8601 date, e.g. 2026-01-31"}';
+  LINES = ',"lines":{"type":"array","items":';
+  TAIL = ',"tags":{"type":"array","items":{"type":"string"}},' +
+    '"days":{"type":"array","items":' + MOMENT + '},';
+  REQ = '},"required":["moment","day","lines","main","tags","days","extra"]}';
+var
+  reason, start: RawUtf8;
+  schema: variant;
+begin
+  EnsureOrderParamsRtti;
+  start := HEAD;
+  if OrderDayIsDate then
+    start := start + DAY_ONLY + LINES
+  else
+    start := start + MOMENT + LINES;
+  // a tool input: no "required" below the first level, as nothing enforces it
+  schema := TMcpSchemaGenerator.GenerateSchema(TypeInfo(TOrderParams), nil, true);
+  CheckEqual(VariantSaveJson(schema), start + LINE_IN + '},"main":' + LINE_IN +
+    TAIL + '"extra":{}' + REQ, 'tool input');
+  Check(McpCheckSchema(schema, 32, 1000, reason), 'accepted for registration');
+  // a structured output: the model has to give every field
+  schema := TMcpSchemaGenerator.GenerateSchema(TypeInfo(TOrderParams));
+  CheckEqual(VariantSaveJson(schema), start + LINE_OUT + '},"main":' + LINE_OUT +
+    TAIL + '"extra":{"type":"object"}' + REQ, 'structured output');
+end;
+
+procedure TTestMcpCore.DateArgumentsAreIsoText;
+var
+  server: TMcpServer;
+  id: integer;
+
+  function Call(const aArgs: RawUtf8): RawUtf8;
+  begin
+    inc(id);
+    result := ExecRawArgs(server, id, 'order', aArgs);
+  end;
+
+  procedure Accepted(const aArgs, aExpected: RawUtf8);
+  begin
+    Check(PosEx(aExpected, Call(aArgs)) > 0, Utf8ToString(aArgs));
+  end;
+
+  procedure Refused(const aArgs, aExpected: RawUtf8);
+  var
+    response: RawUtf8;
+  begin
+    response := Call(aArgs);
+    Check(PosEx('"isError":true', response) > 0, Utf8ToString(aArgs));
+    Check(PosEx(aExpected, response) > 0, Utf8ToString(aExpected));
+    Check(PosEx('moment=', response) = 0, 'the tool did not run');
+  end;
+
+begin
+  EnsureOrderParamsRtti;
+  id := 0;
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    server.RegisterTool(TOrderTool.Create('order', 'Echo the dates'));
+    server.Start;
+    Accepted('{"Moment":"2026-12-27T10:30:00"}', 'moment=[2026-12-27T10:30:00]');
+    Accepted('{"Moment":"2026-12-27T10:30:00Z"}', 'moment=[2026-12-27T10:30:00]');
+    Accepted('{"Moment":"2026-12-27"}', 'moment=[2026-12-27');
+    Accepted('{"Day":"2026-12-27"}', 'day=[2026-12-27]');
+    Accepted('{"Moment":"","Day":null}', 'moment=[] day=[]');
+    // the number the schema used to ask for still works
+    Accepted('{"Moment":46383.5}', 'moment=[2026-12-27T12:00:00]');
+    Accepted('{"Lines":[{"Name":"nail","Qty":3,"Due":"2026-12-28T08:00:00"}]}',
+      'lines=1 line=[nail*3 2026-12-28T08:00:00]');
+    // these were loaded as 0, with no error
+    Refused('{"Moment":"tomorrow"}', 'moment (expected an ISO 8601 date and time)');
+    Refused('{"Moment":"27.12.2026"}', 'moment (expected an ISO 8601 date and time)');
+    Refused('{"Moment":true}', 'moment (expected an ISO 8601 date and time)');
+    if OrderDayIsDate then
+    begin
+      Refused('{"Day":"tomorrow"}', 'day (expected an ISO 8601 date)');
+      // the loader reads a TDate with a parser of its own
+      Refused('{"Day":"2026-12"}', 'day (expected an ISO 8601 date)');
+    end
+    else
+      Refused('{"Day":"tomorrow"}', 'day (expected an ISO 8601 date');
+  finally
+    server.Free;
+  end;
 end;
 
 procedure TTestMcpCore.JsonRpcProcessor;

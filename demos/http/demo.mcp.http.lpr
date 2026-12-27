@@ -37,7 +37,7 @@ begin
       transport.Start;
       ConsoleWrite('MCP HTTP Demo', ccLightCyan);
       ConsoleWrite('About: JSON-RPC over HTTP at /mcp.', ccLightGray);
-      ConsoleWrite('SUCCESS - listening on http://localhost:%/mcp', [port], ccLightGreen);
+      ConsoleWrite('SUCCESS - listening on http://127.0.0.1:%/mcp', [port], ccLightGreen);
       ConsoleWrite('Quick test:', ccLightGray);
       ConsoleWrite('  {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', ccYellow);
       ConsoleWrite('  {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"public_ip","arguments":{}}}', ccYellow);

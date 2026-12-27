@@ -53,8 +53,18 @@ type
     fServer: TMcpServer;
     fActive: boolean;
     fPort: integer;
-    fHost: RawUtf8;
+    fBindAddress: RawUtf8;
+    fCorsEnabled: boolean;
+    fCorsOrigins: RawUtf8;
     fMaximumAllowedContentLength: Int64;
+    // 'address:port' for the listening socket, or the port alone for all
+    // interfaces
+    function BindSpec: RawUtf8;
+    // refuse the Origin of a web page which is not in CorsOrigins, else add the
+    // CORS headers of the answer - to be called before anything else is done
+    // with a request, whatever its method: false means answer HTTP_FORBIDDEN
+    function CheckOrigin(Ctxt: THttpServerRequestAbstract;
+      const aAllowHeaders: RawUtf8): boolean;
     // copy MaximumAllowedContentLength onto the HTTP server, from Start
     procedure ApplyBodyLimit(aHttpServer: THttpServerGeneric);
   public
@@ -71,8 +81,29 @@ type
     function IsActive: boolean;
     /// the port number
     property Port: integer read fPort write fPort;
-    /// the host address
-    property Host: RawUtf8 read fHost write fHost;
+    /// the address of the interface to listen on (default: '127.0.0.1')
+    // - the default is reachable from this machine only, as the MCP
+    //   specification asks of a server running locally
+    // - '0.0.0.0' or '' listens on all interfaces: plug a token verifier into
+    //   the server before doing so, and list the web origins in CorsOrigins
+    // - 'localhost' is taken as '127.0.0.1'
+    // - read by Start, so set it before
+    property BindAddress: RawUtf8 read fBindAddress write fBindAddress;
+    /// the same as BindAddress
+    // - until 0.1.0 this was a value of its own, which nothing ever read
+    property Host: RawUtf8 read fBindAddress write fBindAddress;
+    /// add the CORS headers to the answers (default: true)
+    // - does not turn off the check of the Origin header: see CorsOrigins
+    property CorsEnabled: boolean read fCorsEnabled write fCorsEnabled;
+    /// the web origins allowed to call this server, as CSV (default: '' = none)
+    // - e.g. 'https://app.example.com,http://localhost:5173' - scheme, host and
+    //   port as the browser sends them, with no trailing '/'
+    // - a request with any other Origin header is refused with 403, before its
+    //   token or body is looked at: the MCP specification requires it against
+    //   DNS rebinding, i.e. a web page reaching a local server
+    // - a request with no Origin header is accepted: only browsers send it
+    // - '*' allows every web page, so it switches this protection off
+    property CorsOrigins: RawUtf8 read fCorsOrigins write fCorsOrigins;
     /// the largest request body accepted, in bytes (0 = no limit, default)
     // - copied to the HTTP server by Start, so set it before: a larger
     //   Content-Length is answered 413 from the headers, before the body is
@@ -90,7 +121,7 @@ type
 type
   /// HTTP transport using mORMot's async HTTP server
   // - handles POST requests with JSON-RPC payload
-  // - supports CORS for browser clients
+  // - browser clients need their origin in CorsOrigins
   // - NOT the MCP-specified transport: the spec defines stdio and Streamable
   //   HTTP only. This is plain JSON-RPC-over-HTTP for simple integrations, and
   //   it deliberately answers 200 with the JSON-RPC error in the body (the
@@ -104,9 +135,6 @@ type
   private
     fHttpServer: THttpAsyncServer;
     fEndpoint: RawUtf8;
-    fCorsEnabled: boolean;
-    fCorsOrigins: RawUtf8;
-    procedure SetCorsHeaders(var Ctxt: THttpServerRequest);
     // serve the RFC 9728 Protected Resource Metadata, unauthenticated
     function OnResourceMetadata(Ctxt: THttpServerRequestAbstract): cardinal;
   public
@@ -120,10 +148,6 @@ type
     procedure Stop; override;
     /// the endpoint path for MCP requests (default: '/mcp')
     property Endpoint: RawUtf8 read fEndpoint write fEndpoint;
-    /// enable/disable CORS support
-    property CorsEnabled: boolean read fCorsEnabled write fCorsEnabled;
-    /// allowed CORS origins ('*' for all)
-    property CorsOrigins: RawUtf8 read fCorsOrigins write fCorsOrigins;
 
   published
     // all service URI are implemented by these published methods using RTTI
@@ -190,15 +214,9 @@ type
   private
     fHttpServer: THttpAsyncServer;
     fEndpoint: RawUtf8;
-    fBindAddress: RawUtf8;
-    fCorsEnabled: boolean;
-    fCorsOrigins: RawUtf8;
     fOnStreamCall: TMcpStreamCall;
     fOnStreamAuthorized: TMcpStreamAuthorized;
     fStreamCheckMs: integer;
-    // -- helper methods --
-    procedure SetCorsHeaders(var Ctxt: THttpServerRequest);
-    function ValidateOrigin(var Ctxt: THttpServerRequest): boolean;
     // -- SSE formatting --
     // no event id: streams are not resumable in this revision
     function FormatSseEvent(const aEvent, aData: RawUtf8): RawUtf8;
@@ -249,17 +267,6 @@ type
     procedure Stop; override;
     /// the endpoint path (default: '/mcp')
     property Endpoint: RawUtf8 read fEndpoint write fEndpoint;
-    /// optional bind address to restrict the listening socket
-    // - empty (default) binds all interfaces (e.g. '0.0.0.0'), preserving the
-    //   original behavior
-    // - set to '127.0.0.1' to expose the server on loopback only — strongly
-    //   recommended for demos/tools that wrap local resources, since this
-    //   transport ships with CORS '*' and no authentication
-    property BindAddress: RawUtf8 read fBindAddress write fBindAddress;
-    /// enable/disable CORS support (default: true)
-    property CorsEnabled: boolean read fCorsEnabled write fCorsEnabled;
-    /// allowed CORS origins (default: '*')
-    property CorsOrigins: RawUtf8 read fCorsOrigins write fCorsOrigins;
     /// optional hook to stream a request token-by-token (see TMcpStreamCall)
     // - when assigned and it returns true for a given request, the transport
     //   emits the intermediate events it pushed plus its final response;
@@ -328,7 +335,75 @@ begin
   fServer := aServer;
   fActive := false;
   fPort := 3000;
-  fHost := 'localhost';
+  fBindAddress := '127.0.0.1';
+  fCorsEnabled := true;
+end;
+
+function TMcpTransportBase.BindSpec: RawUtf8;
+begin
+  result := ToUtf8(fPort);
+  if LowerCaseU(fBindAddress) = 'localhost' then
+    result := '127.0.0.1:' + result // no name resolution, which may give ::1
+  else if fBindAddress <> '' then
+    result := fBindAddress + ':' + result;
+end;
+
+function TMcpTransportBase.CheckOrigin(Ctxt: THttpServerRequestAbstract;
+  const aAllowHeaders: RawUtf8): boolean;
+var
+  origin, allowed: RawUtf8;
+  p: PUtf8Char;
+  len: PtrInt;
+begin
+  result := true;
+  if fCorsOrigins = '*' then
+    origin := '*'
+  else
+  begin
+    // Origin stays in InHeaders: mORMot only takes out the headers it knows
+    p := FindNameValuePointer(pointer(Ctxt.InHeaders), 'ORIGIN:', len);
+    if p <> nil then
+      FastSetString(origin, p, len);
+    TrimSelf(origin);
+    if origin <> '' then // only browsers send it
+    begin
+      result := false;
+      p := pointer(fCorsOrigins);
+      while (p <> nil) and
+            not result do
+      begin
+        GetNextItemTrimed(p, ',', allowed);
+        result := (allowed <> '') and
+                  (LowerCaseU(allowed) = LowerCaseU(origin));
+      end;
+      if not result then
+      begin
+        // no CORS header: the browser hides this answer from the page. The
+        // body has no id, as the specification asks
+        // (docs/specs/mcp-2026-07-28/basic/transports/streamable-http.mdx)
+        Ctxt.SetOutJson('{"jsonrpc":"2.0","error":{"code":-32600,' +
+          '"message":"Origin not allowed"}}');
+        exit;
+      end;
+    end;
+  end;
+  if not fCorsEnabled or
+     (origin = '') then
+    exit;
+  // a browser takes one origin or '*' here, not a list: answer with the one
+  // that asked, and tell the caches
+  if origin <> '*' then
+    origin := origin + #13#10'Vary: Origin';
+  // every line ends with CRLF, the last one too: the head of an SSE answer is
+  // written with these lines as they are (StreamDeferredResponse)
+  Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders +
+    'Access-Control-Allow-Origin: ' + origin + #13#10 +
+    'Access-Control-Allow-Methods: POST, OPTIONS'#13#10 +
+    'Access-Control-Allow-Headers: ' + aAllowHeaders + #13#10 +
+    // without this a browser client cannot read the 401 challenge at all, and
+    // so can never discover where to obtain a token
+    'Access-Control-Expose-Headers: WWW-Authenticate'#13#10 +
+    'Access-Control-Max-Age: 86400'#13#10;
 end;
 
 procedure TMcpTransportBase.ApplyBodyLimit(aHttpServer: THttpServerGeneric);
@@ -349,32 +424,12 @@ constructor TMcpHttpTransport.Create(aServer: TMcpServer);
 begin
   inherited Create(aServer);
   fEndpoint := '/mcp';
-  fCorsEnabled := true;
-  fCorsOrigins := '*';
 end;
 
 destructor TMcpHttpTransport.Destroy;
 begin
   Stop;
   inherited;
-end;
-
-procedure TMcpHttpTransport.SetCorsHeaders(var Ctxt: THttpServerRequest);
-begin
-  if not fCorsEnabled then
-    exit;
-    
-  Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders +
-    'Access-Control-Allow-Origin: ' + fCorsOrigins + #13#10 +
-    'Access-Control-Allow-Methods: POST, OPTIONS' + #13#10 +
-    // Authorization must be allowed or a browser client's preflight fails and
-    // the authenticated POST never leaves the page; WWW-Authenticate must be
-    // exposed or its JavaScript cannot read the challenge that tells it where
-    // to authenticate — a protected server would be unusable from a browser
-    // without either.
-    'Access-Control-Allow-Headers: Content-Type, Authorization' + #13#10 +
-    'Access-Control-Expose-Headers: WWW-Authenticate' + #13#10 +
-    'Access-Control-Max-Age: 86400' + #13#10;
 end;
 
 function TMcpHttpTransport.OnResourceMetadata(
@@ -397,8 +452,14 @@ var
   tokenResult: TMcpTokenResult;
   authCtx: TMcpAuthContext;
 begin
-  // Set CORS headers
-  SetCorsHeaders(Ctxt);
+  // Origin check (DNS rebinding protection) and CORS headers. Authorization is
+  // among the allowed headers, or the preflight of a browser client fails and
+  // the authenticated POST never leaves the page
+  if not CheckOrigin(Ctxt, 'Content-Type, Authorization') then
+  begin
+    result := HTTP_FORBIDDEN;
+    exit;
+  end;
 
   // Handle OPTIONS preflight
   if Ctxt.Method = 'OPTIONS' then
@@ -474,7 +535,7 @@ begin
 
   // Create and start HTTP server
   fHttpServer := THttpAsyncServer.Create(
-    ToUtf8(fPort), nil, nil, 'mcp', 32,
+    BindSpec, nil, nil, 'mcp', 32,
     5 * 60 * 1000,         // 5 minutes keep alive connections
     [hsoNoXPoweredHeader,  // not needed for a benchmark
      //hsoHeadersInterning,  // reduce memory contention for /plaintext and /json
@@ -628,8 +689,6 @@ constructor TMcpStreamableHttpTransport.Create(aServer: TMcpServer);
 begin
   inherited Create(aServer);
   fEndpoint := '/mcp';
-  fCorsEnabled := true;
-  fCorsOrigins := '*';
   fStreamCheckMs := 1000;
   // no session map anymore: 2026-07-28 removed protocol-level sessions, so the
   // transport keeps no per-client state at all
@@ -643,18 +702,12 @@ end;
 
 procedure TMcpStreamableHttpTransport.Start;
 var
-  bind, wellKnown: RawUtf8;
+  wellKnown: RawUtf8;
 begin
   if fActive then
     exit;
-  // bind spec: 'host:port' when BindAddress is set (e.g. '127.0.0.1' for
-  // loopback-only), else just the port (all interfaces) as before
-  if fBindAddress <> '' then
-    bind := fBindAddress + ':' + ToUtf8(fPort)
-  else
-    bind := ToUtf8(fPort);
   fHttpServer := TMcpStreamableAsyncServer.Create(
-    bind, nil, nil, 'mcp-streamable', 32,
+    BindSpec, nil, nil, 'mcp-streamable', 32,
     5 * 60 * 1000,
     [hsoNoXPoweredHeader,
      hsoNoStats,
@@ -786,8 +839,16 @@ var
   tokenResult: TMcpTokenResult;
   authCtx: TMcpAuthContext;
 begin
-  // --- CORS headers on every response ---
-  SetCorsHeaders(Ctxt);
+  // --- Origin validation (DNS rebinding protection), then CORS headers ---
+  // First of all and for every method: "Servers MUST validate the Origin header
+  // on all incoming connections". The standard request headers of this revision
+  // must be allowed, or a browser client cannot send them at all.
+  if not CheckOrigin(Ctxt, 'Content-Type, Authorization, ' +
+       'MCP-Protocol-Version, Mcp-Method, Mcp-Name') then
+  begin
+    result := HTTP_FORBIDDEN;
+    exit;
+  end;
 
   // --- OPTIONS: CORS preflight ---
   if Ctxt.Method = 'OPTIONS' then
@@ -805,13 +866,6 @@ begin
   begin
     Ctxt.AddOutHeader(['Allow: POST, OPTIONS']);
     result := HTTP_NOTALLOWED;
-    exit;
-  end;
-
-  // --- Origin validation (DNS rebinding protection) ---
-  if not ValidateOrigin(Ctxt) then
-  begin
-    result := HTTP_FORBIDDEN;
     exit;
   end;
 
@@ -966,54 +1020,6 @@ begin
   // and RFC 9110 section 15.5.6 for the Allow header that goes with it.
   Ctxt.AddOutHeader(['Allow: POST, OPTIONS']);
   result := HTTP_NOTALLOWED;
-end;
-
-procedure TMcpStreamableHttpTransport.SetCorsHeaders(var Ctxt: THttpServerRequest);
-begin
-  if not fCorsEnabled then
-    exit;
-  // Mcp-Session-Id is gone; the standard request headers of this revision must
-  // be allowed instead, or a browser client cannot send them at all
-  Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders +
-    'Access-Control-Allow-Origin: ' + fCorsOrigins + #13#10 +
-    'Access-Control-Allow-Methods: POST, OPTIONS' + #13#10 +
-    'Access-Control-Allow-Headers: Content-Type, Authorization, ' +
-      'MCP-Protocol-Version, Mcp-Method, Mcp-Name' + #13#10 +
-    // without this a browser client cannot read the 401 challenge at all, and
-    // so can never discover where to obtain a token
-    'Access-Control-Expose-Headers: WWW-Authenticate' + #13#10 +
-    'Access-Control-Max-Age: 86400' + #13#10;
-end;
-
-function TMcpStreamableHttpTransport.ValidateOrigin(
-  var Ctxt: THttpServerRequest): boolean;
-var
-  origin: RawUtf8;
-  p: PUtf8Char;
-  len: PtrInt;
-begin
-  // If CORS allows all origins, accept everything
-  if fCorsOrigins = '*' then
-  begin
-    result := true;
-    exit;
-  end;
-  // Extract Origin header — Origin is a custom header that stays in InHeaders
-  // (mORMot only filters standard headers like Content-Type, Accept, etc.)
-  origin := '';
-  p := FindNameValuePointer(pointer(Ctxt.InHeaders), 'ORIGIN: ', len);
-  if p = nil then
-    p := FindNameValuePointer(pointer(Ctxt.InHeaders), 'ORIGIN:', len);
-  if p <> nil then
-    FastSetString(origin, p, len);
-  // Missing Origin is accepted (non-browser clients like CLI tools don't send it)
-  if origin = '' then
-  begin
-    result := true;
-    exit;
-  end;
-  // Check against configured origins
-  result := origin = fCorsOrigins;
 end;
 
 function TMcpStreamableHttpTransport.FormatSseEvent(

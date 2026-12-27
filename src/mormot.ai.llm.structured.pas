@@ -50,8 +50,8 @@ function RecordJsonSchema(aTypeInfo: PRttiInfo;
 //   model but is not strictly enforced; accepted by OpenAI and Ollama as-is
 // - aStrict=true is OpenAI's strict mode: it requires additionalProperties:false
 //   and all properties in "required", so it injects additionalProperties:false on
-//   the top-level schema - only safe for a flat record of simple fields (a nested
-//   record/array would also need a full nested schema, which is not generated)
+//   the top-level schema - only safe for a record with no nested record: the
+//   generated schema describes those too, but does not close them
 // - the schema text goes into the value as written (only that one member set);
 //   raises ELlmClient when it is not one strict JSON value (LlmJsonIsOneValue;
 //   '' stands for null), or in strict mode gives additionalProperties twice
@@ -70,9 +70,10 @@ function OpenAIJsonSchemaFormat(const aName, aSchemaJson: RawUtf8;
 // - returns false unless the answer is a JSON object carrying every field the
 //   generated schema declares required (see aOptional): '{}' and a wrapper
 //   object both parse without error and would otherwise pass for a successful
-//   extraction
+//   extraction - the fields of a nested record are published as required too,
+//   but not demanded back
 // - aStrict defaults to false for cross-provider compatibility; pass true only
-//   for a flat simple-field record talking to an OpenAI strict endpoint
+//   for a record with no nested record talking to an OpenAI strict endpoint
 // - aOptional names the fields the model may omit. RTTI carries no notion of
 //   an optional field, so without it EVERY field is published as required AND
 //   demanded back - which would make a record with a genuinely optional field
