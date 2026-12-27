@@ -1870,6 +1870,44 @@ begin
       'Mcp-Param-Who: =?base64?TcO8bGxlcg==?='#13#10);
     CheckEqual(status, HTTP_SUCCESS, 'a base64 sentinel value is decoded first');
 
+    // the empty string is a value: its header is sent, with no value (B29)
+    status := CallWith('{"A":1,"B":1,"Name":""}',
+      'Mcp-Param-A-Value: 1'#13#10 + 'Mcp-Param-Who:'#13#10);
+    CheckEqual(status, HTTP_SUCCESS, 'an empty header for an empty string');
+    status := CallWith('{"A":1,"B":1,"Name":""}',
+      'Mcp-Param-A-Value: 1'#13#10 + 'Mcp-Param-Who: =?base64??='#13#10);
+    CheckEqual(status, HTTP_SUCCESS, 'the empty string, encoded');
+    status := CallWith('{"A":1,"B":1,"Name":""}', 'Mcp-Param-A-Value: 1'#13#10);
+    CheckEqual(status, HTTP_BADREQUEST, 'an empty string without its header -> 400');
+    CheckErrorCode(client.Content, MCP_ERROR_HEADER_MISMATCH);
+    status := CallWith('{"A":1,"B":1,"Name":""}',
+      'Mcp-Param-A-Value: 1'#13#10 + 'Mcp-Param-Who: =?base64?!!!!?='#13#10);
+    CheckEqual(status, HTTP_BADREQUEST, 'invalid Base64 is not the empty string');
+    CheckErrorCode(client.Content, MCP_ERROR_HEADER_MISMATCH);
+    status := CallWith('{"A":1,"B":1,"Name":"bob"}',
+      'Mcp-Param-A-Value: 1'#13#10 + 'Mcp-Param-Who:'#13#10);
+    CheckEqual(status, HTTP_BADREQUEST, 'an empty header for a value -> 400');
+    CheckErrorCode(client.Content, MCP_ERROR_HEADER_MISMATCH);
+    status := CallWith('{"A":0,"B":1}', 'Mcp-Param-A-Value:'#13#10);
+    CheckEqual(status, HTTP_BADREQUEST, 'an empty header for 0 -> 400');
+    CheckErrorCode(client.Content, MCP_ERROR_HEADER_MISMATCH);
+    status := CallWith('{"A":1,"B":1}',
+      'Mcp-Param-A-Value: 1'#13#10 + 'Mcp-Param-Who:'#13#10);
+    CheckEqual(status, HTTP_BADREQUEST, 'an empty header without its argument -> 400');
+    CheckErrorCode(client.Content, MCP_ERROR_HEADER_MISMATCH);
+    status := CallWith('{"A":1,"B":1,"Name":null}',
+      'Mcp-Param-A-Value: 1'#13#10 + 'Mcp-Param-Who:'#13#10);
+    CheckEqual(status, HTTP_BADREQUEST, 'an empty header for null -> 400');
+    CheckErrorCode(client.Content, MCP_ERROR_HEADER_MISMATCH);
+
+    // sent twice, the header can match only one of the two (B29)
+    status := CallWith('{"a":1,"A":2,"B":1}', 'Mcp-Param-A-Value: 1'#13#10);
+    CheckEqual(status, HTTP_BADREQUEST, 'the header of the first one -> 400');
+    CheckErrorCode(client.Content, MCP_ERROR_HEADER_MISMATCH);
+    Check(PosEx('more than once', client.Content) > 0, 'saying why');
+    status := CallWith('{"a":1,"A":2,"B":1}', 'Mcp-Param-A-Value: 2'#13#10);
+    CheckEqual(status, HTTP_BADREQUEST, 'the header of the second one -> 400');
+
     // a browser asks for these headers first, or it cannot send them; what is
     // asked beside them is not allowed
     transport.CorsOrigins := 'https://app.example.com';

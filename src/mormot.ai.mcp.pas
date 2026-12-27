@@ -1688,13 +1688,28 @@ function McpIsHeaderToken(const aName: RawUtf8): boolean;
 // - returns the value unchanged when it does not carry the markers
 // - the markers are CASE-SENSITIVE per spec: accepting '=?BASE64?x?=' would
 //   rewrite a literal value that a client is required to send encoded
+// - returns '' for an invalid Base64 text between the markers: use
+//   McpTryDecodeHeaderValue to tell it from an encoded empty value
 function McpDecodeHeaderValue(const aValue: RawUtf8): RawUtf8;
+
+/// decode a header value as McpDecodeHeaderValue, checking its Base64 text
+// - returns false if the value has the markers but no valid Base64 between them
+// - '=?base64??=' is the empty value
+function McpTryDecodeHeaderValue(const aValue: RawUtf8;
+  out aDecoded: RawUtf8): boolean;
 
 /// read one request header out of a raw CRLF-separated header block
 // - aName is matched case-insensitively and MUST be passed in UPPERCASE, as
 //   mORMot's FindNameValue expects
-// - returns '' when the header is absent
+// - returns '' when the header is absent, and when it has no value: use
+//   McpFindHeader where the two differ
 function McpHeaderValue(const aHeaders, aName: RawUtf8): RawUtf8;
+
+/// check if a request header was sent, and read its value
+// - aName as for McpHeaderValue
+// - returns true with aValue = '' for a header sent with no value
+function McpFindHeader(const aHeaders, aName: RawUtf8;
+  out aValue: RawUtf8): boolean;
 
 /// parse a complete JSON document received from a client
 // - like TDocVariantData.InitJson, but returns false when anything other than
@@ -3005,6 +3020,33 @@ begin
   end;
 end;
 
+// find the argument aName, ignoring the case as the loader of a typed tool does
+// - aIndex is -1 if it was not sent
+// - returns false if it was sent more than once, whatever the case: the loader
+//   takes every one of them, and a header can match only one, so there is no
+//   telling which value was meant - the check of the arguments and the one of
+//   the headers both refuse it
+function FindArgument(aDoc: PDocVariantData; const aName: RawUtf8;
+  out aIndex: PtrInt): boolean;
+var
+  i: PtrInt;
+begin
+  result := true;
+  aIndex := -1;
+  if (aDoc = nil) or
+     not aDoc^.IsObject then
+    exit;
+  for i := 0 to aDoc^.Count - 1 do
+    if IdemPropNameU(aName, aDoc^.Names[i]) then
+      if aIndex < 0 then
+        aIndex := i
+      else
+      begin
+        result := false;
+        exit;
+      end;
+end;
+
 type
   // walk the arguments along the record they are loaded into, as deep as the
   // schema describes it
@@ -3013,11 +3055,19 @@ type
   TMcpArgumentCheck = object
     Optional: TRawUtf8DynArray;
     Missing, Invalid: RawUtf8;
+    procedure AddInvalid(const aPath, aReason: RawUtf8);
     procedure CheckRecord(aRtti: TRttiCustom; aDoc: PDocVariantData;
       const aPath, aName: RawUtf8; aDepth: integer);
     procedure CheckValue(aRtti: TRttiCustom; const aValue: variant;
       const aPath, aName: RawUtf8; aDepth: integer);
   end;
+
+procedure TMcpArgumentCheck.AddInvalid(const aPath, aReason: RawUtf8);
+begin
+  if Invalid <> '' then
+    Invalid := Invalid + ', ';
+  Invalid := FormatUtf8('%% (%)', [Invalid, aPath, aReason]);
+end;
 
 procedure TMcpArgumentCheck.CheckValue(aRtti: TRttiCustom;
   const aValue: variant; const aPath, aName: RawUtf8; aDepth: integer);
@@ -3053,41 +3103,36 @@ begin
   end
   else
     expected := TMcpSchemaGenerator.ArgumentTypeError(aRtti, aValue, isOptional);
-  if expected = '' then
-    exit;
-  if Invalid <> '' then
-    Invalid := Invalid + ', ';
-  Invalid := FormatUtf8('%% (expected %)', [Invalid, aPath, expected]);
+  if expected <> '' then
+    AddInvalid(aPath, 'expected ' + expected);
 end;
 
 procedure TMcpArgumentCheck.CheckRecord(aRtti: TRttiCustom;
   aDoc: PDocVariantData; const aPath, aName: RawUtf8; aDepth: integer);
 var
-  i, j: PtrInt;
+  i, idx: PtrInt;
   name: RawUtf8;
-  found: boolean;
 begin
   for i := 0 to aRtti.Props.Count - 1 do
   begin
     if aRtti.Props.List[i].Name = '' then
       continue;
     name := LowerCaseU(aRtti.Props.List[i].Name);
-    found := false;
-    // every entry which was SENT for this field: the loader matches names
-    // case-insensitively and takes all of them, so {"limit":1,"Limit":9e9} would
-    // otherwise get its first value checked and its second one loaded
-    if aDoc <> nil then
-      for j := 0 to aDoc^.Count - 1 do
-        if IdemPropNameU(aRtti.Props.List[i].Name, aDoc^.Names[j]) then
-        begin
-          found := true;
-          CheckValue(aRtti.Props.List[i].Value, aDoc^.Values[j],
-            aPath + name, aName + name, aDepth);
-        end;
+    // {"limit":1,"Limit":9e9}: one value would be checked and the other loaded
+    if not FindArgument(aDoc, aRtti.Props.List[i].Name, idx) then
+    begin
+      AddInvalid(aPath + name, 'sent more than once');
+      continue;
+    end;
+    if idx >= 0 then
+    begin
+      CheckValue(aRtti.Props.List[i].Value, aDoc^.Values[idx],
+        aPath + name, aName + name, aDepth);
+      continue;
+    end;
     // absent, not empty: `"query": ""` is a value the caller chose and the
     // tool may well accept it. Only a key that never arrived is missing.
-    if found or
-       (FindPropName(Optional, aName + name) >= 0) then
+    if FindPropName(Optional, aName + name) >= 0 then
       continue;
     if Missing <> '' then
       Missing := Missing + ', ';
@@ -5373,21 +5418,49 @@ begin
   result := true;
 end;
 
-function McpDecodeHeaderValue(const aValue: RawUtf8): RawUtf8;
+function McpTryDecodeHeaderValue(const aValue: RawUtf8;
+  out aDecoded: RawUtf8): boolean;
+var
+  encoded: RawUtf8;
 begin
-  result := aValue;
-  if (length(aValue) > 11) and
+  result := true;
+  if (length(aValue) >= 11) and
      (copy(aValue, 1, 9) = '=?base64?') and
      (copy(aValue, length(aValue) - 1, 2) = '?=') then
-    result := Base64ToBin(copy(aValue, 10, length(aValue) - 11));
+  begin
+    encoded := copy(aValue, 10, length(aValue) - 11);
+    aDecoded := Base64ToBin(encoded);
+    // encoded again: Base64ToBin returns '' for an invalid text, but takes any
+    // characters for the final padding
+    result := BinToBase64(aDecoded) = encoded;
+    if not result then
+      aDecoded := '';
+  end
+  else
+    aDecoded := aValue;
+end;
+
+function McpDecodeHeaderValue(const aValue: RawUtf8): RawUtf8;
+var
+  decoded: RawUtf8; // not result: it may be the variable passed as aValue
+begin
+  McpTryDecodeHeaderValue(aValue, decoded);
+  result := decoded;
 end;
 
 function McpHeaderValue(const aHeaders, aName: RawUtf8): RawUtf8;
+begin
+  McpFindHeader(aHeaders, aName, result);
+end;
+
+function McpFindHeader(const aHeaders, aName: RawUtf8;
+  out aValue: RawUtf8): boolean;
 var
   p: PUtf8Char;
   len: PtrInt;
 begin
-  result := '';
+  result := false;
+  aValue := '';
   if (aHeaders = '') or
      (aName = '') then
     exit;
@@ -5396,8 +5469,10 @@ begin
   p := FindNameValuePointer(pointer(aHeaders), pointer(aName + ': '), len);
   if p = nil then
     p := FindNameValuePointer(pointer(aHeaders), pointer(aName + ':'), len);
-  if p <> nil then
-    FastSetString(result, p, len);
+  if p = nil then
+    exit;
+  FastSetString(aValue, p, len);
+  result := true;
 end;
 
 // Mcp-Param-<Name>: the tool's own inputSchema decides which arguments are
@@ -5410,8 +5485,8 @@ var
   mirrored: TMcpHeaderParamDynArray;
   params, args, node: PDocVariantData;
   i, k, idx: PtrInt;
-  headerValue, bodyValue: RawUtf8;
-  hasBodyValue: boolean;
+  headerRaw, headerValue, bodyValue: RawUtf8;
+  hasBodyValue, hasHeader: boolean;
   value, argsValue: variant;
   headerNum, bodyNum: Int64;
 begin
@@ -5444,7 +5519,14 @@ begin
       // case-insensitive on purpose, unlike `arguments` itself: the record
       // loader of a typed tool takes "A" for the schema property "a", so the
       // header must be compared with the value the tool will read
-      idx := node^.GetValueIndex(mirrored[i].Path[k]);
+      if not FindArgument(node, mirrored[i].Path[k], idx) then
+      begin
+        aErrorMsg := FormatUtf8('Header mismatch: %% cannot be compared, the ' +
+          'argument % was sent more than once', [MCP_PARAM_HEADER_PREFIX,
+          mirrored[i].Name, mirrored[i].Path[k]]);
+        result := false;
+        exit;
+      end;
       if idx < 0 then
       begin
         node := nil;
@@ -5460,13 +5542,15 @@ begin
       else
         node := _Safe(node^.Values[idx]);
     end;
-    headerValue := McpHeaderValue(aHeaders,
-      UpperCase(MCP_PARAM_HEADER_PREFIX + mirrored[i].Name));
+    // sent with no value is the empty string, which is a value: a header not
+    // sent at all is something else
+    hasHeader := McpFindHeader(aHeaders,
+      UpperCase(MCP_PARAM_HEADER_PREFIX + mirrored[i].Name), headerRaw);
     if not hasBodyValue then
     begin
-      // no value in the body: a header claiming one is exactly the split
-      // source of truth -32020 exists to prevent
-      if headerValue <> '' then
+      // no value in the body: a header claiming one, be it the empty string, is
+      // exactly the split source of truth -32020 exists to prevent
+      if hasHeader then
       begin
         aErrorMsg := 'Header mismatch: ' + MCP_PARAM_HEADER_PREFIX +
           mirrored[i].Name + ' was sent but the argument is absent';
@@ -5475,21 +5559,29 @@ begin
       end;
       continue;
     end;
-    if headerValue = '' then
+    if not hasHeader then
     begin
       aErrorMsg := 'Header mismatch: missing required header ' +
         MCP_PARAM_HEADER_PREFIX + mirrored[i].Name;
       result := false;
       exit;
     end;
-    headerValue := McpDecodeHeaderValue(headerValue);
+    if not McpTryDecodeHeaderValue(headerRaw, headerValue) then
+    begin
+      aErrorMsg := 'Header mismatch: ' + MCP_PARAM_HEADER_PREFIX +
+        mirrored[i].Name + ' is not valid Base64';
+      result := false;
+      exit;
+    end;
     if VarIsEmptyOrNull(value) then
       bodyValue := ''
     else
       bodyValue := VariantToUtf8(value); // integer/boolean -> canonical text
     // "When validating integer parameter values, servers SHOULD compare the
     // header value and the body value NUMERICALLY rather than as strings"
-    if ToInt64(headerValue, headerNum) and
+    // - not an empty header: ToInt64 reads it as 0 on a 32-bit target
+    if (headerValue <> '') and
+       ToInt64(headerValue, headerNum) and
        ToInt64(bodyValue, bodyNum) then
     begin
       if headerNum <> bodyNum then

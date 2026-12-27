@@ -1264,6 +1264,10 @@ begin
     Verify('{"Lines":{"Name":"a","Qty":1}}', 'lines (expected an array)', false);
     Verify('{"Lines":[null]}', 'lines[0] (expected an object)', false);
     Verify('{"Main":"a"}', 'main (expected an object)', false);
+    // sent twice (B29)
+    Verify('{"Lines":[{"Name":"a","Qty":1,"qty":2}]}',
+      'lines[0].qty (sent more than once)', false);
+    Verify('{"Lines":[],"lines":[]}', 'lines (sent more than once)', false);
     // a path is checked when it is declared
     Unknown('Lines.Nope');
     Unknown('Lines.Name.x');
@@ -3775,6 +3779,7 @@ procedure TTestMcpCore.HeaderMirroringIsConstrained;
 var
   tool: TCalcTool;
   mirrored: TMcpHeaderParamDynArray;
+  value: RawUtf8;
 
   // does collecting the annotations of this schema raise?
   function Rejects(const aSchemaJson: RawUtf8): boolean;
@@ -3804,6 +3809,23 @@ begin
   CheckEqual(McpDecodeHeaderValue('=?base64?SGVsbG8=?='), 'Hello', 'sentinel decoded');
   CheckEqual(McpDecodeHeaderValue('=?BASE64?SGVsbG8=?='), '=?BASE64?SGVsbG8=?=',
     'the markers are case-sensitive: an uppercase one is a literal value');
+  Check(McpTryDecodeHeaderValue('=?base64??=', value) and (value = ''),
+    'the empty value, encoded');
+  Check(not McpTryDecodeHeaderValue('=?base64?!!!!?=', value), 'not Base64');
+  Check(McpTryDecodeHeaderValue('=?base64?SGVsbA==?=', value) and (value = 'Hell'),
+    'padded');
+  Check(not McpTryDecodeHeaderValue('=?base64?SGVsbA!!?=', value) and (value = ''),
+    'padded with something else');
+  Check(McpTryDecodeHeaderValue('', value) and (value = ''), 'the empty value');
+
+  // --- a header with no value is not an absent one ---
+  Check(McpFindHeader('Mcp-Param-Who:'#13#10'X: 1', 'MCP-PARAM-WHO', value) and
+    (value = ''), 'sent with no value');
+  Check(McpFindHeader('X: 1'#13#10'Mcp-Param-Who: '#13#10, 'MCP-PARAM-WHO', value) and
+    (value = ''), 'sent with a blank');
+  Check(McpFindHeader('Mcp-Param-Who: bob', 'MCP-PARAM-WHO', value) and
+    (value = 'bob'), 'sent with a value');
+  Check(not McpFindHeader('Mcp-Param-Whom: bob', 'MCP-PARAM-WHO', value), 'not sent');
 
   // --- collecting from a schema ---
   mirrored := McpCollectHeaderParams(_JsonFast(
@@ -4161,9 +4183,16 @@ begin
     Check(PosEx('"isError":true', response) > 0, 'a missing argument is isError');
     Check(PosEx('-32602', response) = 0, '... not a protocol error');
 
-    // the loader takes EVERY case-variant key, so the check must see every one
+    // the loader takes EVERY case-variant key, so an argument sent twice is
+    // refused (B29), be the values valid or not
     response := Call(3, 'calc', '{"A":1,"a":"x","B":1}');
-    Check(PosEx('"isError":true', response) > 0, 'a second, case-variant key is checked too');
+    Check(PosEx('"isError":true', response) > 0, 'a case-variant key is refused');
+    response := Call(38, 'calc', '{"A":1,"a":2,"B":1}');
+    Check(PosEx('- a (sent more than once)', response) > 0, 'valid values too');
+    response := Call(39, 'calc', '{"A":1,"B":1,"B":1}');
+    Check(PosEx('- b (sent more than once)', response) > 0, 'the same key twice');
+    response := Call(40, 'calc', '{"A":1,"B":1,"Other":1,"other":2}');
+    Check(PosEx('1 + 1 = 2', response) > 0, 'not judged if the tool has no such field');
 
     // an enumeration may come as its ordinal or its name
     response := Call(4, 'edge', '{"Mode":1}');

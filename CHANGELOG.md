@@ -43,6 +43,18 @@ the full reports of the inference engine are in
   `TMcpStreamableHttpTransport` allows the `Mcp-Param-*` headers it is asked for. Before, a
   browser could not call a tool using `MirrorToHeader`, even from a listed origin.
 
+- **Breaking change: a typed tool refuses an argument sent twice** (B29), whatever its
+  case, e.g. `lines[0].qty (sent more than once)` for `{"Qty":1,"qty":2}`: the record loader
+  reads all of them, so the `Mcp-Param-*` check could compare the header with one value and
+  the tool run with the other. That check refuses it too, with `-32020`, for the mirrored
+  arguments of any tool. Fields the tool does not declare are still not judged; a tool
+  implementing `IMcpTool` itself checks its other arguments itself.
+
+- **An empty `Mcp-Param-*` header is the empty string, not an absent header** (B29): it is
+  accepted for an argument `""`, which could not be sent before, and refused if the argument
+  is absent or `null`. `=?base64??=` is decoded as the empty string, and invalid Base64 is
+  refused where it was read as one. New: `McpFindHeader`, `McpTryDecodeHeaderValue`.
+
 - **FPC 3.2.4 is the only FPC target.** 3.2.4 is released; FPC 3.2.2 is no longer built or
   tested (`scripts/fpc-env.sh`, `CONCEPT.md` §1). Earlier measurements taken with 3.2.2 stay
   in the documents as recorded.
