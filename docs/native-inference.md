@@ -6495,6 +6495,55 @@ named, that `EnqueueLinearIds` checked none of the buffers, nor y over x, nor th
 x, and that the Qwen3.5 test only asked for some launch side by side instead of their exact
 count.
 
+### The CPU backend against llama.cpp, memory bandwidth and sgemm (2026-12-31)
+
+Backlog B34, step 1. llama.cpp b12977 (official Windows CPU builds) and `llm-bench` on the same
+files, 512 prompt tokens, then 128 new ones at depth 512; five rounds, the programs alternating
+within each round, medians in tokens/s, power throttling off for both. `llm-bench` with its
+default KV cache (floats), in brackets with `LAI_KV_F16=1`; `llama-bench` with its defaults. FPC
+3.2.4 on the i9-14900K (Windows), FPC 3.3.1 on the Snapdragon X. The i9 was in use for other work
+(editors, agents), not for other measurements.
+
+| Computer, model | Threads | Prefill: ours | llama.cpp | Ratio | Decode: ours | llama.cpp | Ratio |
+|---|---|---|---|---|---|---|---|
+| i9, Qwen3-0.6B Q8_0 | 16 | 785 (793) | 680 | 1.15 | 63.6 (67.9) | 81.0 | 0.79 (0.84) |
+| | 22 | 823 (855) | 817 | 1.01 | 64.6 (67.6) | 75.8 | 0.85 (0.89) |
+| i9, Qwen3-30B-A3B Q4_K_M | 16 | 82.9 (81.5) | 130.8 | 0.63 | 16.0 (16.3) | 21.8 | 0.73 (0.75) |
+| | 22 | 89.7 (91.1) | 156.0 | 0.58 | 16.1 (16.2) | 23.9 | 0.67 (0.68) |
+| i9, gpt-oss-20b MXFP4 | 16 | 127.1 (127.5) | 100.5 | 1.26 | 20.3 (20.8) | 21.8 | 0.93 (0.95) |
+| | 22 | 143.0 (143.6) | 122.1 | 1.17 | 21.0 (21.1) | 22.2 | 0.95 (0.95) |
+| Snapdragon X, Qwen3-0.6B Q8_0 | 8 | 547 (557) | 1,097 | 0.50 | not usable | | |
+
+- *Snapdragon decode:* between 38 and 61 tokens/s within one series, the read bandwidth fell from
+  100 to 47 GB/s between two runs of `cpu-bench`: the laptop clocks down under load. The prefill
+  ratio was 0.45 in a first series and 0.50 in the one of the table.
+- *Memory bandwidth* (`demos/infer/cpu-bench`, new): i9 read 69 to 72 GB/s and triad 60 to 68
+  GB/s, with 8, 16 and 22 threads alike. Snapdragon read 100, triad 68 GB/s before it clocks down.
+- *Decode against the bandwidth of the i9:* the weights read per token, from the tensor sizes of
+  the files (of the experts the chosen share), at 72 GB/s; the KV cache is not counted, so the
+  real ceiling is somewhat lower:
+
+  | Model | Weights per token | Ceiling | Ours | llama.cpp |
+  |---|---|---|---|---|
+  | Qwen3-0.6B Q8_0 | 0.63 GB | 114 tokens/s | 57 % | 71 % |
+  | Qwen3-30B-A3B Q4_K_M | 1.92 GB | 38 tokens/s | 43 % | 64 % |
+  | gpt-oss-20b MXFP4 | 2.58 GB | 28 tokens/s | 75 % | 79 % |
+
+- *Products of 512 rows*, `Linear` with F32 weights against `cblas_sgemm` of OpenBLAS 0.3.34,
+  GFLOP/s, results equal within 2e-5 absolute:
+
+  | Inputs x outputs | i9: ours | sgemm | Ratio | Snapdragon: ours | sgemm | Ratio |
+  |---|---|---|---|---|---|---|
+  | 1024 x 1024 | 507 | 511 | 0.99 | 163 | 440 | 0.37 |
+  | 1024 x 3072 | 603 | 925 | 0.65 | 169 | 468 | 0.36 |
+  | 3072 x 1024 | 514 | 961 | 0.54 | 146 | 451 | 0.32 |
+  | 4096 x 4096 | 553 | 988 | 0.56 | 158 | 481 | 0.33 |
+
+- *Against the proposed gates* (decode 0.9 of llama.cpp or 80 % of the bandwidth; float kernel 0.7
+  of sgemm): the decode of gpt-oss-20b passes, that of both Qwen3 models does not; the float kernel
+  passes in one of four shapes on the i9 and in none on the Snapdragon. The gaps are backlog B35.
+- *Not measured:* the M5 Pro (off) and Linux on the i9.
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further

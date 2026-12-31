@@ -1,7 +1,7 @@
 # Backlog — native Inferenz und Umfeld
 
 Offene Themen, jedes so beschrieben, dass ein Agent ohne Vorwissen aus dieser Session
-loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-22.
+loslegen kann. Reihenfolge = grobe Priorität. Stand 2026-12-31.
 
 Erledigte Einträge stehen mit ihrer Nummer (B…, D…) in [`CHANGELOG.md`](../CHANGELOG.md) unter
 „[Unreleased]“, bis zum Release; danach in der Datei des Release unter
@@ -33,8 +33,8 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
 ## B30 — Spracherkennung (ASR): Qwen3-ASR, dann Parakeet (aufgenommen 2026-12-07)
 
 Lokal transkribieren mit der eigenen Engine. Plan, Fakten und Scheiben:
-[`native-asr.md`](native-asr.md) (Recherche mit Fable, Plan von Codex geprüft). Arbeit im
-Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07, A5 Schritt 1 und A6 seit 2026-12-16 in main).
+[`native-asr.md`](native-asr.md) (Recherche mit Fable, Plan von Codex geprüft). Alles Fertige
+liegt in main.
 
 - **Phase A, Qwen3-ASR** (0.6B, dann 1.7B; Apache-2.0): Audio-Encoder + Qwen3-Decoder über
   `CreateStack`/`ForwardEmbeds`. Scheiben A0 Testaudio, A1 Audio-Vorstufe, A2 Decoder mit
@@ -194,8 +194,7 @@ Worktree `D:\Projekte\landrixai-asr`, Branch `feat/asr-b` (A0-A4 seit 2026-12-07
   (2026-12-07).
 - **Entschieden:** die Aufnahmen (`tests/data/asr/`) sind die eigene Stimme des
   Nutzers, CC0 1.0 (2026-12-07, `de_dictation` 2026-12-17, NOTICE).
-- **Offen beim Nutzer:** Live-Diktat (Streaming) erst nach A4/B3 entscheiden; Canary 1B v2 nach
-  Phase B?
+- **Offen beim Nutzer:** Canary 1B v2 als weiteres Modell?
 
 ## B31 — Prefill über die Matrix-Einheiten der GPU (aufgenommen 2026-12-14, flydevs Messung)
 
@@ -427,7 +426,6 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   - Token-Hashes auf beiden Builds gleich und gleich wie bei 0.1.0.
   - Der Fehlschlag von `HalfWritingKernelsMatchPlain` (Fall #15, `addnorm` 2 × 2048) auf der
     RX 9060 XT ist mit PR #7 von flydev behoben (gemergt 2026-12-21), siehe CHANGELOG.
-- **Offen P3:** CUDA über Tensor-Core-`mma`.
 - **Messen:** pp512 gegen llama.cpp auf der RTX (Bench-Ordner `D:\Temp\ai-infer\flybench`
   mit `llama-bench.exe` b12977 und der Modelldatei). Eine AMD-Karte haben wir nicht; flydev
   misst nach (siehe oben, 2026-12-18).
@@ -483,9 +481,14 @@ Arbeit bleibt je Token für die CPU? Ohne diese Zahl ist Stufe 4 nicht zu beurte
   das Programm schreibt die Chunk-Längen mit, damit jede Wahl ihrer Schicht und ihrem Token
   zuzuordnen ist. Ausgabe je Lauf als JSONL (Modell, Datei-Hash, Prompt-Id, Phase
   Prefill/Decode, Schicht, Token, Ids). Die Auswertung liest nur diese Dateien, kein Modell.
+- *Vorher nötig (2026-12-31, am Code geprüft):* `TDecoderRouteTape` hält Ids und Gewichte nur in
+  `protected`-Feldern (`fChosen`, `fWeights`); öffentlich sind `Clear`, `Add`, `Mode`, `Pending` und die
+  Zähler des Abspielens. Zuerst einen lesenden Zugang ergänzen (Ids und Gewichte je geroutetem
+  Token, dazu die Zahl der Experten je Token), mit Test gegen eine über `Add` bekannte Folge.
 - *Modelle:* Qwen3-30B-A3B Q4_K_M und gpt-oss-20b (beide laufen heute); Qwen4-35B-A3B, sobald
   es lädt (Stufe 3) - seine Verteilung zählt, die anderen zeigen nur, ob die Methode trägt.
-- *Prompts:* die acht deutschen Aufgaben aus D8, dazu je zwei Code-Agent-Verläufe mit
+- *Prompts:* die acht deutschen Aufgaben aus D8 (`tests/data/route-stats/prompts-d8.json`, seit
+  2026-12-31 im Repo), dazu je zwei Code-Agent-Verläufe mit
   Tool-Aufrufen und zwei lange Dokumente (32K). Mindestens 20 Gespräche, 256-1024 erzeugte
   Tokens je Antwort. Zwei Hälften: aus der einen entsteht ein Profil, gemessen wird auf der
   anderen (sonst misst man das Auswendiglernen der Prompts).
@@ -576,8 +579,237 @@ Arbeit bleibt je Token für die CPU? Ohne diese Zahl ist Stufe 4 nicht zu beurte
 - *Lizenz:* Strata steht unter MIT; als Ideengeber in die Tabelle „Vorlagen und Lizenzen“ in
   `native-inference.md` aufnehmen, bevor etwas daraus entsteht. Die Modelle haben eigene
   Lizenzen.
-- *Nächster Schritt:* Stufe 1 (ein Demo-Programm und eine Auswertung, kein Kernel). Stufen 2
+- *Nächster Schritt:* Stufe 1 nach dem Arbeitsauftrag unten, erweitert um den Nachtrag zu
+  inferrax (ein Demo-Programm und eine Auswertung, kein Kernel). Stufen 2
   und 3 können parallel beginnen, sie hängen nicht an der Messung.
+
+### Nachtrag 2026-12-31 — inferrax als zweite Vorlage: Fehlgriffe nachladen statt auf der CPU rechnen
+
+Kein Auftrag, Ergänzung zu den Stufen 1 und 4. Vorlage: inferrax
+(github.com/erfanzar/inferrax, MIT, gelesen bei `cf96bb0`). Gelesen wurden dort
+`src/experts.rs` (Datenstrukturen, `schedule`, `touch`, `pick_eviction_victim_for`,
+`alloc_slab_slice`, `resolve`, `read_job`), `src/checkpoint.rs` (`open`, `prefetch_expert`,
+`release_file_cache`) und das README in Auszügen - **nicht** die Metal-Kernel (`native/`),
+die Modell-Graphen, `scheduler.rs` und nichts nachgemessen (alle Zahlen sind Angaben des
+Autors auf M5 Max / M5 Pro). Rund 82 000 Zeilen Rust, nur Apple Silicon, wenige Commits.
+Alles unten ist vor einer Entscheidung am Code zu prüfen.
+
+- *Unterschied zu Strata:* Strata hält alle Experten im RAM und lässt die CPU rechnen, was
+  nicht auf der Karte liegt. inferrax hält die Experten **nur in der Datei** (SafeTensors
+  per mmap, je Tensor nur Shard, Byte-Bereich, Typ und Form) und **lädt einen verfehlten
+  Experten nach**: Lese-Threads schreiben seine zwei bis drei Bereiche (Gewichte, Scales,
+  Biases) mit `pread` direkt in einen Platz des GPU-Pools, die Schicht wartet darauf
+  (`resolve` blockiert auf dem Kanal). Gerechnet wird immer auf der GPU, die CPU rechnet
+  keinen Experten. Der Engpass ist damit der Lesedurchsatz, nicht der Umweg über den Host.
+- *Der Cache im Einzelnen:* Schlüssel (Tensorname, Experten-Id), Grenze in Bytes, die auch
+  laufende Ladevorgänge mitzählt. Verdrängung in zwei Segmenten (SLRU): ein neuer Eintrag
+  steht auf Probe, erst der zweite Zugriff schützt ihn (geschützter Teil rund 75 % des
+  Budgets) - ein einmaliger Durchlauf über viele Experten räumt den heißen Kern nicht ab.
+  Ab 256 MiB Budget dazu LFU: 16-Bit-Zähler je (Tensor, Experte), alle 65 536 Operationen
+  halbiert; verdrängt wird der seltenste aus 16 Kandidaten vom Kopf der Liste. Die Zähler
+  liegen in einer Tabelle je Tensor und überleben die Verdrängung (vermutlich das
+  „Ghost-LFU“ des README). Verkettung über u32-Indizes
+  in einem kompakten Feld, getrennt von den Nutzdaten.
+- *Speicher:* Slabs von 64 bis 256 MiB mit einer Größenklasse je Slab, Plätze in Vielfachen
+  von 256 Bytes, freie Plätze je Größe. Ein verdrängter Platz gleicher Größe geht direkt an
+  den neuen Experten (keine Allokation im laufenden Betrieb). Die Experten der Schicht, die
+  gerade rechnet, sind gegen Verdrängung gesperrt (`pinned_prefix`). Je Tensor eine feste
+  Tabelle mit 512 Einträgen (GPU-Adresse, Länge) für den Kernel - das entspricht unserer
+  geplanten Belegungstabelle, begrenzt aber auf 512 Experten je Schicht.
+- *Überlappung:* Der Router läuft zuerst; die Treffer rechnet die GPU sofort, die Fehlgriffe
+  liest der Pool währenddessen (`prefetch_experts_3`, im README „hit/miss GPU-I/O overlap“).
+  Nach einer Verdrängung baut der Cache 128 Treffer lang keine indirekten Tabellen
+  (`resume_at_hit`), damit er im Umbruch nicht zusätzlich Arbeit erzeugt.
+- *Datei und Betriebssystem:* sequenzielles Vorauslesen auf den Lese-Handles abgeschaltet
+  (`F_RDAHEAD` 0), `F_NOCACHE` nur auf Wunsch - der Seiten-Cache des Systems dient als
+  zweite Stufe hinter dem Pool. Nach dem Packen in GPU-Puffer gibt `release_file_cache` die
+  Seiten des mmap frei (`msync` mit `MS_INVALIDATE`).
+
+**Folgen für diesen Eintrag**
+
+- *Stufe 1, zusätzliche Strategie und Kennzahl:* neben festem Profil, LFU mit Abklingen und
+  Orakel eine vierte Strategie „SLRU + LFU-Stichprobe“ nach inferrax (Parameter wie oben).
+  Zu Kennzahl 3 kommen die Bytes, die je Token **nachzuladen** wären, getrennt nach „liegt
+  im RAM“ und „muss von der SSD“ (Median, 90. und 99. Perzentil). Das Band aus `RouteTape`
+  reicht dafür, es braucht kein neues Programm.
+- *Stufe 1, zweites Zeitmodell:* Zeit je Token = GPU-Zeit + verfehlte Bytes / Durchsatz des
+  Hochladens (Host -> VRAM) + Anteil von der SSD / Lesedurchsatz. Beide Durchsätze vorher
+  auf dem RTX-Rechner messen (ein Puffer in der Größe eines Experten, 1000 Wiederholungen;
+  NVMe mit kalten und warmen Seiten). Die Schwelle für Stufe 4 gilt dann für das bessere
+  der beiden Modelle.
+- *Stufe 4, Variante b (neu):* Fehlgriffe nicht auf der CPU rechnen, sondern in einen Platz
+  auf der Karte laden und dort rechnen. Vorteil: kein Host-Umweg im Graph, keine CPU-Kernel
+  für neue Formate, ein Rechenweg statt zwei (Prüfstein bleibt „Logits gleich“). Nachteil:
+  Ein Token mit vielen Fehlgriffen wartet auf Hochladen und Lesen; auf einer Karte mit
+  eigenem Speicher kommt zum Lesen der Weg über PCIe dazu, den inferrax nicht hat.
+  Zwischenform für Rechner mit genug RAM: Experten im RAM wie bei Strata, aber Fehlgriff =
+  Hochladen statt CPU-Rechnung. Welche Variante trägt, entscheidet Stufe 1.
+- *Korrektur zu „Nur für Karten mit eigenem Speicher“:* Das gilt für Variante a (GPU/CPU
+  aufteilen). Variante b hat auch bei geteiltem Speicher einen Zweck: ein Modell, das
+  größer ist als der Speicher des Rechners, mit den Experten auf der SSD (inferrax nennt
+  95B in rund 23 GiB). Auf dem Mac geht das über Vulkan nur, wenn der Platz im Pool ohne
+  Kopie beschrieben werden kann - zu prüfen.
+- *Ohne GPU-Bezug übernehmbar (Ideen, kein Code):* Tensor-Verzeichnis mit Byte-Bereichen
+  statt geladener Tensoren (`mormot.ai.infer.loader.safetensors` und `.gguf` prüfen, was
+  davon schon da ist), Lese-Pool mit Positionslesen (`pread`; Windows: `ReadFile` mit
+  Offset), SLRU/LFU, Slab-Verwaltung, Schicht-Sperre.
+- *Nicht übertragbar:* GPU-Puffer ohne Kopie über mmap-Bereichen (nur geteilter Speicher);
+  die macOS-Aufrufe (`F_RDAHEAD`, `F_NOCACHE`, `F_RDADVISE`) - unter Linux
+  `posix_fadvise` (`RANDOM`, `WILLNEED`, `DONTNEED`), unter Windows
+  `FILE_FLAG_RANDOM_ACCESS`; die Struktur von `checkpoint.rs` (5230 Zeilen, Lader und
+  Sonderfälle je Modell vermischt).
+- *Gegenproben für den Cache (zusätzlich zu Stufe 4):* ein Band mit einmaligem Durchlauf
+  über alle Experten darf die geschützten Einträge nicht verdrängen; ein Experte der
+  gesperrten Schicht darf nie Opfer sein; ein Ladefehler (abgeschnittene Datei) muss als
+  Fehler ankommen und das reservierte Budget freigeben. inferrax hat zu allen dreien Tests
+  in `experts.rs` - als Liste der Fälle lesen, nicht übernehmen.
+- *Lizenz:* inferrax steht unter MIT (Copyright Erfan Zare Chavoshi); das mitgelieferte
+  `vendor/surgecore` steht laut seiner `Cargo.toml` unter Apache-2.0 und wurde nicht gelesen. Als Ideengeber in die
+  Tabelle „Vorlagen und Lizenzen“ in `native-inference.md` aufnehmen, bevor etwas daraus
+  entsteht.
+- *Nächster Schritt:* unverändert Stufe 1, erweitert um die vierte Strategie, die
+  Nachlade-Bytes und die zwei Durchsatz-Messungen.
+
+### Arbeitsauftrag Stufe 1: Messung für den Experten-Cache
+
+**Stand beim Ablegen (2026-12-31):** Der Text unten ist der Auftrag im Wortlaut, nur die Überschriften
+sind eingerückt. Er beschreibt den Stand vor dem Ablegen; überholt sind:
+
+- *Schritt 0:* Der Nachtrag steht schon hier (direkt über diesem Auftrag). Offen ist nur die Zeile
+  für inferrax in der Tabelle in `native-inference.md`.
+- *D8-Texte:* liegen seit 2026-12-31 in `tests/data/route-stats/prompts-d8.json`, den Nutzer nicht mehr
+  danach fragen. Es fehlen die Code-Agent-Verläufe und die langen Dokumente.
+
+Stand 2026-12-31, geschrieben gegen `d84051f` (mormot2-ai). Auftrag für einen Agenten im Repo,
+ohne Vorwissen aus der Session, in der er entstand.
+
+#### Ziel
+
+Eine Zahl, mit der der Nutzer über B33 Stufe 4 entscheiden kann: Wie viel Tempo bleibt, wenn
+nur ein Teil der Experten eines MoE-Modells auf der Karte liegt - einmal mit den Fehlgriffen
+auf der CPU (Variante a, Strata), einmal mit Nachladen auf die Karte (Variante b, inferrax)?
+
+**Nicht Teil des Auftrags:** kein neuer Kernel, keine Änderung an CUDA-, Vulkan- oder
+CPU-Rechenwegen, kein Experten-Cache in der Engine, keine Stufe 2 bis 5. Der Auftrag endet mit
+einem Bericht; über Stufe 4 entscheidet der Nutzer.
+
+#### Zuerst lesen
+
+1. `docs/backlog.md`: der Kopf (Regeln für jeden Eintrag) und B33 ganz, vor allem Stufe 1.
+2. Den Nachtrag `B33-Nachtrag-inferrax.md` (liegt diesem Auftrag bei).
+3. `src/infer/mormot.ai.infer.decoder.pas`: `TDecoderRouteTape`, `TDecoderRouteMode`,
+   `TDecoderModel.Route`, die Felder `Experts` und `ExpertsUsed` der Konfiguration.
+4. `demos/infer/llm-bench.lpr` (Aufbau eines Demo-Programms, Schalter `LAI_ROUTE_HOST`).
+5. `tests/test.infer.qwen3.pas` und `tests/test.infer.cuda.pas`: wie die Tests das Band nutzen.
+
+#### Schritt 0 — Nachtrag einpflegen
+
+Den Text aus `B33-Nachtrag-inferrax.md` unverändert ans Ende von B33 in `docs/backlog.md`
+setzen (nach dem letzten Punkt „Nächster Schritt“, vor `## B22`). inferrax als Ideengeber in
+die Tabelle „Vorlagen und Lizenzen“ in `docs/native-inference.md` aufnehmen (MIT, gelesen bei
+`cf96bb0`, nur Ideen). Eigener Commit.
+
+#### Schritt 1 — Aufzeichnen: `demos/infer/route-stats`
+
+- **Lücke im Band:** `TDecoderRouteTape` hält `fChosen` und `fWeights` nur `protected`. Einen
+  lesenden Zugang ergänzen (Zahl der aufgezeichneten Tokens, Zeiger auf Ids und Gewichte),
+  ohne das Verhalten von `drmRecord`/`drmReplay` zu ändern. Vorschlag, im Stil der Klasse.
+- **Programm:** lädt ein Modell, hängt ein Band im Modus `drmRecord` an, lässt Prompts aus
+  einem Ordner laufen (Chat-Template des Modells, Greedy) und schreibt je Lauf eine JSONL-Datei.
+- **Zuordnung:** Das Band kennt weder Schicht noch Token, nur die Reihenfolge (Schicht für
+  Schicht, die Zeilen eines Chunks der Reihe nach). Das Programm schreibt deshalb je
+  `Forward` die Zahl der Zeilen mit und rechnet daraus Schicht und Token zurück. Bei Gemma 4
+  (`dfDenseMoe`) und gemischten Modellen nur die Schichten mit Experten zählen.
+- **Kopfzeile je Datei:** Modell, Datei-Hash, Format der Experten, `Experts`, `ExpertsUsed`,
+  Zahl der Schichten mit Experten, Bytes eines Experten (Gate + Up + Down samt Biases, so wie
+  geladen), Bytes des dichten Teils, Bytes des KV-Cache je Token.
+- **Zeilen:** Prompt-Id, Phase (Prefill/Decode), Schicht, Token, Ids, Gewichte.
+- **Backend:** zuerst klären und im Bericht festhalten, ob das Band auch auf CUDA mit Wahl auf
+  dem Host aufzeichnet (`RouteOnDevice` aus). Wenn ja, damit aufnehmen (39 statt 16 Tokens/s
+  bei Qwen3-30B-A3B), sonst CPU.
+- **Modelle:** Qwen3-30B-A3B Q4_K_M und gpt-oss-20b.
+- **Prompts:** die acht deutschen Aufgaben aus D8 (Liste in B4, „Vergleich D8“), je zwei
+  Code-Agent-Verläufe mit Tool-Aufrufen, zwei lange Dokumente (32K). Mindestens 20
+  Gespräche, 256 bis 1024 erzeugte Tokens je Antwort. **Offen:** Die Texte von D8 liegen nicht
+  im Repo. Zuerst den Nutzer danach fragen; ohne Antwort neu schreiben. Ablage unter
+  `tests/data/route-stats/` (keine Kundendaten, keine fremden Texte mit unklarer Lizenz).
+- **Teilung:** Gespräche fest in zwei Hälften teilen (Liste im Repo), Hälfte A für Profile,
+  Hälfte B für die Messung.
+
+#### Schritt 2 — Auswerten
+
+Ein zweites Programm (oder ein Modus desselben), das nur die JSONL-Dateien liest, kein Modell.
+In Pascal, die Logik in einer eigenen Unit mit Tests in der Infer-Suite.
+
+- **Einheit des Cache:** ein Experte einer Schicht (alle seine Matrizen zusammen). Ein Budget
+  über alle Schichten gemeinsam. Plätze = (VRAM-Budget − dichter Teil − KV-Cache für den
+  längsten Kontext − 1 GB Reserve) / Bytes eines Experten. Budgets: 8, 12, 16 und 24 GB.
+- **Strategien:**
+  1. festes Profil aus Hälfte A (die häufigsten Experten, kein Austausch);
+  2. LFU mit Abklingen (Halbierung alle 65 536 Zugriffe);
+  3. SLRU + LFU-Stichprobe nach inferrax: Probe- und Schutzsegment, Schutz ab dem zweiten
+     Zugriff, Schutzsegment höchstens 75 % der Plätze, Opfer = der seltenste aus 16 Kandidaten
+     vom Kopf der Liste, Zähler überleben die Verdrängung;
+  4. Orakel (Belady) als Obergrenze.
+  Für 2 bis 4 jeweils mit leerem Start und mit Start aus dem Profil. Die Experten der Schicht,
+  die gerade rechnet, werden nie verdrängt. Ausgetauscht wird nur zwischen Tokens.
+- **Kennzahlen**, getrennt nach Prefill und Decode, je Modell, Budget und Strategie:
+  1. je Schicht der Anteil der Aufrufe, den die N häufigsten Experten decken;
+  2. Trefferquote;
+  3. je Token die Zahl verfehlter Experten und ihre Bytes (Median, 90. und 99. Perzentil);
+  4. Anteil der (Token, Schicht)-Paare ohne Fehlgriff;
+  5. Zahl der Schichten mit mindestens einem Fehlgriff je Token (Median, 90., 99. Perzentil).
+- **Zwei Zeitmodelle:**
+  - *a (CPU rechnet):* GPU-Zeit + Schichten mit Fehlgriff × Kosten eines Host-Umwegs +
+    verfehlte Bytes / Durchsatz der CPU-Kernel. Anhaltswerte und ihre Herkunft: B33 Stufe 1.
+  - *b (Nachladen):* GPU-Zeit + verfehlte Bytes / Durchsatz Host → VRAM; dazu eine zweite
+    Spalte, in der die verfehlten Bytes zusätzlich von der SSD kommen. Durchsätze aus Schritt 3.
+  Ausgabe je Zeile: Tokens/s im Median und im 99. Perzentil, daneben das Tempo mit vollem VRAM
+  und das reine CPU-Tempo.
+- **Gegenproben (Pflicht, als Tests):**
+  - gleichverteilt zufällige Wahl → Trefferquote ≈ Plätze / Experten;
+  - immer dieselben k Experten → 100 %, sobald k Plätze da sind;
+  - ein einmaliger Durchlauf über alle Experten verdrängt in Strategie 3 keinen geschützten;
+  - das Orakel ist auf jedem Band mindestens so gut wie jede andere Strategie;
+  - absichtlich vertauschte Schicht-Zuordnung (Chunk-Länge um 1 falsch) muss auffallen:
+    Summe der Zeilen ≠ Bandlänge.
+
+#### Schritt 3 — Zwei Durchsätze messen (RTX-Rechner)
+
+Kleines Messprogramm oder Modus von `route-stats`, nur vorhandene Schnittstellen der Backends:
+
+- **Host → VRAM:** ein Puffer in der Größe eines Experten, 1000 Wiederholungen, auf CUDA und
+  Vulkan; im Bericht angeben, ob der Host-Puffer gepinnt war. MB/s und Zeit je Experte.
+- **SSD → RAM:** Positionslesen von Blöcken in Experten-Größe an zufälligen Stellen der
+  Modelldatei, mit 1, 4 und 8 Threads, einmal mit warmem Seiten-Cache, einmal ohne
+  (unter Windows ohne Puffer geöffnet; im Bericht angeben, wie „kalt“ hergestellt wurde).
+
+#### Abnahme
+
+- `scripts/run-fpc-infer-tests.sh` grün; Delphi 13 und Delphi 7 nach den Regeln im Kopf des
+  Backlogs (Delphi 7 erst im letzten Lauf).
+- Alle Gegenproben schlagen mit eingebautem Fehler fehl und sind ohne ihn grün.
+- Die JSONL-Dateien der Läufe liegen nicht im Repo (zu groß), aber Befehl, Modell-Hash und
+  Prompt-Liste, mit denen sie neu entstehen.
+- Review nach der Regel des Backlogs (Claude-Finder + Codex), Befunde eingearbeitet.
+
+#### Bericht (das Ergebnis des Auftrags)
+
+Abschnitt in `docs/native-inference.md`, Verweis aus B33:
+
+- Tabellen der Kennzahlen und beider Zeitmodelle für Hälfte B;
+- die gemessenen Durchsätze aus Schritt 3;
+- die Schwelle aus B33 („bei 12 GB mindestens die Hälfte des Tempos mit vollem VRAM und
+  mindestens das Doppelte des reinen CPU-Tempos“) für Variante a und b ausgewertet;
+- was die Messung **nicht** zeigt: Qwen4-35B-A3B fehlt (lädt noch nicht), die Zeitmodelle sind
+  Rechnung und keine Messung, Variante b auf geteiltem Speicher (Mac) ist nicht erfasst;
+- eine Empfehlung mit Begründung. Dann anhalten und auf die Entscheidung des Nutzers warten.
+
+#### Bei Unklarheit
+
+Widerspricht dieser Auftrag dem Code oder dem Backlog, gilt der Code; die Abweichung im
+Bericht nennen. Fragen, die den Umfang ändern (anderes Modell, andere Budgets, neue Kernel),
+an den Nutzer, nicht selbst entscheiden.
 
 ## B22 — Attention bei langem Kontext (aufgenommen 2026-11-19, Abschluss Inferenz Punkt 2)
 
@@ -1130,20 +1362,17 @@ Schon vorhanden, deshalb nicht Teil dieses Eintrags: llama.cpp auf der GPU (B31)
 geprüft) und die Token-IDs gegen SentencePiece (alle 1348 Fälle von `bge-m3-tokens`). Die
 Schwellen unten sind Vorschläge, keine Entscheidung.
 
-### Stufe 1 — CPU: llama.cpp und die Grenze des Rechners (klein, zuerst)
+### Stufe 1 — CPU: llama.cpp und die Grenze des Rechners (Rest)
 
-- `llama-bench` auf der CPU mit derselben Datei und Thread-Zahl wie `llm-bench` (Qwen3-0.6B Q8_0,
-  Qwen3-30B-A3B Q4_K_M, gpt-oss-20b), Prefill 512 und Decode getrennt, Mediane aus fünf Läufen.
-  i9-14900K (Windows und WSL) und M5 Pro mit allen drei Modellen, der Snapdragon X nur mit
-  Qwen3-0.6B (dort nur kleine Modelle, siehe „Testrechner“). Release und SHA-256 der Datei
-  notieren wie in B31. Bisher gibt es keinen CPU-Vergleich mit llama.cpp.
-- Speicherbandbreite je Rechner mit einer eigenen Probe in `llm-bench` (Triad wie STREAM, alle
-  Threads); bisher steht sie als „not measured“ in `native-inference.md`. Daraus die
-  Decode-Obergrenze: Bandbreite ÷ je Token gelesene Gewichte, bei MoE nur die aktiven Experten.
-- GFLOPS der Float-Kerne (`mormot.ai.infer.kernels`, Prefill-Linear) gegen OpenBLAS `sgemm`
-  derselben Größe, auf dem Mac gegen Accelerate.
-- Gate (Vorschlag): Decode ≥ 0,9 von llama.cpp oder ≥ 80 % der Bandbreitengrenze; Float-Kern ≥ 0,7
-  von `sgemm`. Was darunter liegt, wird ein eigener Eintrag.
+Gemessen am 2026-12-31 auf dem i9 (Windows) und dem Snapdragon X: Bericht in
+[`native-inference.md`](native-inference.md), „The CPU backend against llama.cpp, memory bandwidth
+and sgemm“. Bandbreite und `sgemm` misst `demos/infer/cpu-bench` (eigenes Programm statt eines
+Modus von `llm-bench`). Was unter den Schwellen liegt, steht in B35. Offen:
+
+- M5 Pro mit allen drei Modellen (war aus), `cpu-bench` dort gegen Accelerate; i9 unter WSL
+  (`ai-agent` hat dort keine Distribution, nach dem Umzug auf die RTX möglich).
+- Decode auf dem Snapdragon: Der Laptop taktet unter Last herunter, die Werte streuen von 38 bis
+  61 Tokens/s. Mit kurzen Läufen und Pausen dazwischen wiederholen.
 
 ### Stufe 2 — BGE-M3 ohne lembed
 
@@ -1182,6 +1411,26 @@ Schwellen unten sind Vorschläge, keine Entscheidung.
 Nicht aufnehmen: Ollama und LM Studio (vermutlich kaum mehr Erkenntnis als llama.cpp direkt),
 TensorRT-LLM (Aufwand zu hoch für eine Messlatte), FAISS (Recall läuft schon gegen den exakten
 Scan).
+
+## B35 — CPU: Rückstände aus der Messung gegen llama.cpp (aufgenommen 2026-12-31, aus B34 Stufe 1)
+
+Zahlen in `native-inference.md` (Bericht wie in B34 Stufe 1). Ursachen sind nicht gemessen, die
+Vermutungen unten vor jeder Änderung prüfen. Reihenfolge nach Abstand und Nutzen:
+
+1. **Q4_K auf AVX2 (Qwen3-30B-A3B Q4_K_M):** Prefill 0,58-0,63, Decode 0,67-0,73 von llama.cpp,
+   43 % der Bandbreitengrenze; 86 % der Zeit stecken in `Linear`. gpt-oss-20b mit MXFP4 liegt bei
+   1,17-1,26 und 0,93-0,95, MoE an sich ist also nicht das Problem. Verdacht: der Q4_K-Pfad selbst
+   (exakte Blocksummen, `Fp32` aus, höchstens zwei Zeilen je Durchgang). Erster Schritt: dasselbe
+   mit einem dichten Q4_K-Modell messen (`qwen3-0.6b-q4_k_m.gguf`), um Kernel und Expertenwahl zu trennen.
+2. **Q8_0-Prefill auf ARM:** 0,50 auf dem Snapdragon. Verdacht: Unser Kernel nutzt nur SDOT, nicht
+   die Matrix-Befehle von ARM (I8MM). Erster Schritt: prüfen, ob die CPU sie meldet, dann ein
+   Versuchskernel. Hilft auch dem Parakeet-Encoder, falls er Q8_0 bekommt (B30).
+3. **Q8_0-Decode auf dem i9 (Qwen3-0.6B):** 0,79-0,85, mit `KvF16` 0,84-0,89. Billigster Schritt ist
+   die Vorgabe von `KvF16` (B22, Entscheidung des Nutzers); beim Prefill und den großen Modellen
+   kostete sie hier nichts, was über die Streuung hinausgeht.
+4. **Float-Kern gegen `sgemm`:** 0,54-0,65 auf dem i9 (kleinste Form 0,99), 0,32-0,37 auf dem
+   Snapdragon. `Linear` mit F32 rechnet Zeile für Zeile über `InferDotsF32` (bei durch 16 teilbarer
+   Eingangsbreite, sonst die skalare Schleife), ohne Blockung über mehrere Zeilen. Zählt nur, wo F32 läuft (Parakeet- und Qwen3-ASR-Encoder, BGE-M3 F32).
 
 ## Weitere Punkte nur bei Bedarf
 

@@ -131,6 +131,12 @@ the full reports of the inference engine are in
 
 ### Added
 
+- **`demos/infer/cpu-bench`** (backlog B34): the memory bandwidth of a computer (read, triad) and the
+  GFLOP/s of `TInferCpuFastBackend.Linear` with F32 and Q8_0 weights, optionally beside
+  `cblas_sgemm` of a BLAS library loaded at run time, whose results are compared. The CPU
+  backend measured against llama.cpp b12977 with it and `llm-bench`: `docs/native-inference.md`,
+  "The CPU backend against llama.cpp, memory bandwidth and sgemm".
+
 - **`TLlmProviderConfig.Proxy`** (gateway slice 5c): one HTTP proxy for every call of the
   three wire clients, `Embeddings` and `LlmGet`, with an optional Basic login; an `https`
   endpoint is reached through a `CONNECT` tunnel. Empty, the default, connects directly as
