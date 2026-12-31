@@ -637,7 +637,8 @@ begin
     SleepHiRes(150);
     call.fLock.Lock;
     call.fSock := real;
-    ReachableAt := GetTickCount64;
+    // not TThread.GetTickCount64: another clock with FPC 3.2.4 on macOS
+    ReachableAt := mormot.core.os.GetTickCount64;
     call.fLock.UnLock;
     // no wake here: from now on only a repeated Abort ends the connect
   finally

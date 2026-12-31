@@ -813,7 +813,9 @@ var
 begin
   while not Terminated do
   begin
-    now := GetTickCount64;
+    // use the same clock as the deadlines: inside a TThread method, an unqualified
+    // call is TThread.GetTickCount64, which FPC 3.2.4 on macOS counts from 1970
+    now := mormot.core.os.GetTickCount64;
     next := now + 1000;
     fLock.Lock;
     try
