@@ -21,8 +21,8 @@ erledigter Einträge ohne Termin stehen unter „Weitere Punkte nur bei Bedarf�
   (`scripts/run-delphi7-tests.ps1 -Suite infer -FastMM4 <Ordner mit FastMM4.pas>`).
   FPC zuerst; die volle Suite unter Delphi 7 auf dem RTX-Rechner erst im letzten Lauf einer
   Scheibe (früher nur bauen ist erwünscht); die x64-Delphi-Suite läuft auf dem ARM-Laptop nur unter Emulation und
-  braucht dort Stunden — nativ auf dem RTX-Rechner (`ssh ai-rtx5090`, Exe + `tests/data`
-  + Modelle nach `D:\Temp\ai-infer`, Daten werden vom Exe-Pfad aufwärts gesucht).
+  braucht dort Stunden — nativ auf dem RTX-Rechner (dort liegt seit 2026-12-31
+  der Checkout samt `vendor/models`; Daten werden vom Exe-Pfad aufwärts gesucht).
 - Jeder Kernel bekommt Gegenproben (absichtlich eingebauter Fehler → Test muss
   fehlschlagen) und ein Review (Claude-Finder + Codex).
 - Vorlagen nur mit verträglicher Lizenz (Tabelle „Vorlagen und Lizenzen" in
@@ -165,7 +165,7 @@ liegt in main.
   keine Q8_0-Option), ein Encoder in Q8_0 auf der CPU (NEON-Dotprod) könnte die
   Zeit spürbar senken. Erst messen (Zeit und Text gegen F32 auf `de_dictation`), dann
   entscheiden; L4 zuerst für RTX und Mac. Das Parakeet-Modell ist auf dem Laptop
-  wieder gelöscht (für die Messung von der RTX holen: `D:\Temp\ai-infer\vendor\models`).
+  wieder gelöscht (für die Messung von der RTX holen: `vendor/models` im Checkout dort).
   Nächster Schritt (Nutzerentscheidung): zwei gleichzeitige Diktate per `Hop` 1,04 s auf
   der CPU, oder L4 (Encoder auf der GPU) für zwei Sitzungen beim Standard-Hop.
   Revision am Abschnittsende gebaut (2026-12-21, Nutzerentscheidung; Details in
@@ -426,7 +426,7 @@ llama.cpp, Decode 0,96 (Tiefe 512) und 0,80 (Tiefe 0). Nachmessung auf der RTX 5
   - Token-Hashes auf beiden Builds gleich und gleich wie bei 0.1.0.
   - Der Fehlschlag von `HalfWritingKernelsMatchPlain` (Fall #15, `addnorm` 2 × 2048) auf der
     RX 9060 XT ist mit PR #7 von flydev behoben (gemergt 2026-12-21), siehe CHANGELOG.
-- **Messen:** pp512 gegen llama.cpp auf der RTX (Bench-Ordner `D:\Temp\ai-infer\flybench`
+- **Messen:** pp512 gegen llama.cpp auf der RTX (Bench-Ordner `.work/flybench`
   mit `llama-bench.exe` b12977 und der Modelldatei). Eine AMD-Karte haben wir nicht; flydev
   misst nach (siehe oben, 2026-12-18).
 - **Rückmeldung an flydev** im Forum steht noch aus (Nutzer antwortet selbst).

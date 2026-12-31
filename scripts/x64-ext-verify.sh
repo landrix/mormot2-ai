@@ -7,7 +7,8 @@
 set -euo pipefail
 
 ROOT="${ROOT:-/work}"
-MORMOT2="$ROOT/shared/delphi/libs/_git_Synopse2"
+# mORMot2 source tree: MORMOT2_ROOT as in the other scripts, else the consumer layout.
+MORMOT2="${MORMOT2_ROOT:-$ROOT/shared/delphi/libs/_git_Synopse2}"
 SRC="$MORMOT2/src"
 STATIC="$MORMOT2/static"
 LAI="${LAI_ROOT:-$ROOT/shared/delphi/landrixai}"
