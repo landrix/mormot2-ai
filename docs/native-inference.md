@@ -4472,7 +4472,7 @@ the CPU and from safetensors.
 
 **D5e done (2026-10-20): issue #1 (flydev) - normed row from the device, stack without head,
 parallel loading.** flydev pulled `mormot2-qwen-tts` to `21aa4bb` and reported three things
-(<https://github.com/landrix/mormot2-ai/issues/1>): His rebuild of the Vulkan pass broke
+(<https://github.com/landrix/mORMot2-ai/issues/1>): His rebuild of the Vulkan pass broke
 silently with the new push constants (wrong codes, no error); the talker needs on the
 device the normed last row (the input of the code predictor), and the predictor takes a different one of its 15 heads
 per step; `CreateStack` converts on one thread (Q8_0: 6.1 s

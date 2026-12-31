@@ -418,7 +418,7 @@ open item **auth resolver** — if anything larger because of the new spec's aut
 From §1 it follows: the `mormot.ai.*` code leaves the Landrix monorepo. Landrix has
 since been a **consumer** of the extension — exactly as with mORMot2 itself.
 
-> **Status:** repo [`landrix/mormot2-ai`](https://github.com/landrix/mormot2-ai)
+> **Status:** repo [`landrix/mORMot2-ai`](https://github.com/landrix/mORMot2-ai)
 > (public), created with `git subtree split --prefix=shared/delphi/landrixai`
 > **with full history** (33 commits). Landrix includes it as a submodule under
 > `shared/delphi/landrixai` — the path stays the same, so the consumers'
@@ -462,11 +462,11 @@ git mv shared/delphi/landrixai/codenav shared/delphi/codenav
 
 # 2. cut out the history and push it into the empty repo
 git subtree split --prefix=shared/delphi/landrixai -b split/mormot2-ai
-git push https://github.com/landrix/mormot2-ai.git split/mormot2-ai:main
+git push https://github.com/landrix/mORMot2-ai.git split/mormot2-ai:main
 
 # 3. in the monorepo, replace the path with the submodule
 git rm -r shared/delphi/landrixai
-git submodule add https://github.com/landrix/mormot2-ai.git shared/delphi/landrixai
+git submodule add https://github.com/landrix/mORMot2-ai.git shared/delphi/landrixai
 ```
 
 **Pitfall when replacing**: under `shared/delphi/landrixai` there are ~2 GB of
@@ -546,7 +546,7 @@ consumer binding (phase B), also proven in practice; open are the **flydev merge
 (§4) and the **native inference** (§5, own engine). This list is the consolidated
 roadmap — DESIGN.md points here.
 
-0. **Repo split (§7)** ✓ **done (2026-07-29)** — `landrix/mormot2-ai`, history
+0. **Repo split (§7)** ✓ **done (2026-07-29)** — `landrix/mORMot2-ai`, history
    preserved, Landrix pulls it in as a submodule. All further items take place **here**.
 
 1. **Refactor §3** ✓ **done** (interface/impl units separated: `vectorstore` +

@@ -656,7 +656,7 @@ the full reports of the inference engine are in
   `_JsonFastFloat`, `GetValueOrNull`) and used it in later statements, after that
   temporary value could already be gone. The parsed value now lives in a local variable,
   or `GetAsDocVariantSafe` points into the owning document
-  ([#5](https://github.com/landrix/mormot2-ai/issues/5), reported with an access
+  ([#5](https://github.com/landrix/mORMot2-ai/issues/5), reported with an access
   violation in `TTestMcpCore.InputRequiredRoundTrip` under FPC 3.2.5).
 - FPC 3.2.4 warnings about uninitialised managed function results in
   `mormot.ai.llm.native` and two test units.
@@ -665,4 +665,4 @@ the full reports of the inference engine are in
 
 - [0.1.0](docs/changelog/0.1.0.md) - 2026-12-06
 
-[Unreleased]: https://github.com/landrix/mormot2-ai/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/landrix/mORMot2-ai/compare/v0.1.0...HEAD
