@@ -128,6 +128,15 @@ type
   TInferScaleRow = procedure(x: PSingle; const aFactor: double; w: PSingle;
     aCount: PtrInt; y: PSingle);
 
+  /// x[i] := x[i] * aFactor in double, rounded to single - aCount a multiple of 8
+  TInferScaleF32 = procedure(x: PSingle; const aFactor: double; aCount: PtrInt);
+  /// the same, and aMax[lane] := the larger one of aMax[lane] and every new
+  // value of that lane (never a NaN of x)
+  TInferScaleMaxF32 = procedure(x: PSingle; const aFactor: double;
+    aCount: PtrInt; aMax: PSingleArray);
+  /// y[i] := y[i] + p[i] - aCount a multiple of 16
+  TInferAddF32 = procedure(y, p: PSingle; aCount: PtrInt);
+
   /// a block of four Q4_K or Q6_K weight rows unpacked for TInferKPanel4x4
   // - Q6_K has no minimums: mins and dmin are neither set nor read
   TInferBlockKPanel = packed record
@@ -329,6 +338,24 @@ var
 // aarch64, AVX2 + FMA on x86_64): InferExpSumF32 and InferSwiGluF32 may be
 // called; otherwise the caller keeps its System.Exp loop
 function InferHasVecExp: boolean;
+
+/// x[i] := x[i] * aFactor in double, each rounded to single; the largest new
+// value, as x[0] and then every larger one would give it - a NaN counts only as
+// x[0]; aCount > 0
+// - with a kernel (AVX2) or in Pascal: the same bits, but for the sign of a
+// maximum of zero
+function InferScaleMaxF32(x: PSingleArray; const aFactor: double;
+  aCount: PtrInt): single;
+
+/// InferScaleMaxF32 in Pascal - the yardstick of the kernel
+function InferScaleMaxF32Pascal(x: PSingleArray; const aFactor: double;
+  aCount: PtrInt): single;
+
+/// x[i] := x[i] * aFactor in double, each rounded to single
+procedure InferScaleF32(x: PSingleArray; const aFactor: double; aCount: PtrInt);
+
+/// y[i] := y[i] + p[i]
+procedure InferAddF32(y, p: PSingleArray; aCount: PtrInt);
 
 /// y[j] := exp(x[j] - aSub) in float lanes for j in 0 .. aCount - 1, returns the
 // sum of the y in double - x = y allowed; for x[j] - aSub <= 0 (a softmax with
@@ -6679,34 +6706,31 @@ procedure DotsF32x4Avx2Asm(var aArgs: TInferAvx2Args);
         add     rbx, 64
         cmp     rbx, rdx
         jne     @dim
+        // per score the sums of DotsF32Avx2Asm, the last two steps for the four
+        // together
         vaddps  ymm0, ymm0, ymm1
         vextractf128 xmm1, ymm0, 1
         vaddps  xmm0, xmm0, xmm1
-        vhaddps xmm0, xmm0, xmm0
-        vhaddps xmm0, xmm0, xmm0
-        mov     rdi, qword ptr [rax + 32]
-        vmovss  dword ptr [rdi + rsi * 4], xmm0
         vaddps  ymm2, ymm2, ymm3
         vextractf128 xmm3, ymm2, 1
         vaddps  xmm2, xmm2, xmm3
-        vhaddps xmm2, xmm2, xmm2
-        vhaddps xmm2, xmm2, xmm2
-        mov     rdi, qword ptr [rax + 40]
-        vmovss  dword ptr [rdi + rsi * 4], xmm2
         vaddps  ymm4, ymm4, ymm5
         vextractf128 xmm5, ymm4, 1
         vaddps  xmm4, xmm4, xmm5
-        vhaddps xmm4, xmm4, xmm4
-        vhaddps xmm4, xmm4, xmm4
-        mov     rdi, qword ptr [rax + 48]
-        vmovss  dword ptr [rdi + rsi * 4], xmm4
         vaddps  ymm6, ymm6, ymm7
         vextractf128 xmm7, ymm6, 1
         vaddps  xmm6, xmm6, xmm7
-        vhaddps xmm6, xmm6, xmm6
-        vhaddps xmm6, xmm6, xmm6
+        vhaddps xmm0, xmm0, xmm2
+        vhaddps xmm4, xmm4, xmm6
+        vhaddps xmm0, xmm0, xmm4
+        mov     rdi, qword ptr [rax + 32]
+        vmovss  dword ptr [rdi + rsi * 4], xmm0
+        mov     rdi, qword ptr [rax + 40]
+        vextractps dword ptr [rdi + rsi * 4], xmm0, 1
+        mov     rdi, qword ptr [rax + 48]
+        vextractps dword ptr [rdi + rsi * 4], xmm0, 2
         mov     rdi, qword ptr [rax + 56]
-        vmovss  dword ptr [rdi + rsi * 4], xmm6
+        vextractps dword ptr [rdi + rsi * 4], xmm0, 3
         add     r9, r10
         add     rsi, 1
         cmp     rsi, rcx
@@ -6862,6 +6886,134 @@ begin
   args.A[3] := aKeys;
   args.A[4] := aDim;
   AxpyRowsF32x4Avx2Asm(args);
+end;
+
+/// ScaleF32Avx2 body: A = x, aFactor, aCount; ymm0..ymm4
+procedure ScaleF32Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     rax, qword ptr [r11 + 8]
+        mov     rax, qword ptr [rax]
+        vmovq   xmm4, rax
+        vbroadcastsd ymm4, xmm4
+        mov     rcx, qword ptr [r11 + 16]
+        shr     rcx, 3
+        jz      @done
+@eight: vcvtps2pd ymm0, oword ptr [r8]
+        vcvtps2pd ymm1, oword ptr [r8 + 16]
+        vmulpd  ymm0, ymm0, ymm4
+        vmulpd  ymm1, ymm1, ymm4
+        // vcvtpd2ps xmm0, ymm0 and xmm1, ymm1 as bytes: the compilers name it
+        // differently
+        db      0C5H, 0FDH, 5AH, 0C0H
+        db      0C5H, 0FDH, 5AH, 0C9H
+        vmovups oword ptr [r8], xmm0
+        vmovups oword ptr [r8 + 16], xmm1
+        add     r8, 32
+        sub     rcx, 1
+        jnz     @eight
+@done:  vzeroupper
+end;
+
+procedure ScaleF32Avx2(x: PSingle; const aFactor: double; aCount: PtrInt);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(x);
+  args.A[1] := PtrInt(@aFactor);
+  args.A[2] := aCount;
+  ScaleF32Avx2Asm(args);
+end;
+
+/// ScaleMaxF32Avx2 body: A = x, aFactor, aCount, aMax; ymm0..ymm5
+// - the compare is an ordered quiet one (predicate 30 = GT_OQ): VMAXPS would
+// signal Invalid on a quiet NaN
+procedure ScaleMaxF32Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     rax, qword ptr [r11 + 8]
+        mov     rax, qword ptr [rax]
+        vmovq   xmm4, rax
+        vbroadcastsd ymm4, xmm4
+        mov     rcx, qword ptr [r11 + 16]
+        mov     r9, qword ptr [r11 + 24]
+        vmovups ymm5, yword ptr [r9]
+        shr     rcx, 3
+        jz      @done
+@eight: vcvtps2pd ymm0, oword ptr [r8]
+        vcvtps2pd ymm1, oword ptr [r8 + 16]
+        vmulpd  ymm0, ymm0, ymm4
+        vmulpd  ymm1, ymm1, ymm4
+        // vcvtpd2ps xmm0, ymm0 and xmm1, ymm1
+        db      0C5H, 0FDH, 5AH, 0C0H
+        db      0C5H, 0FDH, 5AH, 0C9H
+        vinsertf128 ymm0, ymm0, xmm1, 1
+        vmovups yword ptr [r8], ymm0
+        vcmpps  ymm2, ymm0, ymm5, 30
+        vblendvps ymm5, ymm5, ymm0, ymm2
+        add     r8, 32
+        sub     rcx, 1
+        jnz     @eight
+@done:  vmovups yword ptr [r9], ymm5
+        vzeroupper
+end;
+
+procedure ScaleMaxF32Avx2(x: PSingle; const aFactor: double; aCount: PtrInt;
+  aMax: PSingleArray);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(x);
+  args.A[1] := PtrInt(@aFactor);
+  args.A[2] := aCount;
+  args.A[3] := PtrInt(aMax);
+  ScaleMaxF32Avx2Asm(args);
+end;
+
+/// AddF32Avx2 body: A = y, p, aCount
+procedure AddF32Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     rcx, qword ptr [r11 + 16]
+        shr     rcx, 4
+        jz      @done
+@lanes: vmovups ymm0, yword ptr [r8]
+        vmovups ymm1, yword ptr [r8 + 32]
+        vaddps  ymm0, ymm0, yword ptr [r9]
+        vaddps  ymm1, ymm1, yword ptr [r9 + 32]
+        vmovups yword ptr [r8], ymm0
+        vmovups yword ptr [r8 + 32], ymm1
+        add     r8, 64
+        add     r9, 64
+        sub     rcx, 1
+        jnz     @lanes
+@done:  vzeroupper
+end;
+
+procedure AddF32Avx2(y, p: PSingle; aCount: PtrInt);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(y);
+  args.A[1] := PtrInt(p);
+  args.A[2] := aCount;
+  AddF32Avx2Asm(args);
 end;
 
 // the vector exponential of the fast backend (backlog B21 / B22 2b), ported from
@@ -7360,6 +7512,9 @@ const
 
 var
   ExpSumKernel: TInferExpSumF32;
+  ScaleKernel: TInferScaleF32;
+  ScaleMaxKernel: TInferScaleMaxF32;
+  AddKernel: TInferAddF32;
   SiluMulKernel: TInferSwiGluF32;
   SwiGluClampKernel: TInferSwiGluF32;
   /// float lanes of these kernels: 4 (NEON) or 8 (AVX2)
@@ -7440,6 +7595,76 @@ end;
 function InferHasVecExp: boolean;
 begin
   result := Assigned(ExpSumKernel);
+end;
+
+function InferScaleMaxF32Pascal(x: PSingleArray; const aFactor: double;
+  aCount: PtrInt): single;
+var
+  i: PtrInt;
+begin
+  x^[0] := x^[0] * aFactor;
+  result := x^[0]; // the stored value: x[i] - result <= 0 for every i
+  for i := 1 to aCount - 1 do
+  begin
+    x^[i] := x^[i] * aFactor;
+    if x^[i] > result then
+      result := x^[i];
+  end;
+end;
+
+function InferScaleMaxF32(x: PSingleArray; const aFactor: double;
+  aCount: PtrInt): single;
+var
+  i, n: PtrInt;
+  m: array[0..7] of single;
+begin
+  n := aCount and not 7;
+  if (n = 0) or not Assigned(ScaleMaxKernel) then
+  begin
+    result := InferScaleMaxF32Pascal(x, aFactor, aCount);
+    exit;
+  end;
+  result := x^[0] * aFactor;
+  for i := 0 to 7 do
+    m[i] := result;
+  ScaleMaxKernel(pointer(x), aFactor, n, @m);
+  for i := 0 to 7 do
+    if m[i] > result then
+      result := m[i];
+  for i := n to aCount - 1 do
+  begin
+    x^[i] := x^[i] * aFactor;
+    if x^[i] > result then
+      result := x^[i];
+  end;
+end;
+
+procedure InferScaleF32(x: PSingleArray; const aFactor: double; aCount: PtrInt);
+var
+  i, n: PtrInt;
+begin
+  n := 0;
+  if Assigned(ScaleKernel) then
+  begin
+    n := aCount and not 7;
+    ScaleKernel(pointer(x), aFactor, n);
+  end;
+  for i := n to aCount - 1 do
+    x^[i] := x^[i] * aFactor;
+end;
+
+procedure InferAddF32(y, p: PSingleArray; aCount: PtrInt);
+var
+  i, n: PtrInt;
+begin
+  n := 0;
+  if Assigned(AddKernel) then
+  begin
+    n := aCount and not 15;
+    AddKernel(pointer(y), pointer(p), n);
+  end;
+  for i := n to aCount - 1 do
+    y^[i] := y^[i] + p^[i];
 end;
 
 function InferExpSumF32(x, y: PSingle; aCount: PtrInt; aSub: single): double;
@@ -7600,6 +7825,9 @@ begin
     InferQ5Unpack := Q5UnpackAvx2;
     InferQ51Unpack := Q51UnpackAvx2;
     ExpSumKernel := ExpSumF32Avx2;
+    ScaleKernel := ScaleF32Avx2;
+    ScaleMaxKernel := ScaleMaxF32Avx2;
+    AddKernel := AddF32Avx2;
     SiluMulKernel := SiluMulF32Avx2;
     SwiGluClampKernel := SwiGluClampF32Avx2;
     VecLanes := 8;

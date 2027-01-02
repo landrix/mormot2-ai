@@ -132,6 +132,11 @@ the full reports of the inference engine are in
   quantizer.
 - **RMSNorm uses AVX2** (B35): `InferRowSquares4` and `InferScaleRow`, with the same bits. It took
   6 % of the prefill of Qwen3-0.6B Q4_K_M on one thread, now about 1 %.
+- **The attention of a prompt takes about half the time on AVX2** (B35): the softmax scales its scores
+  in AVX2 (`InferScaleMaxF32`, `InferScaleF32`), and more of the scores are computed for four queries at
+  once; the same bits. Qwen3-0.6B Q4_K_M on an i9-14900K reads a prompt of 512 tokens at 208 instead
+  of 183 tokens/s with one thread, at 1,527 instead of 1,430 with 16, and Qwen3-30B-A3B Q4_K_M at 192
+  instead of 183.
 - **Q4_K and Q6_K weights are faster on ARM** (B35): a NEON kernel quantizes the activations, a
   prompt goes through a kernel for four outputs and four rows with the matrix instructions
   (`InferKPanelUnpack`, `InferKPanel4x4`, CPUs with FEAT_I8MM), a single token through one for four

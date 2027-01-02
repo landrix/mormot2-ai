@@ -114,6 +114,9 @@ type
     /// the tiled prefill path of CausalAttention: bit-identical to the rows
     // one after the other (TiledAttention off)
     procedure PrefillAttentionMatchesRows;
+    /// the passes over a row of scores and the sum of the values (AVX2): the bits
+    // of the plain loops, every tail, nothing written behind the row, NaN
+    procedure ScoreRowKernels;
     /// RmsNorm, SwiGlu and Rope: every mode bit-identical to the reference
     // (rows or slices over the pool), the reference against the definition;
     // with a vector exponential the fast SwiGlu within tolerance
@@ -2514,6 +2517,82 @@ begin
   Set8087CW(aSaved.Cw);
   SetMXCSR(aSaved.Mxcsr and not $3f); // without the sticky flags
   {$endif}{$endif}
+end;
+
+procedure TTestInferFast.ScoreRowKernels;
+var
+  n, i, k: PtrInt;
+  factor, a: double;
+  m1, m2: single;
+  x, y1, y2, p: TSingleDynArray;
+  fpu: TFpuMaskAll;
+begin
+  // 1 .. 40: all tails; 512, 1001: several vectors
+  for k := 1 to 42 do
+  begin
+    n := k;
+    if k = 41 then
+      n := 512
+    else if k = 42 then
+      n := 1001;
+    Fill(x, n + 8, 7000 + k, 40);
+    // never a single: rounding it first would change the results
+    factor := 1 / Sqrt(65 + 2 * k);
+    if k and 1 <> 0 then
+      for i := 0 to n - 1 do
+        x[i] := -Abs(x[i]) - 1; // no positive score: a maximum from 0 is wrong
+    // the largest one in changing lanes
+    if k and 3 = 0 then
+      x[(k * 5) div 8] := 90;
+    y1 := copy(x);
+    y2 := copy(x);
+    // written out: the yardstick itself
+    for i := 0 to n - 1 do
+    begin
+      a := x[i];
+      y1[i] := a * factor;
+    end;
+    m1 := y1[0];
+    for i := 1 to n - 1 do
+      if y1[i] > m1 then
+        m1 := y1[i];
+    m2 := InferScaleMaxF32(pointer(y2), factor, n);
+    CheckUtf8(SameBits(@m1, @m2, 1), 'maximum of % scores: % %', [n, m1, m2]);
+    CheckUtf8(SameBits(pointer(y1), pointer(y2), n + 8), '% scaled scores', [n]);
+    y2 := copy(x);
+    m2 := InferScaleMaxF32Pascal(pointer(y2), factor, n);
+    CheckUtf8(SameBits(@m1, @m2, 1) and SameBits(pointer(y1), pointer(y2), n + 8),
+      'Pascal, % scores', [n]);
+    y2 := copy(x);
+    InferScaleF32(pointer(y2), factor, n);
+    CheckUtf8(SameBits(pointer(y1), pointer(y2), n + 8), '% scores scaled only', [n]);
+    Fill(p, n, 7100 + k, 3);
+    y1 := copy(x);
+    y2 := copy(x);
+    for i := 0 to n - 1 do
+      y1[i] := y1[i] + p[i];
+    InferAddF32(pointer(y2), pointer(p), n);
+    CheckUtf8(SameBits(pointer(y1), pointer(y2), n + 8), '% added', [n]);
+  end;
+  // a NaN is the maximum as the first score only - in a lane and in the tail
+  FpuMaskAll(fpu);
+  try
+    for k := 0 to 2 do
+    begin
+      Fill(x, 19, 7200 + k, 5);
+      PCardinal(@x[k * 9])^ := $7fc00000; // 0, 9, 18
+      y1 := copy(x);
+      y2 := copy(x);
+      m1 := InferScaleMaxF32Pascal(pointer(y1), 0.1, 19);
+      m2 := InferScaleMaxF32(pointer(y2), 0.1, 19);
+      CheckUtf8(SameBits(@m1, @m2, 1) and
+        (IsNanBits(m1) = (k = 0)),
+        'maximum with a NaN at %', [k * 9]);
+      CheckUtf8(SameBits(pointer(y1), pointer(y2), 19), 'scaled, a NaN at %', [k * 9]);
+    end;
+  finally
+    FpuRestore(fpu);
+  end;
 end;
 
 procedure TTestInferFast.GeluGluAndMaskedSoftmax;

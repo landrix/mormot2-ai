@@ -1477,22 +1477,25 @@ Vermutungen unten vor jeder Änderung prüfen. Reihenfolge nach Abstand und Nutz
 1. **Q4_K und Q6_K, Rest:** Seit 2027-01-02 haben AVX2 und ARM eigene Kernel für die
    Q8_K-Quantisierung und für mehrere Zeilen zugleich, und der Decode verteilt seine Arbeit in
    größeren Paketen (Zahlen in `native-inference.md`). Verglichen wird ab jetzt mit llama.cpp
-   b13895. Auf dem i9 liegt Qwen3-30B-A3B im Prefill bei 1,24 und im Decode bei 0,99, das dichte
-   Qwen3-0.6B bei 0,72-0,82 und 0,86-1,06 (1 bis 22 Threads). Auf dem M5 Pro liegt Qwen3-0.6B im Decode bei
+   b13895. Auf dem i9 liegt Qwen3-30B-A3B im Prefill bei 1,28 und im Decode bei 1,00, das dichte
+   Qwen3-0.6B bei 0,81-0,87 und 0,92-1,12 (1 bis 22 Threads). Auf dem M5 Pro liegt Qwen3-0.6B im Decode bei
    0,99-1,01 (4 und 6 Threads) und 0,84-0,90 (ab 8), im Prefill bei 1,00-1,04 (noch gegen b12977);
    der Snapdragon X ist mit der neuen Aufteilung nicht gemessen. Offen:
-   - **Prefill dichter Modelle auf AVX2:** mit den Gruppenkerneln (AVX-VNNI) und RMSNorm am
-     2027-01-02 von 1.033 auf 1.419 Tokens/s gestiegen (16 Threads, b13895 1.786). Mit einem
-     Thread kostet `Linear` noch rund 75 %, die Attention rund 21 %. Erster Schritt: die Attention
-     im Prefill nach Teilen messen (Skalarprodukte, Softmax, Summe der Werte), dann Fable und Codex
-     mit den Zahlen fragen. Ohne AVX-VNNI hat Q6_K nur den älteren Kernel `InferKDotX4`.
-   - **RMSNorm auf ARM:** rechnet noch skalar; der Anteil am Prefill ist dort nicht gemessen.
+   - **Prefill dichter Modelle auf AVX2:** nach Gruppenkerneln, RMSNorm und Attention (2027-01-02)
+     bei 1.527 Tokens/s (16 Threads, b13895 1.777). Mit einem Thread kostet `Linear` rund 82 %, die
+     Attention noch 14 %; kleinere Kacheln und ausgerichtete Puffer brachten in der Attention
+     nichts. Weiter nur mit einer neuen Idee für `Linear`. Ohne AVX-VNNI hat Q6_K nur den älteren
+     Kernel `InferKDotX4`.
+   - **RMSNorm und Softmax auf ARM:** Die Schleifen, die auf AVX2 jetzt Kernel haben
+     (`InferRowSquares4`, `InferScaleRow`, `InferScaleMaxF32`, `InferScaleF32`, `InferAddF32`),
+     rechnen dort noch in Pascal; der Anteil am Prefill ist auf ARM nicht gemessen. Erster Schritt:
+     auf M5 Pro und Snapdragon X messen, zusammen mit Punkt 2.
    - **Decode mit vielen Threads auf ARM:** ab 8 Threads fehlen auf dem M5 Pro 10-16 %. Ideen aus
      der Befragung von Fable und Codex, nicht gemessen: die Attention feiner aufteilen (bei Tiefe
      512 nur 4-5 Pakete), Zähler des Thread-Pools auf eigene Cachelines. Ein Paket je Thread wäre
      auf dem Mac 3-4 % schneller (18 Threads 21 %), auf dem i9 aber bis zu 18 % langsamer; eine
      Wahl nach Kernarten lohnt erst, wenn jemand mit 18 Threads rechnet.
-   - **Dichter Decode auf dem i9 mit 1 und 22 Threads (0,86 und 0,91):** nur bei Bedarf; die Skalierung in
+   - **Dichter Decode auf dem i9 mit 1 und 22 Threads (0,92 und 0,93):** nur bei Bedarf; die Skalierung in
      `double` im Einzeilen-Kernel selbst statt danach in `DotK`.
 2. **Q8_0-Prefill auf ARM:** 0,50 auf dem Snapdragon. Unser Kernel nutzt nur SDOT, nicht die
    Matrix-Befehle von ARM (I8MM); M5 Pro und Snapdragon X haben sie beide (`HasArmI8mm`). Auf dem M5

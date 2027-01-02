@@ -6766,7 +6766,53 @@ bits. Kernel alone, four blocks and 64 rows, ns per block and row:
 
 The decode does not use the new kernels for the weights; its differences between "before" and "now"
 are within or near the spread of the rounds. With one thread `Linear` now takes about 75 % of the
-prefill and the attention about 21 %: the next candidate, for the dense models.
+prefill and the attention about 21 %: the next candidate, for the dense models (see below).
+
+### The attention of a prompt on AVX2: softmax, grouping (2027-01-02)
+
+With the kernels of step 3 the attention took 23 % of the prefill of Qwen3-0.6B Q4_K_M on one thread
+of the i9-14900K. Its parts, in time stamp ticks (512 tokens, half-float KV cache, medians of three runs; 2,098 million in
+all, those of the softmax include 2 % from a warm-up and two decoded tokens):
+
+| Part | Million ticks | Share |
+|---|---|---|
+| softmax: scale and maximum, a Pascal loop | 491 | 23 % |
+| softmax: times 1 / sum, a Pascal loop | 482 | 23 % |
+| softmax: `InferExpSumF32` | 84 | 4 % |
+| scores, four queries at once | 318 | 15 % |
+| scores, one query | 162 | 8 % |
+| values, four queries at once | 377 | 18 % |
+| halves widened | 91 | 4 % |
+| the other value rows, the partial sums added | 74 | 4 % |
+
+Changed, every result with the bits of before:
+
+- *The two loops of the softmax* run on AVX2 (`InferScaleMaxF32`, `InferScaleF32`): eight scores at a
+  time in double, rounded to single as before. The decode uses them too.
+- *Scores in groups of four* whenever the queries start at the same key, as the values already did: where
+  the prompt meets itself every row ends at another key, and its scores went one query at a time.
+- *`InferAddF32`* adds the partial sums; `InferDotsF32x4` shares the last two steps of its four sums.
+
+The attention takes 333 ms of this prompt instead of 639 with one thread, and 36 instead of 58 with
+16; that is 14 % of the prefill with one. 512 prompt tokens, decode at depth 512, as in the table of
+step 3 ("before" is its state, measured again):
+
+| Model | Threads | Prefill: before | now | b13895 | Ratio | Decode: before | now | b13895 | Ratio |
+|---|---|---|---|---|---|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | 1 | 182.5 | 208.3 | 255.1 | 0.82 | 29.6 | 29.3 | 32.0 | 0.92 |
+| | 8 | 1,175 | 1,298 | 1,598 | 0.81 | 110.9 | 118.2 | 105.8 | 1.12 |
+| | 16 | 1,430 | 1,527 | 1,777 | 0.86 | 103.9 | 103.0 | 104.1 | 0.99 |
+| | 22 | 1,540 | 1,606 | 1,848 | 0.87 | 102.3 | 100.8 | 108.4 | 0.93 |
+| Qwen3-30B-A3B Q4_K_M | 16 | 182.7 | 191.7 | 149.6 | 1.28 | 24.2 | 23.8 | 23.9 | 1.00 |
+
+A longer prompt gains more: 1,000 tokens with 22 threads and the float KV cache at 1,465 instead of
+1,341 tokens/s (the two measured in different runs of the same day).
+
+Tried and dropped, none of them faster beyond the spread with one thread, nor with 16 (the ones marked *
+were measured there only as part of the combinations): key tiles of 32 and 64* rows instead of 128, which do fit the L1 cache; score rows and buffers
+aligned to 64 bytes with a stride that is no power of two*; the values in sub-blocks of 32* keys; these
+together (32, aligned, 32 and 64, aligned, 64); the loads of the queries folded into the FMAs. The kernels
+of ARM have no counterpart of the two softmax loops yet.
 
 ### After that — as needed
 

@@ -219,11 +219,11 @@ medians of three runs, 2027-01-02:
 
 | | prefill | decode | peak RSS |
 |---|---|---|---|
-| Q8_0 (from safetensors) | 822 tokens/s | 77 tokens/s | 2.1 GB |
-| Q8_0 GGUF file | 834 tokens/s | 79 tokens/s | 0.7 GB |
-| Q4_K_M GGUF file | 1511 tokens/s | 117 tokens/s | 0.5 GB |
-| Q8_0 GGUF, 1000-token prompt | 801 tokens/s | 60 tokens/s | 1.0 GB |
-| Q4_K_M GGUF, 1000-token prompt | 1341 tokens/s | 77 tokens/s | 0.8 GB |
+| Q8_0 (from safetensors) | 832 tokens/s | 80 tokens/s | 2.1 GB |
+| Q8_0 GGUF file | 839 tokens/s | 81 tokens/s | 0.7 GB |
+| Q4_K_M GGUF file | 1514 tokens/s | 115 tokens/s | 0.5 GB |
+| Q8_0 GGUF, 1000-token prompt | 856 tokens/s | 61 tokens/s | 1.0 GB |
+| Q4_K_M GGUF, 1000-token prompt | 1465 tokens/s | 81 tokens/s | 0.8 GB |
 
 The Q4_K_M row of the Snapdragon X is older than the Q4_K kernels of 2027-01-02: with a 512-token
 prompt (Windows, half-float KV cache) they raised its prefill from 343 to 890 tokens/s
@@ -235,7 +235,7 @@ prompt (Windows, half-float KV cache) they raised its prefill from 343 to 890 to
 
 | | prefill | decode |
 |---|---|---|
-| CPU (22 threads) | 162 tokens/s | 25 tokens/s |
+| CPU (22 threads) | 168 tokens/s | 26 tokens/s |
 | RTX 5090, CUDA | 383 tokens/s | 97 tokens/s |
 | RTX 5090, Vulkan | 489 tokens/s (642 at 2000 tokens) | 90 tokens/s |
 
@@ -250,7 +250,7 @@ prompt, 2026-10-20, the CPU 2027-01-02:
 
 | | prefill | decode |
 |---|---|---|
-| CPU (22 threads) | 137 tokens/s | 21 tokens/s |
+| CPU (22 threads) | 138 tokens/s | 21 tokens/s |
 | RTX 5090, CUDA | 861 tokens/s (1156 at 2000 tokens) | 124 tokens/s |
 | RTX 5090, Vulkan | 1120 tokens/s (1413 at 2000 tokens) | 127 tokens/s |
 
@@ -870,7 +870,7 @@ Next, in this order:
    decoding in 475 MB). Open items: [docs/backlog.md](docs/backlog.md), finished ones:
    [docs/changelog/0.1.0.md](docs/changelog/0.1.0.md).
 2. **GPU** — the whole Qwen3 forward pass runs on Vulkan: an RTX 5090 prefills Qwen3-0.6B
-   at about 13600 and decodes at about 365 tokens/s (Q8_0; the i9 CPU: 834 and 79), with
+   at about 13600 and decodes at about 365 tokens/s (Q8_0; the i9 CPU: 839 and 81), with
    flash attention still about 330 tokens/s at 4000 tokens of context; `TNativeLlmClient`
    decodes there with `client.Device := TQwen3Vulkan.Create(client.Model, gpu)`. On a Mac
    the same backend runs through MoltenVK (Homebrew `molten-vk` and `vulkan-loader`); on
