@@ -71,8 +71,8 @@ never a build input.
 ## Runtime foundation
 
   mORMot 2 — shared/delphi/libs/_git_Synopse2
-  Last tested against: 3a4443f95bf880537f9420d93ae471f14b487c7f
-                       (2.4-stable-4278, 2026-10-15; the consumer's submodule pointer)
+  Last tested against: c49da27c090ceb72fff4bf483461fe0a16bada1d
+                       (2.4-stable-5911, 2027-01-01)
   Rule: whoever bumps mORMot2 in the consumer and runs the suites here updates this line.
 
 ## Native inference engine: templates (code ported into src/infer/)

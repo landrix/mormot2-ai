@@ -62,6 +62,9 @@ type
   published
     /// every kernel of this CPU against the plain Pascal loop
     procedure KernelsMatchPascal;
+    /// the K-quant activation quantizer of this CPU: the bytes of the Pascal
+    // one (signs, ties, the zero threshold), NaN and infinity refused
+    procedure QuantizerKMatchesPascal;
     /// exact mode: Linear F32 and Q8_0, odd shapes included: the same bytes
     procedure LinearIsBitIdentical;
     /// exact mode: Attention (with a mask), GELU and LayerNorm (both modes):
@@ -81,9 +84,19 @@ type
     // exponent), exact = the reference bit for bit, the float path within
     // tolerance
     procedure LinearMxfp4MatchesReference;
-    /// Q4_K and Q6_K Linear: exact on all cores = the reference bit for bit,
-    // the float path within tolerance, both near F32 of the dequantized rows
+    /// Q4_K and Q6_K Linear: on all cores, exact or not, = the reference bit
+    // for bit, and near F32 of the dequantized rows
     procedure LinearKMatchesReference;
+    /// one token row, its tiles in a few items per thread: every output computed,
+    // with the bits of the reference, for thread counts and output counts that
+    // do not divide each other
+    procedure LinearOneRowSplits;
+    /// the kernel for four activation rows: the doubles of the reference
+    procedure KernelKX4MatchesReference;
+    /// InferQ4KDotRows4 / InferQ6KDotRows4 and InferKPanel4x4 (ARM): the bits of
+    // InferDotQ4K / InferDotQ6K for up to 35 blocks, in one call and in two that
+    // add to the same accumulators
+    procedure KernelKRowsMatchReference;
     /// default mode: Linear, Attention and GELU within their tolerances
     procedure FastModeWithinTolerance;
     /// the decoder operations (phase 3): CausalAttention exact = the reference
@@ -605,6 +618,112 @@ begin
   end;
 end;
 
+procedure TTestInferFast.QuantizerKMatchesPascal;
+const
+  NB = 5;
+  BAD: array[0..2] of cardinal = ($7fc00000, $7f800000, $ff800000);
+  // the last magnitude with a zero block, and its neighbours
+  THRESHOLD = $02FE0000;
+var
+  c, j, n: PtrInt;
+  xs: TSingleDynArray;
+  q1, q2: RawByteString;
+  blk: PInferBlockQ8_KArray;
+  msg: string;
+begin
+  if InferQ8KernelName <> 'pascal' then
+    Check(Assigned(InferQ8KQuantizeRow), 'this CPU has a K quantizer');
+  for c := 0 to 60 do
+  begin
+    Fill(xs, NB * 256, 1700 + c, 10);
+    case c of
+      0:
+        for j := 256 to 511 do
+          xs[j] := 0;
+      1:
+        for j := 0 to high(xs) do
+          xs[j] := xs[j] * 1e-39; // denormals: zero blocks
+      2:
+        for j := 0 to high(xs) do
+          xs[j] := xs[j] * 3e37;
+      3, 4:
+        // -127 / m = -1 or 1: halves, ties to even
+        for j := 0 to high(xs) do
+          if j and 255 = 200 then
+            xs[j] := 127 - 254 * (c - 3)
+          else
+            xs[j] := (j and 127) - 63.5;
+      5..44:
+        // the largest magnitude twice, of both signs: the first one decides;
+        // over every lane and several vectors
+        for j := 0 to NB - 1 do
+        begin
+          n := (c - 5) * 5 + j;
+          xs[j * 256 + n] := 20 - 40 * (c and 1);
+          xs[j * 256 + n + 1 + j * 11] := -xs[j * 256 + n];
+        end;
+      45..51:
+        // block 1 around the zero threshold
+        for j := 256 to 511 do
+          if j = 300 then
+            PCardinal(@xs[j])^ := THRESHOLD + cardinal(c - 48)
+          else
+            xs[j] := 0;
+    end;
+    // one block more than asked for: it must stay untouched
+    SetLength(q1, (NB + 1) * SizeOf(TInferBlockQ8_K));
+    FillCharFast(pointer(q1)^, length(q1), $AA);
+    SetLength(q2, length(q1));
+    FillCharFast(pointer(q2)^, length(q2), $AA);
+    InferQuantizeRowQ8_K(pointer(xs), length(xs), pointer(q1));
+    InferQuantizeRowQ8_KPascal(pointer(xs), length(xs), pointer(q2));
+    CheckUtf8(q1 = q2, 'K quantizer = Pascal, case %', [c]);
+    if Assigned(InferQ8KQuantizeRow) then
+    begin
+      // the kernel itself: InferQuantizeRowQ8_K hides a row it refuses
+      FillCharFast(pointer(q1)^, length(q1), $AA);
+      n := InferQ8KQuantizeRow(pointer(xs), NB, pointer(q1));
+      CheckEqual(n, 0, 'K quantizer kernel status');
+      CheckUtf8(q1 = q2, 'K quantizer kernel = Pascal, case %', [c]);
+    end;
+    blk := pointer(q1);
+    if (c >= 5) and (c <= 44) then
+      CheckEqual(blk^[0].qs[(c - 5) * 5], -127, 'the first largest gives -127')
+    else if (c >= 45) and (c <= 51) then
+      CheckEqual(blk^[1].qs[44], -127 * ord(c > 48), 'K quantizer: zero threshold');
+  end;
+  for c := 0 to high(BAD) do
+  begin
+    Fill(xs, NB * 256, 1800, 10);
+    PCardinal(@xs[3 * 256 + 17 + c * 100])^ := BAD[c];
+    if Assigned(InferQ8KQuantizeRow) then
+    begin
+      // bad in block 3: status 1 + 3, nothing written for it or after it
+      InferQuantizeRowQ8_KPascal(pointer(xs), 3 * 256, pointer(q2));
+      FillCharFast(pointer(q1)^, length(q1), $AA);
+      n := InferQ8KQuantizeRow(pointer(xs), NB, pointer(q1));
+      CheckEqual(n, 4, 'K quantizer status');
+      CheckUtf8(CompareMem(pointer(q1), pointer(q2), 3 * SizeOf(TInferBlockQ8_K)),
+        'K quantizer: the blocks before the bad one', []);
+      for j := 3 * SizeOf(TInferBlockQ8_K) to length(q1) - 1 do
+        if q1[j + 1] <> #$AA then
+        begin
+          CheckUtf8(false, 'K quantizer wrote byte % after the bad block', [j]);
+          break;
+        end;
+    end;
+    msg := '';
+    try
+      InferQuantizeRowQ8_K(pointer(xs), length(xs), pointer(q1));
+    except
+      on E: EInferError do
+        msg := E.Message;
+    end;
+    CheckUtf8(Pos(IntToStr(3 * 256 + 17 + c * 100), msg) > 0,
+      'K quantizer names the position: %', [msg]);
+  end;
+end;
+
 procedure TTestInferFast.LinearIsBitIdentical;
 const
   SHAPES: array[0..5, 0..2] of integer = (
@@ -681,14 +800,142 @@ begin
   end;
 end;
 
+procedure TTestInferFast.KernelKX4MatchesReference;
+const
+  TYPES: array[0..1] of TInferDType = (idtQ4_K, idtQ6_K);
+var
+  t, nb, r: PtrInt;
+  x: TSingleDynArray;
+  xk: array of TInferBlockQ8_K;
+  u: array of TInferBlockKUnpacked;
+  wq: RawByteString;
+  acc: array[0..3] of double;
+  ref: double;
+begin
+  if not Assigned(InferKDotX4) then
+  begin
+    Check(InferQ8KernelName <> 'avx2', 'AVX2 has a four-row K kernel');
+    exit;
+  end;
+  for t := 0 to high(TYPES) do
+    for nb := 1 to 9 do
+    begin
+      Fill(x, 4 * nb * 256, 1900 + nb, 3);
+      SetLength(xk, 4 * nb);
+      InferQuantizeRowQ8_K(pointer(x), length(x), pointer(xk));
+      wq := RandomK(TYPES[t], 1, nb * 256, 1950 + nb + 20 * t);
+      SetLength(u, nb);
+      InferKUnpack(pointer(wq), TYPES[t], nb, pointer(u));
+      for r := 0 to 3 do
+        acc[r] := 0;
+      InferKDotX4(pointer(u), pointer(xk), nb, @acc, nb * SizeOf(TInferBlockQ8_K));
+      for r := 0 to 3 do
+      begin
+        if TYPES[t] = idtQ4_K then
+          ref := InferDotQ4K(pointer(wq), @xk[r * nb], nb)
+        else
+          ref := InferDotQ6K(pointer(wq), @xk[r * nb], nb);
+        CheckUtf8(PInt64(@acc[r])^ = PInt64(@ref)^, '% x4, % blocks, row %: % <> %',
+          [INFER_DTYPE_NAME[TYPES[t]], nb, r, acc[r], ref]);
+      end;
+    end;
+end;
+
+procedure TTestInferFast.KernelKRowsMatchReference;
+const
+  TYPES: array[0..1] of TInferDType = (idtQ4_K, idtQ6_K);
+  COUNTS: array[0..6] of integer = (1, 2, 3, 15, 16, 17, 35);
+var
+  t, c, nb, n1, r, k, size, stride: PtrInt;
+  x: TSingleDynArray;
+  xk, xp: array of TInferBlockQ8_K;
+  u: array of TInferBlockKPanel;
+  wq, w: RawByteString;
+  acc: array[0..3] of double;
+  acc16: array[0..15] of double;
+  ref: array[0..15] of double; // activation row, weight row
+  k4: TInferKDotRows4;
+begin
+  if InferQ8KernelName = 'neon-dotprod' then
+    Check(Assigned(InferQ4KDotRows4) and Assigned(InferQ6KDotRows4),
+      'SDOT has a four-output K kernel');
+  CheckEqual(ord(Assigned(InferKPanel4x4)), ord(Assigned(InferKPanelUnpack)));
+  AddConsole('four-output K kernel: %, K panels: %',
+    [BOOL_STR[Assigned(InferQ4KDotRows4)], BOOL_STR[Assigned(InferKPanel4x4)]]);
+  for t := 0 to high(TYPES) do
+    for c := 0 to high(COUNTS) do
+    begin
+      nb := COUNTS[c];
+      size := INFER_DTYPE_SIZE[TYPES[t]];
+      if TYPES[t] = idtQ4_K then
+        k4 := InferQ4KDotRows4
+      else
+        k4 := InferQ6KDotRows4;
+      Fill(x, 4 * nb * 256, 2100 + nb, 3);
+      SetLength(xk, 4 * nb);
+      InferQuantizeRowQ8_K(pointer(x), length(x), pointer(xk));
+      wq := RandomK(TYPES[t], 4, nb * 256, 2150 + nb + 40 * t);
+      for r := 0 to 3 do
+        for k := 0 to 3 do
+          if TYPES[t] = idtQ4_K then
+            ref[r * 4 + k] := InferDotQ4K(@PByteArray(wq)^[k * nb * size], @xk[r * nb], nb)
+          else
+            ref[r * 4 + k] := InferDotQ6K(@PByteArray(wq)^[k * nb * size], @xk[r * nb], nb);
+      if Assigned(k4) then
+      begin
+        // the rows apart: nothing but aWStride may lead from one to the next
+        stride := nb * size + 6;
+        SetLength(w, 4 * stride);
+        FillCharFast(pointer(w)^, length(w), 255);
+        for k := 0 to 3 do
+          MoveFast(PByteArray(wq)^[k * nb * size], PByteArray(w)^[k * stride], nb * size);
+        for r := 0 to 3 do
+        begin
+          FillCharFast(acc, SizeOf(acc), 0);
+          n1 := nb shr 1 * (r and 1); // odd rows in two calls
+          k4(pointer(w), @xk[r * nb], n1, stride, @acc);
+          k4(@PByteArray(w)^[n1 * size], @xk[r * nb + n1], nb - n1, stride, @acc);
+          for k := 0 to 3 do
+            CheckUtf8(PInt64(@acc[k])^ = PInt64(@ref[r * 4 + k])^,
+              '% rows4, % blocks, row % output %: % <> %',
+              [INFER_DTYPE_NAME[TYPES[t]], nb, r, k, acc[k], ref[r * 4 + k]]);
+        end;
+      end;
+      if Assigned(InferKPanel4x4) then
+      begin
+        xp := copy(xk);
+        InferKPanelPair(@xp[0], @xp[nb], nb);
+        InferKPanelPair(@xp[2 * nb], @xp[3 * nb], nb);
+        SetLength(u, nb);
+        FillCharFast(pointer(u)^, nb * SizeOf(u[0]), 255); // all of it unpacked
+        for k := 0 to 3 do
+          InferKPanelUnpack(@PByteArray(wq)^[k * nb * size], TYPES[t], nb, k, pointer(u));
+        FillCharFast(acc16, SizeOf(acc16), 0);
+        n1 := nb shr 1;
+        InferKPanel4x4(pointer(u), pointer(xp), n1, @acc16,
+          nb * SizeOf(TInferBlockQ8_K), ord(TYPES[t] = idtQ6_K));
+        InferKPanel4x4(@u[n1], @xp[n1], nb - n1, @acc16,
+          nb * SizeOf(TInferBlockQ8_K), ord(TYPES[t] = idtQ6_K));
+        for r := 0 to 15 do
+          CheckUtf8(PInt64(@acc16[r])^ = PInt64(@ref[r])^,
+            '% panel, % blocks, row % output %: % <> %',
+            [INFER_DTYPE_NAME[TYPES[t]], nb, r shr 2, r and 3, acc16[r], ref[r]]);
+      end;
+    end;
+end;
+
 procedure TTestInferFast.LinearKMatchesReference;
 const
   // rows, in, out: partial tiles, several super-blocks
   // 513 blocks of 256: beyond the 512 the dot product takes at a time, in two
   // rows (the two-row kernel crosses that limit too)
-  SHAPES: array[0..5, 0..2] of integer = (
+  // 20 and 33 blocks: beyond the 16 unpacked at a time, 71 and 130 rows beyond
+  // the 64 of one pass, with rows left over from the four-row kernel - at 2
+  // blocks the row unpacked for the first pass serves the second too
+  SHAPES: array[0..8, 0..2] of integer = (
     (1, 256, 1), (3, 512, 17), (37, 1024, 33), (5, 3072, 20), (64, 256, 40),
-    (2, 513 * 256, 2));
+    (2, 513 * 256, 2), (71, 20 * 256, 3), (130, 33 * 256, 2),
+    (71, 512, 3));
 var
   i, k, r, o, rows, nin, nout, nb: PtrInt;
   mine, pascal: TIntegerDynArray;
@@ -696,7 +943,6 @@ var
   x, x2, bias, y1, y2, y3, wf: TSingleDynArray;
   wq: RawByteString;
   kind: TInferDType;
-  e: double;
   cmp: TInferCompare;
   k2: TInferKSums2;
 begin
@@ -725,9 +971,9 @@ begin
         [INFER_DTYPE_NAME[kind], rows, nin, nout]);
       fFast.Linear(pointer(x), rows, nin, InferWeight(pointer(wq), kind), nout,
         pointer(bias), pointer(y3));
-      e := RelError(pointer(y3), pointer(y1), rows * nout);
-      CheckUtf8(e <= 2e-6, '% float % x % x %: relative error %',
-        [INFER_DTYPE_NAME[kind], rows, nin, nout, e]);
+      // the fast backend computes K-quants in the exact arithmetic too
+      CheckUtf8(SameBits(pointer(y3), pointer(y1), rows * nout),
+        '% fast % x % x %', [INFER_DTYPE_NAME[kind], rows, nin, nout]);
       // the kernel of this CPU (NEON, AVX2) gives the ints of the Pascal one
       nb := nin div 256;
       SetLength(xk, nb);
@@ -794,6 +1040,54 @@ begin
       r := 1;
   end;
   Check(r = 1, 'K-quants need whole blocks of 256');
+end;
+
+procedure TTestInferFast.LinearOneRowSplits;
+const
+  THREADS: array[0..3] of integer = (2, 3, 7, 24);
+  // 64 x 1024 is the smallest one on the pool
+  OUTS: array[0..6] of integer = (64, 65, 100, 384, 1000, 1024, 1041);
+  INS = 1024;
+var
+  t, o, k: PtrInt;
+  x, y1, y2: TSingleDynArray;
+  wq: RawByteString;
+  w: TInferWeight;
+  be: TInferCpuFastBackend;
+begin
+  Fill(x, INS, 2301, 3);
+  for t := 0 to high(THREADS) do
+  begin
+    be := TInferCpuFastBackend.Create(THREADS[t]);
+    try
+      be.Exact := true;
+      for o := 0 to high(OUTS) do
+        for k := 0 to 1 do
+        begin
+          if k = 0 then
+          begin
+            wq := RandomK(idtQ4_K, OUTS[o], INS, 2311 + o);
+            w := InferWeight(pointer(wq), idtQ4_K);
+          end
+          else
+          begin
+            wq := RandomQ8(OUTS[o], INS, 2321 + o);
+            w := InferWeight(pointer(wq), idtQ8_0);
+          end;
+          SetLength(y1, OUTS[o]);
+          Fill(y2, OUTS[o] + 1, 2331, 1); // what was there must go
+          y2[OUTS[o]] := 12345;
+          fRef.Linear(pointer(x), 1, INS, w, OUTS[o], nil, pointer(y1));
+          be.Linear(pointer(x), 1, INS, w, OUTS[o], nil, pointer(y2));
+          CheckUtf8(SameBits(pointer(y1), pointer(y2), OUTS[o]),
+            '% one row x % on % threads',
+            [INFER_DTYPE_NAME[w.DType], OUTS[o], THREADS[t]]);
+          CheckUtf8(y2[OUTS[o]] = 12345, 'nothing behind the % outputs', [OUTS[o]]);
+        end;
+    finally
+      be.Free;
+    end;
+  end;
 end;
 
 procedure TTestInferFast.LinearQ4MatchesReference;

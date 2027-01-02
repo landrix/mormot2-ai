@@ -122,7 +122,30 @@ the full reports of the inference engine are in
   (`LlmEllipsize`), as the stream path already did. `LlmPostOnce` is no longer called by
   the clients directly; `TLlmCall` wraps it.
 
+- **Q4_K and Q6_K weights are faster on AVX2** (B35): the activations are quantized by an AVX2
+  kernel (`InferQ8KQuantizeRow`), the Q4_K kernels no longer wait for their own stores, and a
+  prompt goes through a kernel for four rows at once (`InferKUnpack`, `InferKDotX4`). On an
+  i9-14900K with 16 threads Qwen3-30B-A3B Q4_K_M decodes at 23 instead of 16 tokens/s and
+  reads its prompt at 145 instead of 83; the results are the same bit for bit (but for the
+  limit under "Fixed"). New:
+  `InferQuantizeRowQ8_KPascal`, the yardstick of the kernel.
+- **Q4_K and Q6_K weights are faster on ARM** (B35): a NEON kernel quantizes the activations, a
+  prompt goes through a kernel for four outputs and four rows with the matrix instructions
+  (`InferKPanelUnpack`, `InferKPanel4x4`, CPUs with FEAT_I8MM), a single token through one for four
+  outputs (`InferQ4KDotRows4`, `InferQ6KDotRows4`, SDOT). Qwen3-0.6B Q4_K_M on an M5 Pro with 6
+  threads reads its prompt at 1,113 instead of 458 tokens/s and decodes at 157 instead of 117, on a
+  Snapdragon X with 8 threads at 890 instead of 343 and 75 instead of 64; the same bits as before
+  (but for the limit under "Fixed").
+- **Decoding uses many threads better** (B35): a `Linear` with one token row is split into at most
+  four work items per thread, no longer one per 16 outputs. For every weight format, with the same
+  results. Qwen3-0.6B Q4_K_M on an M5 Pro decodes at 184 instead of 153 tokens/s with 6 threads and
+  at 186 instead of 137 with 12; on an i9-14900K 5 % faster with 8 threads, unchanged with 16 and 22.
+
 ### Fixed
+
+- **The K-quant quantizer stores zeros up to the exact limit**: activation blocks whose largest
+  magnitude lies just above 3.7320437e-37 overflowed a division, up to and including
+  3.7321945e-37 (the single `$02FE0000`).
 
 - **A cancel just before the connection is no longer lost**: a call cancelled after its
   start, but before its socket existed, fails without connecting, and the watchdog repeats

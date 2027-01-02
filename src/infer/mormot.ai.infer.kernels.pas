@@ -55,6 +55,70 @@ type
   // block by block in order - the exact arithmetic of the reference Linear
   TInferQ8Linear4 = procedure(w, x: PInferBlockQ8_0; aBlocks: PtrInt;
     aDx: PDoubleArray; aStride: PtrInt; aAcc: PDoubleArray);
+  /// a Q4_K or Q6_K block unpacked for TInferKDotX4: its dot product with a
+  // Q8_K block x is d * dx * isum - dmin * dx * msum, isum the sum of scale * q *
+  // x and msum that of the minimums times the group sums of x
+  // - Q6_K: the minimums are 32 * scale (q - 32 stored as q) and belong to the
+  // integer sum: fold = -1 and dmin = 0, then d * dx * (isum - msum)
+  TInferBlockKUnpacked = packed record
+    /// the 256 quants: 0..15 (Q4_K) or 0..63 (Q6_K)
+    qs: array[0..255] of byte;
+    /// the scale of each group of 16 quants, eight times: the two groups of 32
+    // quants in the two halves of a 32-byte vector
+    scales: array[0..15, 0..7] of smallint;
+    /// the minimum of each group of 16 quants
+    mins: array[0..15] of smallint;
+    d, dmin: double;
+    /// -1 (16 bytes) to take msum out of isum, 0 to leave it
+    fold: array[0..1] of Int64;
+  end;
+  PInferBlockKUnpacked = ^TInferBlockKUnpacked;
+
+  /// unpack aBlocks blocks of a Q4_K or Q6_K weight row
+  TInferKUnpack = procedure(w: pointer; aType: TInferDType; aBlocks: PtrInt;
+    y: PInferBlockKUnpacked);
+  /// one unpacked weight row against four Q8_K activation rows, aXStride bytes
+  // apart: aAcc[i] += the dot product with row i, block by block in doubles as
+  // the reference adds them - the same bits
+  TInferKDotX4 = procedure(w: PInferBlockKUnpacked; x: pointer; aBlocks: PtrInt;
+    aAcc: PDoubleArray; aXStride: PtrInt);
+
+  /// a block of four Q4_K or Q6_K weight rows unpacked for TInferKPanel4x4
+  // - Q6_K has no minimums: mins and dmin are neither set nor read
+  TInferBlockKPanel = packed record
+    /// the 4 x 256 quants, 0..15 (Q4_K) or -32..31 (Q6_K): eight of row 0,
+    // eight of row 1, of row 2, of row 3, then the next eight of each
+    qs: array[0..31, 0..3, 0..7] of shortint;
+    /// per group of 32 (Q4_K, the first eight) or 16 quants (Q6_K) the scale
+    // of each row, twice
+    scales: array[0..15, 0..7] of integer;
+    /// the minimum of each row per group of 32 quants
+    mins: array[0..7, 0..3] of smallint;
+    /// the scales of the block, per row
+    d, dmin: array[0..3] of double;
+  end;
+  PInferBlockKPanel = ^TInferBlockKPanel;
+
+  /// unpack aBlocks blocks of weight row aRow (0..3) into the panel y
+  TInferKPanelUnpack = procedure(w: pointer; aType: TInferDType;
+    aBlocks, aRow: PtrInt; y: PInferBlockKPanel);
+  /// four unpacked weight rows against four Q8_K activation rows, aXStride
+  // bytes apart and interleaved by InferKPanelPair (rows 0 + 1, rows 2 + 3):
+  // aAcc[4 * i + k] += the dot product of activation row i with weight row k,
+  // block by block in doubles as the reference adds them - the same bits
+  // - aNoMins: 0 for a Q4_K panel, 1 for Q6_K
+  TInferKPanel4x4 = procedure(w: PInferBlockKPanel; x: pointer; aBlocks: PtrInt;
+    aAcc: PDoubleArray; aXStride, aNoMins: PtrInt);
+
+  /// four Q4_K or Q6_K weight rows, aWStride bytes apart, against one Q8_K
+  // activation row: aAcc[k] += the dot product with weight row k, block by block
+  // in doubles as the reference adds them - the same bits
+  TInferKDotRows4 = procedure(w, x: pointer; aBlocks, aWStride: PtrInt;
+    aAcc: PDoubleArray);
+
+  /// quantize aBlocks blocks of 256 singles (see InferQ8KQuantizeRow)
+  TInferQ8KQuantizeRow = function(x: PSingle; aBlocks: PtrInt;
+    y: PInferBlockQ8_K): PtrInt;
   /// quantize aBlocks blocks of 32 singles (see InferQ8QuantizeRow)
   TInferQ8QuantizeRow = function(x: PSingle; aBlocks: PtrInt;
     y: PInferBlockQ8_0): PtrInt;
@@ -138,6 +202,10 @@ var
   /// the activation quantizer of this CPU, nil without one: same bytes as
   // InferQuantizeRowQ8_0; returns 0, or 1 + the first block with a NaN or Inf
   InferQ8QuantizeRow: TInferQ8QuantizeRow;
+  /// the K-quant activation quantizer of this CPU, nil without one: same bytes
+  // as InferQuantizeRowQ8_KPascal; returns 0, or 1 + the first block with a NaN
+  // or Inf
+  InferQ8KQuantizeRow: TInferQ8KQuantizeRow;
   /// float weighted value sum of the fast backend, nil without a kernel:
   // y += sum over j of p[j] * (v + j * aStride bytes), aDim a multiple of 16
   InferAxpyRowsF32: TInferDotsF32;
@@ -168,6 +236,19 @@ var
   /// the Q6_K sums of two activation rows (see TInferKSums2), nil without a
   // kernel: the caller then calls InferQ6KSums per row
   InferQ6KSums2: TInferKSums2;
+  /// the Q4_K and Q6_K unpacking and the kernel for four activation rows that
+  // takes it (see TInferKDotX4), nil without them: the caller then works with
+  // the kernels for one or two rows
+  InferKUnpack: TInferKUnpack;
+  InferKDotX4: TInferKDotX4;
+  /// four Q4_K or Q6_K weight rows against one activation row (a token at a
+  // time), nil without them: the caller then works with the sums above
+  InferQ4KDotRows4: TInferKDotRows4;
+  InferQ6KDotRows4: TInferKDotRows4;
+  /// four Q4_K or Q6_K weight rows against four activation rows (the matrix
+  // instructions of ARM), nil without them - taken before InferKDotX4
+  InferKPanelUnpack: TInferKPanelUnpack;
+  InferKPanel4x4: TInferKPanel4x4;
   /// the Q4_0 to Q8_0 unpacking of this CPU (see TInferQ4Unpack), nil without
   // a kernel: the caller then uses the Pascal InferQ4ToQ8
   InferQ4Unpack: TInferQ4Unpack;
@@ -248,6 +329,12 @@ procedure InferQ4KSumsPascal(w, x: pointer; aBlocks: PtrInt; aSums: PIntegerArra
 
 /// the plain Pascal Q6_K sums
 procedure InferQ6KSumsPascal(w, x: pointer; aBlocks: PtrInt; aSums: PIntegerArray);
+
+/// interleave the quants of two Q8_K activation rows of aBlocks blocks for
+// InferKPanel4x4, in place: eight of row a, eight of row b, and so on - the
+// first 256 of a pair of blocks in the block of a, the rest in that of b
+// - d and bsums stay where they are
+procedure InferKPanelPair(a, b: PInferBlockQ8_K; aBlocks: PtrInt);
 
 /// the plain Pascal Q4_K sums of two activation rows: InferQ4KSumsPascal per
 // block and row - the yardstick of the SIMD ones
@@ -342,6 +429,28 @@ begin
     aSums^[b * 2 + 1] := msum;
     inc(wb);
     inc(xb);
+  end;
+end;
+
+procedure InferKPanelPair(a, b: PInferBlockQ8_K; aBlocks: PtrInt);
+var
+  i, n: PtrInt;
+  t: array[0..63] of Int64;
+  pa, pb: PInt64Array;
+begin
+  for n := 1 to aBlocks do
+  begin
+    pa := @a^.qs;
+    pb := @b^.qs;
+    for i := 0 to 31 do
+    begin
+      t[i * 2] := pa^[i];
+      t[i * 2 + 1] := pb^[i];
+    end;
+    MoveFast(t[0], pa^, 256);
+    MoveFast(t[32], pb^, 256);
+    inc(a);
+    inc(b);
   end;
 end;
 
@@ -1038,6 +1147,1067 @@ asm
   sub x0, x11, x1
   add x0, x0, #1
 .Lretq:
+end;
+
+/// the integer sums of one Q4_K weight row with a Q8_K row, in memory order: per
+// block b four int32 that add up to isum at aOut + 128 * b, and four of msum behind them
+// - v0..v7, v16..v31, x0..x10; the opcodes from clang (aarch64), the
+//   disassembly beside each
+procedure Q4KRowSumsNeonDot(w, x: pointer; aBlocks: PtrInt; aOut: pointer);
+  assembler; nostackframe;
+asm
+  // x0 = w (144-byte blocks), x1 = x (292-byte Q8_K blocks), x2 = aBlocks,
+  // x3 = aOut
+  cbz x2, .Lendks4
+  .long 0x4f01e7fe // movi v30.16b, #0x3f
+  .long 0x4f00e5ff // movi v31.16b, #0x0f
+.Lblockks4:
+  add x9, x1, #4
+  add x10, x1, #260
+  .long 0x4c40a554 // ld1 {v20.8h-v21.8h}, [x10]
+  .long 0x4e75be95 // addp v21.8h, v20.8h, v21.8h
+  .long 0x3dc00010 // ldr q16, [x0]
+  .long 0x4e3e1e11 // and v17.16b, v16.16b, v30.16b
+  .long 0x6f0a0612 // ushr v18.16b, v16.16b, #6
+  .long 0x4e3f1e00 // and v0.16b, v16.16b, v31.16b
+  .long 0x6f0c0601 // ushr v1.16b, v16.16b, #4
+  .long 0x4f0c5652 // shl v18.16b, v18.16b, #4
+  .long 0x4e817800 // zip2 v0.4s, v0.4s, v1.4s
+  .long 0x6e126252 // ext v18.16b, v18.16b, v18.16b, #12
+  .long 0x6e112231 // ext v17.16b, v17.16b, v17.16b, #4
+  .long 0x4eb21c00 // orr v0.16b, v0.16b, v18.16b
+  .long 0x6e004000 // ext v0.16b, v0.16b, v0.16b, #8
+  .long 0x4e803a30 // zip1 v16.4s, v17.4s, v0.4s
+  .long 0x2f08a611 // ushll v17.8h, v16.8b, #0
+  .long 0x6f08a610 // ushll2 v16.8h, v16.16b, #0
+  .long 0x2f10a632 // ushll v18.4s, v17.4h, #0
+  .long 0x6f10a633 // ushll2 v19.4s, v17.8h, #0
+  .long 0x0e75c216 // smull v22.4s, v16.4h, v21.4h
+  .long 0x4e758216 // smlal2 v22.4s, v16.8h, v21.8h
+  .long 0xad408400 // ldp q0, q1, [x0, #16]
+  .long 0x4f000404 // movi v4.4s, #0
+  .long 0x4f000405 // movi v5.4s, #0
+  .long 0xad404530 // ldp q16, q17, [x9, #0]
+  .long 0x6f0c0402 // ushr v2.16b, v0.16b, #4
+  .long 0x6f0c0423 // ushr v3.16b, v1.16b, #4
+  .long 0x4e3f1c00 // and v0.16b, v0.16b, v31.16b
+  .long 0x4e3f1c21 // and v1.16b, v1.16b, v31.16b
+  .long 0x4e909404 // sdot v4.4s, v0.16b, v16.16b
+  .long 0x4e919424 // sdot v4.4s, v1.16b, v17.16b
+  .long 0xad414530 // ldp q16, q17, [x9, #32]
+  .long 0x4e909445 // sdot v5.4s, v2.16b, v16.16b
+  .long 0x4e919465 // sdot v5.4s, v3.16b, v17.16b
+  .long 0xad418400 // ldp q0, q1, [x0, #48]
+  .long 0x4f000406 // movi v6.4s, #0
+  .long 0x4f000407 // movi v7.4s, #0
+  .long 0xad424530 // ldp q16, q17, [x9, #64]
+  .long 0x6f0c0402 // ushr v2.16b, v0.16b, #4
+  .long 0x6f0c0423 // ushr v3.16b, v1.16b, #4
+  .long 0x4e3f1c00 // and v0.16b, v0.16b, v31.16b
+  .long 0x4e3f1c21 // and v1.16b, v1.16b, v31.16b
+  .long 0x4e909406 // sdot v6.4s, v0.16b, v16.16b
+  .long 0x4e919426 // sdot v6.4s, v1.16b, v17.16b
+  .long 0xad434530 // ldp q16, q17, [x9, #96]
+  .long 0x4e909447 // sdot v7.4s, v2.16b, v16.16b
+  .long 0x4e919467 // sdot v7.4s, v3.16b, v17.16b
+  .long 0x4ea5bc84 // addp v4.4s, v4.4s, v5.4s
+  .long 0x4ea7bcc6 // addp v6.4s, v6.4s, v7.4s
+  .long 0x4ea6bc84 // addp v4.4s, v4.4s, v6.4s
+  .long 0x4eb29c9a // mul v26.4s, v4.4s, v18.4s
+  .long 0xad428400 // ldp q0, q1, [x0, #80]
+  .long 0x4f000404 // movi v4.4s, #0
+  .long 0x4f000405 // movi v5.4s, #0
+  .long 0xad444530 // ldp q16, q17, [x9, #128]
+  .long 0x6f0c0402 // ushr v2.16b, v0.16b, #4
+  .long 0x6f0c0423 // ushr v3.16b, v1.16b, #4
+  .long 0x4e3f1c00 // and v0.16b, v0.16b, v31.16b
+  .long 0x4e3f1c21 // and v1.16b, v1.16b, v31.16b
+  .long 0x4e909404 // sdot v4.4s, v0.16b, v16.16b
+  .long 0x4e919424 // sdot v4.4s, v1.16b, v17.16b
+  .long 0xad454530 // ldp q16, q17, [x9, #160]
+  .long 0x4e909445 // sdot v5.4s, v2.16b, v16.16b
+  .long 0x4e919465 // sdot v5.4s, v3.16b, v17.16b
+  .long 0xad438400 // ldp q0, q1, [x0, #112]
+  .long 0x4f000406 // movi v6.4s, #0
+  .long 0x4f000407 // movi v7.4s, #0
+  .long 0xad464530 // ldp q16, q17, [x9, #192]
+  .long 0x6f0c0402 // ushr v2.16b, v0.16b, #4
+  .long 0x6f0c0423 // ushr v3.16b, v1.16b, #4
+  .long 0x4e3f1c00 // and v0.16b, v0.16b, v31.16b
+  .long 0x4e3f1c21 // and v1.16b, v1.16b, v31.16b
+  .long 0x4e909406 // sdot v6.4s, v0.16b, v16.16b
+  .long 0x4e919426 // sdot v6.4s, v1.16b, v17.16b
+  .long 0xad474530 // ldp q16, q17, [x9, #224]
+  .long 0x4e909447 // sdot v7.4s, v2.16b, v16.16b
+  .long 0x4e919467 // sdot v7.4s, v3.16b, v17.16b
+  .long 0x4ea5bc84 // addp v4.4s, v4.4s, v5.4s
+  .long 0x4ea7bcc6 // addp v6.4s, v6.4s, v7.4s
+  .long 0x4ea6bc84 // addp v4.4s, v4.4s, v6.4s
+  .long 0x4eb3949a // mla v26.4s, v4.4s, v19.4s
+  .long 0xac84587a // stp q26, q22, [x3], #128
+  add x0, x0, #144
+  add x1, x1, #292
+  subs x2, x2, #1
+  b.ne .Lblockks4
+.Lendks4:
+end;
+
+/// the double arithmetic of four Q4_K rows on the sums of Q4KRowSumsNeonDot, as
+// the reference does it: no fused operations
+// - v0..v6, v16, v17, v22..v29, x0..x12
+procedure Q4KRowsTailNeon(w, x: pointer; aBlocks, aWStride: PtrInt;
+  aAcc: PDoubleArray; aSums: pointer); assembler; nostackframe;
+asm
+  // x0 = w, x1 = x, x2 = aBlocks, x3 = aWStride, x4 = aAcc, x5 = aSums
+  cbz x2, .Lendkt4
+  add x6, x0, x3
+  add x7, x6, x3
+  add x8, x7, x3
+  .long 0xad404490 // ldp q16, q17, [x4]
+.Lblockkt4:
+  .long 0xad4058ba // ldp q26, q22, [x5, #0]
+  .long 0xad415cbb // ldp q27, q23, [x5, #32]
+  .long 0xad4260bc // ldp q28, q24, [x5, #64]
+  .long 0xad4364bd // ldp q29, q25, [x5, #96]
+  add x5, x5, #128
+  .long 0x4ebbbf5a // addp v26.4s, v26.4s, v27.4s
+  .long 0x4ebdbf9c // addp v28.4s, v28.4s, v29.4s
+  .long 0x4ebcbf40 // addp v0.4s, v26.4s, v28.4s
+  .long 0x4eb7bed6 // addp v22.4s, v22.4s, v23.4s
+  .long 0x4eb9bf18 // addp v24.4s, v24.4s, v25.4s
+  .long 0x4eb8bec1 // addp v1.4s, v22.4s, v24.4s
+  .long 0xbd400024 // ldr s4, [x1]
+  .long 0x1e22c084 // fcvt d4, s4
+  .long 0x7d400002 // ldr h2, [x0]
+  .long 0x0d4048c2 // ld1 {v2.h}[1], [x6]
+  .long 0x0d4050e2 // ld1 {v2.h}[2], [x7]
+  .long 0x0d405902 // ld1 {v2.h}[3], [x8]
+  .long 0x0e217842 // fcvtl v2.4s, v2.4h
+  .long 0x0f20a405 // sxtl v5.2d, v0.2s
+  .long 0x4f20a406 // sxtl2 v6.2d, v0.4s
+  .long 0x4e617843 // fcvtl2 v3.2d, v2.4s
+  .long 0x0e617842 // fcvtl v2.2d, v2.2s
+  .long 0x4e61d8a5 // scvtf v5.2d, v5.2d
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4fc49042 // fmul v2.2d, v2.2d, v4.d[0]
+  .long 0x4fc49063 // fmul v3.2d, v3.2d, v4.d[0]
+  .long 0x6e65dc45 // fmul v5.2d, v2.2d, v5.2d
+  .long 0x6e66dc66 // fmul v6.2d, v3.2d, v6.2d
+  .long 0x4e65d610 // fadd v16.2d, v16.2d, v5.2d
+  .long 0x4e66d631 // fadd v17.2d, v17.2d, v6.2d
+  add x12, x0, #2
+  .long 0x7d400182 // ldr h2, [x12]
+  add x12, x6, #2
+  .long 0x0d404982 // ld1 {v2.h}[1], [x12]
+  add x12, x7, #2
+  .long 0x0d405182 // ld1 {v2.h}[2], [x12]
+  add x12, x8, #2
+  .long 0x0d405982 // ld1 {v2.h}[3], [x12]
+  .long 0x0e217842 // fcvtl v2.4s, v2.4h
+  .long 0x0f20a425 // sxtl v5.2d, v1.2s
+  .long 0x4f20a426 // sxtl2 v6.2d, v1.4s
+  .long 0x4e617843 // fcvtl2 v3.2d, v2.4s
+  .long 0x0e617842 // fcvtl v2.2d, v2.2s
+  .long 0x4e61d8a5 // scvtf v5.2d, v5.2d
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4fc49042 // fmul v2.2d, v2.2d, v4.d[0]
+  .long 0x4fc49063 // fmul v3.2d, v3.2d, v4.d[0]
+  .long 0x6e65dc45 // fmul v5.2d, v2.2d, v5.2d
+  .long 0x6e66dc66 // fmul v6.2d, v3.2d, v6.2d
+  .long 0x4ee5d610 // fsub v16.2d, v16.2d, v5.2d
+  .long 0x4ee6d631 // fsub v17.2d, v17.2d, v6.2d
+  add x0, x0, #144
+  add x6, x6, #144
+  add x7, x7, #144
+  add x8, x8, #144
+  add x1, x1, #292
+  subs x2, x2, #1
+  b.ne .Lblockkt4
+  .long 0xad004490 // stp q16, q17, [x4]
+.Lendkt4:
+end;
+
+/// the integer sums of one Q6_K weight row with a Q8_K row, in memory order: per
+// block b four int32 that add up to isum at aOut + 128 * b
+// - v0..v7, v16..v31, x0..x10; the opcodes from clang (aarch64), the
+//   disassembly beside each
+procedure Q6KRowSumsNeonDot(w, x: pointer; aBlocks: PtrInt; aOut: pointer);
+  assembler; nostackframe;
+asm
+  // x0 = w (210-byte blocks), x1 = x (292-byte Q8_K blocks), x2 = aBlocks,
+  // x3 = aOut
+  cbz x2, .Lendks6
+  .long 0x4f01e7fe // movi v30.16b, #0x3f
+  .long 0x4f01e61f // movi v31.16b, #0x30
+.Lblockks6:
+  add x9, x1, #4
+  add x10, x1, #260
+  .long 0x4c40a554 // ld1 {v20.8h-v21.8h}, [x10]
+  .long 0x3dc03010 // ldr q16, [x0, #192]
+  .long 0x4f00041a // movi v26.4s, #0
+  .long 0x0f08a611 // sxtl v17.8h, v16.8b
+  .long 0x4f08a612 // sxtl2 v18.8h, v16.16b
+  .long 0x0e74a23a // smlsl v26.4s, v17.4h, v20.4h
+  .long 0x4e521a33 // uzp1 v19.8h, v17.8h, v18.8h
+  .long 0x4e525a30 // uzp2 v16.8h, v17.8h, v18.8h
+  .long 0x4e74a23a // smlsl2 v26.4s, v17.8h, v20.8h
+  .long 0x0e75a25a // smlsl v26.4s, v18.4h, v21.4h
+  .long 0x4e75a25a // smlsl2 v26.4s, v18.8h, v21.8h
+  .long 0x0f10a671 // sxtl v17.4s, v19.4h
+  .long 0x4f10a672 // sxtl2 v18.4s, v19.8h
+  .long 0x0f10a613 // sxtl v19.4s, v16.4h
+  .long 0x4f10a610 // sxtl2 v16.4s, v16.8h
+  .long 0x4f25575a // shl v26.4s, v26.4s, #5
+  .long 0x3dc00000 // ldr q0, [x0, #0]
+  .long 0x3dc00801 // ldr q1, [x0, #32]
+  .long 0x3dc02002 // ldr q2, [x0, #128]
+  .long 0x6f0c0404 // ushr v4.16b, v0.16b, #4
+  .long 0x6f0c0425 // ushr v5.16b, v1.16b, #4
+  .long 0x6f0e0443 // ushr v3.16b, v2.16b, #2
+  .long 0x6f0c5440 // sli v0.16b, v2.16b, #4
+  .long 0x4e3f1c46 // and v6.16b, v2.16b, v31.16b
+  .long 0x6f0c5461 // sli v1.16b, v3.16b, #4
+  .long 0x4e3f1c67 // and v7.16b, v3.16b, v31.16b
+  .long 0x4e3e1c00 // and v0.16b, v0.16b, v30.16b
+  .long 0x4e3e1c21 // and v1.16b, v1.16b, v30.16b
+  .long 0x4ea61c84 // orr v4.16b, v4.16b, v6.16b
+  .long 0x4ea71ca5 // orr v5.16b, v5.16b, v7.16b
+  .long 0x3dc00136 // ldr q22, [x9, #0]
+  .long 0x3dc00937 // ldr q23, [x9, #32]
+  .long 0x3dc01138 // ldr q24, [x9, #64]
+  .long 0x3dc01939 // ldr q25, [x9, #96]
+  .long 0x4f000402 // movi v2.4s, #0
+  .long 0x4f000403 // movi v3.4s, #0
+  .long 0x4f000406 // movi v6.4s, #0
+  .long 0x4f000407 // movi v7.4s, #0
+  .long 0x4e969402 // sdot v2.4s, v0.16b, v22.16b
+  .long 0x4e979423 // sdot v3.4s, v1.16b, v23.16b
+  .long 0x4e989486 // sdot v6.4s, v4.16b, v24.16b
+  .long 0x4e9994a7 // sdot v7.4s, v5.16b, v25.16b
+  .long 0x4ea3bc42 // addp v2.4s, v2.4s, v3.4s
+  .long 0x4ea7bcc6 // addp v6.4s, v6.4s, v7.4s
+  .long 0x4ea6bc42 // addp v2.4s, v2.4s, v6.4s
+  .long 0x4eb1945a // mla v26.4s, v2.4s, v17.4s
+  .long 0x3dc00400 // ldr q0, [x0, #16]
+  .long 0x3dc00c01 // ldr q1, [x0, #48]
+  .long 0x3dc02402 // ldr q2, [x0, #144]
+  .long 0x6f0c0404 // ushr v4.16b, v0.16b, #4
+  .long 0x6f0c0425 // ushr v5.16b, v1.16b, #4
+  .long 0x6f0e0443 // ushr v3.16b, v2.16b, #2
+  .long 0x6f0c5440 // sli v0.16b, v2.16b, #4
+  .long 0x4e3f1c46 // and v6.16b, v2.16b, v31.16b
+  .long 0x6f0c5461 // sli v1.16b, v3.16b, #4
+  .long 0x4e3f1c67 // and v7.16b, v3.16b, v31.16b
+  .long 0x4e3e1c00 // and v0.16b, v0.16b, v30.16b
+  .long 0x4e3e1c21 // and v1.16b, v1.16b, v30.16b
+  .long 0x4ea61c84 // orr v4.16b, v4.16b, v6.16b
+  .long 0x4ea71ca5 // orr v5.16b, v5.16b, v7.16b
+  .long 0x3dc00536 // ldr q22, [x9, #16]
+  .long 0x3dc00d37 // ldr q23, [x9, #48]
+  .long 0x3dc01538 // ldr q24, [x9, #80]
+  .long 0x3dc01d39 // ldr q25, [x9, #112]
+  .long 0x4f000402 // movi v2.4s, #0
+  .long 0x4f000403 // movi v3.4s, #0
+  .long 0x4f000406 // movi v6.4s, #0
+  .long 0x4f000407 // movi v7.4s, #0
+  .long 0x4e969402 // sdot v2.4s, v0.16b, v22.16b
+  .long 0x4e979423 // sdot v3.4s, v1.16b, v23.16b
+  .long 0x4e989486 // sdot v6.4s, v4.16b, v24.16b
+  .long 0x4e9994a7 // sdot v7.4s, v5.16b, v25.16b
+  .long 0x4ea3bc42 // addp v2.4s, v2.4s, v3.4s
+  .long 0x4ea7bcc6 // addp v6.4s, v6.4s, v7.4s
+  .long 0x4ea6bc42 // addp v2.4s, v2.4s, v6.4s
+  .long 0x4eb3945a // mla v26.4s, v2.4s, v19.4s
+  .long 0x3dc01000 // ldr q0, [x0, #64]
+  .long 0x3dc01801 // ldr q1, [x0, #96]
+  .long 0x3dc02802 // ldr q2, [x0, #160]
+  .long 0x6f0c0404 // ushr v4.16b, v0.16b, #4
+  .long 0x6f0c0425 // ushr v5.16b, v1.16b, #4
+  .long 0x6f0e0443 // ushr v3.16b, v2.16b, #2
+  .long 0x6f0c5440 // sli v0.16b, v2.16b, #4
+  .long 0x4e3f1c46 // and v6.16b, v2.16b, v31.16b
+  .long 0x6f0c5461 // sli v1.16b, v3.16b, #4
+  .long 0x4e3f1c67 // and v7.16b, v3.16b, v31.16b
+  .long 0x4e3e1c00 // and v0.16b, v0.16b, v30.16b
+  .long 0x4e3e1c21 // and v1.16b, v1.16b, v30.16b
+  .long 0x4ea61c84 // orr v4.16b, v4.16b, v6.16b
+  .long 0x4ea71ca5 // orr v5.16b, v5.16b, v7.16b
+  .long 0x3dc02136 // ldr q22, [x9, #128]
+  .long 0x3dc02937 // ldr q23, [x9, #160]
+  .long 0x3dc03138 // ldr q24, [x9, #192]
+  .long 0x3dc03939 // ldr q25, [x9, #224]
+  .long 0x4f000402 // movi v2.4s, #0
+  .long 0x4f000403 // movi v3.4s, #0
+  .long 0x4f000406 // movi v6.4s, #0
+  .long 0x4f000407 // movi v7.4s, #0
+  .long 0x4e969402 // sdot v2.4s, v0.16b, v22.16b
+  .long 0x4e979423 // sdot v3.4s, v1.16b, v23.16b
+  .long 0x4e989486 // sdot v6.4s, v4.16b, v24.16b
+  .long 0x4e9994a7 // sdot v7.4s, v5.16b, v25.16b
+  .long 0x4ea3bc42 // addp v2.4s, v2.4s, v3.4s
+  .long 0x4ea7bcc6 // addp v6.4s, v6.4s, v7.4s
+  .long 0x4ea6bc42 // addp v2.4s, v2.4s, v6.4s
+  .long 0x4eb2945a // mla v26.4s, v2.4s, v18.4s
+  .long 0x3dc01400 // ldr q0, [x0, #80]
+  .long 0x3dc01c01 // ldr q1, [x0, #112]
+  .long 0x3dc02c02 // ldr q2, [x0, #176]
+  .long 0x6f0c0404 // ushr v4.16b, v0.16b, #4
+  .long 0x6f0c0425 // ushr v5.16b, v1.16b, #4
+  .long 0x6f0e0443 // ushr v3.16b, v2.16b, #2
+  .long 0x6f0c5440 // sli v0.16b, v2.16b, #4
+  .long 0x4e3f1c46 // and v6.16b, v2.16b, v31.16b
+  .long 0x6f0c5461 // sli v1.16b, v3.16b, #4
+  .long 0x4e3f1c67 // and v7.16b, v3.16b, v31.16b
+  .long 0x4e3e1c00 // and v0.16b, v0.16b, v30.16b
+  .long 0x4e3e1c21 // and v1.16b, v1.16b, v30.16b
+  .long 0x4ea61c84 // orr v4.16b, v4.16b, v6.16b
+  .long 0x4ea71ca5 // orr v5.16b, v5.16b, v7.16b
+  .long 0x3dc02536 // ldr q22, [x9, #144]
+  .long 0x3dc02d37 // ldr q23, [x9, #176]
+  .long 0x3dc03538 // ldr q24, [x9, #208]
+  .long 0x3dc03d39 // ldr q25, [x9, #240]
+  .long 0x4f000402 // movi v2.4s, #0
+  .long 0x4f000403 // movi v3.4s, #0
+  .long 0x4f000406 // movi v6.4s, #0
+  .long 0x4f000407 // movi v7.4s, #0
+  .long 0x4e969402 // sdot v2.4s, v0.16b, v22.16b
+  .long 0x4e979423 // sdot v3.4s, v1.16b, v23.16b
+  .long 0x4e989486 // sdot v6.4s, v4.16b, v24.16b
+  .long 0x4e9994a7 // sdot v7.4s, v5.16b, v25.16b
+  .long 0x4ea3bc42 // addp v2.4s, v2.4s, v3.4s
+  .long 0x4ea7bcc6 // addp v6.4s, v6.4s, v7.4s
+  .long 0x4ea6bc42 // addp v2.4s, v2.4s, v6.4s
+  .long 0x4eb0945a // mla v26.4s, v2.4s, v16.4s
+  .long 0x3c88047a // str q26, [x3], #128
+  add x0, x0, #210
+  add x1, x1, #292
+  subs x2, x2, #1
+  b.ne .Lblockks6
+.Lendks6:
+end;
+
+/// the double arithmetic of four Q6_K rows on the sums of Q6KRowSumsNeonDot, as
+// the reference does it: no fused operations
+// - v0, v2..v6, v16, v17, v26..v29, x0..x12
+procedure Q6KRowsTailNeon(w, x: pointer; aBlocks, aWStride: PtrInt;
+  aAcc: PDoubleArray; aSums: pointer); assembler; nostackframe;
+asm
+  // x0 = w, x1 = x, x2 = aBlocks, x3 = aWStride, x4 = aAcc, x5 = aSums
+  cbz x2, .Lendkt6
+  add x6, x0, x3
+  add x7, x6, x3
+  add x8, x7, x3
+  .long 0xad404490 // ldp q16, q17, [x4]
+.Lblockkt6:
+  .long 0x3dc000ba // ldr q26, [x5]
+  .long 0x3dc008bb // ldr q27, [x5, #32]
+  .long 0x3dc010bc // ldr q28, [x5, #64]
+  .long 0x3dc018bd // ldr q29, [x5, #96]
+  add x5, x5, #128
+  .long 0x4ebbbf5a // addp v26.4s, v26.4s, v27.4s
+  .long 0x4ebdbf9c // addp v28.4s, v28.4s, v29.4s
+  .long 0x4ebcbf40 // addp v0.4s, v26.4s, v28.4s
+  .long 0xbd400024 // ldr s4, [x1]
+  .long 0x1e22c084 // fcvt d4, s4
+  add x12, x0, #208
+  .long 0x7d400182 // ldr h2, [x12]
+  add x12, x6, #208
+  .long 0x0d404982 // ld1 {v2.h}[1], [x12]
+  add x12, x7, #208
+  .long 0x0d405182 // ld1 {v2.h}[2], [x12]
+  add x12, x8, #208
+  .long 0x0d405982 // ld1 {v2.h}[3], [x12]
+  .long 0x0e217842 // fcvtl v2.4s, v2.4h
+  .long 0x0f20a405 // sxtl v5.2d, v0.2s
+  .long 0x4f20a406 // sxtl2 v6.2d, v0.4s
+  .long 0x4e617843 // fcvtl2 v3.2d, v2.4s
+  .long 0x0e617842 // fcvtl v2.2d, v2.2s
+  .long 0x4e61d8a5 // scvtf v5.2d, v5.2d
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4fc49042 // fmul v2.2d, v2.2d, v4.d[0]
+  .long 0x4fc49063 // fmul v3.2d, v3.2d, v4.d[0]
+  .long 0x6e65dc45 // fmul v5.2d, v2.2d, v5.2d
+  .long 0x6e66dc66 // fmul v6.2d, v3.2d, v6.2d
+  .long 0x4e65d610 // fadd v16.2d, v16.2d, v5.2d
+  .long 0x4e66d631 // fadd v17.2d, v17.2d, v6.2d
+  add x0, x0, #210
+  add x6, x6, #210
+  add x7, x7, #210
+  add x8, x8, #210
+  add x1, x1, #292
+  subs x2, x2, #1
+  b.ne .Lblockkt6
+  .long 0xad004490 // stp q16, q17, [x4]
+.Lendkt6:
+end;
+
+const
+  /// blocks of one weight row before the next row of the four
+  KROWS4_BLOCKS = 16;
+
+/// TInferKDotRows4 for Q4_K: the rows one after the other, up to 4096 quants of
+// each - weights come from memory, and short pieces of four rows in turn made
+// the decode slower there
+procedure Q4KDotRows4Neon(w, x: pointer; aBlocks, aWStride: PtrInt;
+  aAcc: PDoubleArray);
+var
+  sums: array[0..KROWS4_BLOCKS * 32 - 1] of integer;
+  n, k: PtrInt;
+begin
+  while aBlocks > 0 do
+  begin
+    n := aBlocks;
+    if n > KROWS4_BLOCKS then
+      n := KROWS4_BLOCKS;
+    for k := 0 to 3 do
+      Q4KRowSumsNeonDot(PAnsiChar(w) + k * aWStride, x, n, @sums[k * 8]);
+    Q4KRowsTailNeon(w, x, n, aWStride, aAcc, @sums);
+    w := PAnsiChar(w) + n * SizeOf(TInferBlockQ4_K);
+    x := PAnsiChar(x) + n * SizeOf(TInferBlockQ8_K);
+    dec(aBlocks, n);
+  end;
+end;
+
+/// TInferKDotRows4 for Q6_K: the rows one after the other, up to 4096 quants of
+// each - weights come from memory, and short pieces of four rows in turn made
+// the decode slower there
+procedure Q6KDotRows4Neon(w, x: pointer; aBlocks, aWStride: PtrInt;
+  aAcc: PDoubleArray);
+var
+  sums: array[0..KROWS4_BLOCKS * 32 - 1] of integer;
+  n, k: PtrInt;
+begin
+  while aBlocks > 0 do
+  begin
+    n := aBlocks;
+    if n > KROWS4_BLOCKS then
+      n := KROWS4_BLOCKS;
+    for k := 0 to 3 do
+      Q6KRowSumsNeonDot(PAnsiChar(w) + k * aWStride, x, n, @sums[k * 8]);
+    Q6KRowsTailNeon(w, x, n, aWStride, aAcc, @sums);
+    w := PAnsiChar(w) + n * SizeOf(TInferBlockQ6_K);
+    x := PAnsiChar(x) + n * SizeOf(TInferBlockQ8_K);
+    dec(aBlocks, n);
+  end;
+end;
+
+/// the quants of KPanelUnpackNeon, Q4_K: aBlocks blocks of a weight row at w
+// to every fourth group of eight bytes from y on
+// - plain NEON, v0..v5, v31; the opcodes from clang (aarch64), the disassembly
+//   beside each
+procedure Q4KPanelQuantsNeon(w, y: pointer; aBlocks: PtrInt); assembler; nostackframe;
+asm
+  // x0 = w (144-byte blocks), x1 = y (1664-byte blocks), x2 = aBlocks
+  cbz x2, .Lendku4
+  .long 0x4f00e5ff // movi v31.16b, #0xf
+  mov x5, #32
+.Lblockku4:
+  add x4, x0, #16
+  mov x3, x1
+  .long 0x52800086 // mov w6, #4
+.Lpartku4:
+  .long 0xacc10480 // ldp q0, q1, [x4], #32
+  .long 0x4e3f1c02 // and v2.16b, v0.16b, v31.16b
+  .long 0x4e3f1c23 // and v3.16b, v1.16b, v31.16b
+  .long 0x6f0c0404 // ushr v4.16b, v0.16b, #4
+  .long 0x6f0c0425 // ushr v5.16b, v1.16b, #4
+  .long 0x0d858462 // st1 {v2.d}[0], [x3], x5
+  .long 0x4d858462 // st1 {v2.d}[1], [x3], x5
+  .long 0x0d858463 // st1 {v3.d}[0], [x3], x5
+  .long 0x4d858463 // st1 {v3.d}[1], [x3], x5
+  .long 0x0d858464 // st1 {v4.d}[0], [x3], x5
+  .long 0x4d858464 // st1 {v4.d}[1], [x3], x5
+  .long 0x0d858465 // st1 {v5.d}[0], [x3], x5
+  .long 0x4d858465 // st1 {v5.d}[1], [x3], x5
+  .long 0x710004c6 // subs w6, w6, #1
+  b.ne .Lpartku4
+  add x0, x0, #144
+  add x1, x1, #1664
+  subs x2, x2, #1
+  b.ne .Lblockku4
+.Lendku4:
+end;
+
+/// the quants of KPanelUnpackNeon, Q6_K, less 32 (see Q4KPanelQuantsNeon)
+// - plain NEON, v0..v6, v16..v23, v29..v31
+procedure Q6KPanelQuantsNeon(w, y: pointer; aBlocks: PtrInt); assembler; nostackframe;
+asm
+  // x0 = w (210-byte blocks), x1 = y (1664-byte blocks), x2 = aBlocks
+  cbz x2, .Lendku6
+  .long 0x4f00e5ff // movi v31.16b, #0xf
+  .long 0x4f01e61e // movi v30.16b, #0x30
+  .long 0x4f01e41d // movi v29.16b, #0x20
+  mov x5, #32
+.Lblockku6:
+  mov x4, x0
+  add x7, x0, #128
+  mov x3, x1
+  .long 0x52800046 // mov w6, #2
+.Lpartku6:
+  .long 0x4cdf2080 // ld1 {v0.16b-v3.16b}, [x4], #64
+  .long 0xacc114e4 // ldp q4, q5, [x7], #32
+  .long 0x4e3f1c10 // and v16.16b, v0.16b, v31.16b
+  .long 0x4f0c5486 // shl v6.16b, v4.16b, #4
+  .long 0x4e3e1cc6 // and v6.16b, v6.16b, v30.16b
+  .long 0x4ea61e10 // orr v16.16b, v16.16b, v6.16b
+  .long 0x6e3d8610 // sub v16.16b, v16.16b, v29.16b
+  .long 0x4e3f1c31 // and v17.16b, v1.16b, v31.16b
+  .long 0x4f0c54a6 // shl v6.16b, v5.16b, #4
+  .long 0x4e3e1cc6 // and v6.16b, v6.16b, v30.16b
+  .long 0x4ea61e31 // orr v17.16b, v17.16b, v6.16b
+  .long 0x6e3d8631 // sub v17.16b, v17.16b, v29.16b
+  .long 0x4e3f1c52 // and v18.16b, v2.16b, v31.16b
+  .long 0x4f0a5486 // shl v6.16b, v4.16b, #2
+  .long 0x4e3e1cc6 // and v6.16b, v6.16b, v30.16b
+  .long 0x4ea61e52 // orr v18.16b, v18.16b, v6.16b
+  .long 0x6e3d8652 // sub v18.16b, v18.16b, v29.16b
+  .long 0x4e3f1c73 // and v19.16b, v3.16b, v31.16b
+  .long 0x4f0a54a6 // shl v6.16b, v5.16b, #2
+  .long 0x4e3e1cc6 // and v6.16b, v6.16b, v30.16b
+  .long 0x4ea61e73 // orr v19.16b, v19.16b, v6.16b
+  .long 0x6e3d8673 // sub v19.16b, v19.16b, v29.16b
+  .long 0x6f0c0414 // ushr v20.16b, v0.16b, #4
+  .long 0x4e3e1c86 // and v6.16b, v4.16b, v30.16b
+  .long 0x4ea61e94 // orr v20.16b, v20.16b, v6.16b
+  .long 0x6e3d8694 // sub v20.16b, v20.16b, v29.16b
+  .long 0x6f0c0435 // ushr v21.16b, v1.16b, #4
+  .long 0x4e3e1ca6 // and v6.16b, v5.16b, v30.16b
+  .long 0x4ea61eb5 // orr v21.16b, v21.16b, v6.16b
+  .long 0x6e3d86b5 // sub v21.16b, v21.16b, v29.16b
+  .long 0x6f0c0456 // ushr v22.16b, v2.16b, #4
+  .long 0x6f0e0486 // ushr v6.16b, v4.16b, #2
+  .long 0x4e3e1cc6 // and v6.16b, v6.16b, v30.16b
+  .long 0x4ea61ed6 // orr v22.16b, v22.16b, v6.16b
+  .long 0x6e3d86d6 // sub v22.16b, v22.16b, v29.16b
+  .long 0x6f0c0477 // ushr v23.16b, v3.16b, #4
+  .long 0x6f0e04a6 // ushr v6.16b, v5.16b, #2
+  .long 0x4e3e1cc6 // and v6.16b, v6.16b, v30.16b
+  .long 0x4ea61ef7 // orr v23.16b, v23.16b, v6.16b
+  .long 0x6e3d86f7 // sub v23.16b, v23.16b, v29.16b
+  .long 0x0d858470 // st1 {v16.d}[0], [x3], x5
+  .long 0x4d858470 // st1 {v16.d}[1], [x3], x5
+  .long 0x0d858471 // st1 {v17.d}[0], [x3], x5
+  .long 0x4d858471 // st1 {v17.d}[1], [x3], x5
+  .long 0x0d858472 // st1 {v18.d}[0], [x3], x5
+  .long 0x4d858472 // st1 {v18.d}[1], [x3], x5
+  .long 0x0d858473 // st1 {v19.d}[0], [x3], x5
+  .long 0x4d858473 // st1 {v19.d}[1], [x3], x5
+  .long 0x0d858474 // st1 {v20.d}[0], [x3], x5
+  .long 0x4d858474 // st1 {v20.d}[1], [x3], x5
+  .long 0x0d858475 // st1 {v21.d}[0], [x3], x5
+  .long 0x4d858475 // st1 {v21.d}[1], [x3], x5
+  .long 0x0d858476 // st1 {v22.d}[0], [x3], x5
+  .long 0x4d858476 // st1 {v22.d}[1], [x3], x5
+  .long 0x0d858477 // st1 {v23.d}[0], [x3], x5
+  .long 0x4d858477 // st1 {v23.d}[1], [x3], x5
+  .long 0x710004c6 // subs w6, w6, #1
+  b.ne .Lpartku6
+  add x0, x0, #210
+  add x1, x1, #1664
+  subs x2, x2, #1
+  b.ne .Lblockku6
+.Lendku6:
+end;
+
+/// TInferKPanelUnpack
+procedure KPanelUnpackNeon(w: pointer; aType: TInferDType; aBlocks, aRow: PtrInt;
+  y: PInferBlockKPanel);
+var
+  b, g: PtrInt;
+  sc, m: integer;
+  w4: PInferBlockQ4_K;
+  w6: PInferBlockQ6_K;
+begin
+  if aType = idtQ4_K then
+  begin
+    Q4KPanelQuantsNeon(w, @y^.qs[0, aRow], aBlocks);
+    w4 := w;
+    for b := 1 to aBlocks do
+    begin
+      for g := 0 to 7 do
+      begin
+        InferScaleMinK4(g, @w4^.scales, sc, m);
+        y^.scales[g, aRow * 2] := sc;
+        y^.scales[g, aRow * 2 + 1] := sc;
+        y^.mins[g, aRow] := m;
+      end;
+      y^.d[aRow] := INFER_HALF[w4^.d];
+      y^.dmin[aRow] := INFER_HALF[w4^.dmin];
+      inc(w4);
+      inc(y);
+    end;
+  end
+  else
+  begin
+    Q6KPanelQuantsNeon(w, @y^.qs[0, aRow], aBlocks);
+    w6 := w;
+    for b := 1 to aBlocks do
+    begin
+      for g := 0 to 15 do
+      begin
+        sc := w6^.scales[g];
+        y^.scales[g, aRow * 2] := sc;
+        y^.scales[g, aRow * 2 + 1] := sc;
+      end;
+      y^.d[aRow] := INFER_HALF[w6^.d];
+      inc(w6);
+      inc(y);
+    end;
+  end;
+end;
+
+/// TInferKPanel4x4 with SMMLA: eight quants of two weight rows times eight of
+// two activation rows each, exact int32 sums, then the double arithmetic of
+// the reference without fused operations
+// - needs FEAT_I8MM; v0..v7, v16..v31, x0..x14; the opcodes from clang
+//   (aarch64), the disassembly beside each
+procedure KPanel4x4NeonMm(w: PInferBlockKPanel; x: pointer; aBlocks: PtrInt;
+  aAcc: PDoubleArray; aXStride, aNoMins: PtrInt); assembler; nostackframe;
+asm
+  // x0 = w, x1 = x (292-byte Q8_K blocks), x2 = aBlocks, x3 = aAcc,
+  // x4 = aXStride, x5 = aNoMins
+  cbz x2, .Lendkp
+  add x6, x1, x4
+  add x7, x6, x4
+  add x8, x7, x4
+.Lblockkp:
+  .long 0x4f000414 // movi v20.4s, #0
+  .long 0x4f000415 // movi v21.4s, #0
+  .long 0x4f000416 // movi v22.4s, #0
+  .long 0x4f000417 // movi v23.4s, #0
+  add x9, x1, #4
+  add x10, x7, #4
+  mov x11, x0
+  add x12, x0, #1024
+  .long 0x5280004d // mov w13, #2
+.Lhalfkp:
+  cbnz x5, .Lsixkp
+  .long 0x5280008e // mov w14, #4
+.Lfourkp:
+  .long 0x4f000410 // movi v16.4s, #0
+  .long 0x4f000411 // movi v17.4s, #0
+  .long 0x4f000412 // movi v18.4s, #0
+  .long 0x4f000413 // movi v19.4s, #0
+  .long 0xacc10520 // ldp q0, q1, [x9], #32
+  .long 0xacc10d42 // ldp q2, q3, [x10], #32
+  .long 0xacc11564 // ldp q4, q5, [x11], #32
+  .long 0xacc11d66 // ldp q6, q7, [x11], #32
+  .long 0x4e80a490 // smmla v16.4s, v4.16b, v0.16b
+  .long 0x4e82a491 // smmla v17.4s, v4.16b, v2.16b
+  .long 0x4e80a4b2 // smmla v18.4s, v5.16b, v0.16b
+  .long 0x4e82a4b3 // smmla v19.4s, v5.16b, v2.16b
+  .long 0x4e81a4d0 // smmla v16.4s, v6.16b, v1.16b
+  .long 0x4e83a4d1 // smmla v17.4s, v6.16b, v3.16b
+  .long 0x4e81a4f2 // smmla v18.4s, v7.16b, v1.16b
+  .long 0x4e83a4f3 // smmla v19.4s, v7.16b, v3.16b
+  .long 0xacc10520 // ldp q0, q1, [x9], #32
+  .long 0xacc10d42 // ldp q2, q3, [x10], #32
+  .long 0xacc11564 // ldp q4, q5, [x11], #32
+  .long 0xacc11d66 // ldp q6, q7, [x11], #32
+  .long 0x4e80a490 // smmla v16.4s, v4.16b, v0.16b
+  .long 0x4e82a491 // smmla v17.4s, v4.16b, v2.16b
+  .long 0x4e80a4b2 // smmla v18.4s, v5.16b, v0.16b
+  .long 0x4e82a4b3 // smmla v19.4s, v5.16b, v2.16b
+  .long 0x4e81a4d0 // smmla v16.4s, v6.16b, v1.16b
+  .long 0x4e83a4d1 // smmla v17.4s, v6.16b, v3.16b
+  .long 0x4e81a4f2 // smmla v18.4s, v7.16b, v1.16b
+  .long 0x4e83a4f3 // smmla v19.4s, v7.16b, v3.16b
+  .long 0xacc16598 // ldp q24, q25, [x12], #32
+  .long 0x4eb89614 // mla v20.4s, v16.4s, v24.4s
+  .long 0x4eb89635 // mla v21.4s, v17.4s, v24.4s
+  .long 0x4eb99656 // mla v22.4s, v18.4s, v25.4s
+  .long 0x4eb99677 // mla v23.4s, v19.4s, v25.4s
+  .long 0x710005ce // subs w14, w14, #1
+  b.ne .Lfourkp
+  b .Lnextkp
+.Lsixkp:
+  .long 0x5280010e // mov w14, #8
+.Lsixteenkp:
+  .long 0x4f000410 // movi v16.4s, #0
+  .long 0x4f000411 // movi v17.4s, #0
+  .long 0x4f000412 // movi v18.4s, #0
+  .long 0x4f000413 // movi v19.4s, #0
+  .long 0xacc10520 // ldp q0, q1, [x9], #32
+  .long 0xacc10d42 // ldp q2, q3, [x10], #32
+  .long 0xacc11564 // ldp q4, q5, [x11], #32
+  .long 0xacc11d66 // ldp q6, q7, [x11], #32
+  .long 0x4e80a490 // smmla v16.4s, v4.16b, v0.16b
+  .long 0x4e82a491 // smmla v17.4s, v4.16b, v2.16b
+  .long 0x4e80a4b2 // smmla v18.4s, v5.16b, v0.16b
+  .long 0x4e82a4b3 // smmla v19.4s, v5.16b, v2.16b
+  .long 0x4e81a4d0 // smmla v16.4s, v6.16b, v1.16b
+  .long 0x4e83a4d1 // smmla v17.4s, v6.16b, v3.16b
+  .long 0x4e81a4f2 // smmla v18.4s, v7.16b, v1.16b
+  .long 0x4e83a4f3 // smmla v19.4s, v7.16b, v3.16b
+  .long 0xacc16598 // ldp q24, q25, [x12], #32
+  .long 0x4eb89614 // mla v20.4s, v16.4s, v24.4s
+  .long 0x4eb89635 // mla v21.4s, v17.4s, v24.4s
+  .long 0x4eb99656 // mla v22.4s, v18.4s, v25.4s
+  .long 0x4eb99677 // mla v23.4s, v19.4s, v25.4s
+  .long 0x710005ce // subs w14, w14, #1
+  b.ne .Lsixteenkp
+.Lnextkp:
+  add x9, x6, #4
+  add x10, x8, #4
+  .long 0x710005ad // subs w13, w13, #1
+  b.ne .Lhalfkp
+  add x12, x0, #1600
+  .long 0xad404590 // ldp q16, q17, [x12]
+  cbnz x5, .Lnominkp
+  .long 0xad414d92 // ldp q18, q19, [x12, #32]
+  add x12, x0, #1536
+  .long 0x4c402580 // ld1 {v0.8h-v3.8h}, [x12]
+  add x12, x1, #260
+  .long 0x4c40a598 // ld1 {v24.8h-v25.8h}, [x12]
+  .long 0x4e79bf04 // addp v4.8h, v24.8h, v25.8h
+  add x12, x6, #260
+  .long 0x4c40a598 // ld1 {v24.8h-v25.8h}, [x12]
+  .long 0x4e79bf05 // addp v5.8h, v24.8h, v25.8h
+  add x12, x7, #260
+  .long 0x4c40a598 // ld1 {v24.8h-v25.8h}, [x12]
+  .long 0x4e79bf06 // addp v6.8h, v24.8h, v25.8h
+  add x12, x8, #260
+  .long 0x4c40a598 // ld1 {v24.8h-v25.8h}, [x12]
+  .long 0x4e79bf07 // addp v7.8h, v24.8h, v25.8h
+  .long 0x0f44a01a // smull v26.4s, v0.4h, v4.h[0]
+  .long 0x0f45a01b // smull v27.4s, v0.4h, v5.h[0]
+  .long 0x0f46a01c // smull v28.4s, v0.4h, v6.h[0]
+  .long 0x0f47a01d // smull v29.4s, v0.4h, v7.h[0]
+  .long 0x4f54201a // smlal2 v26.4s, v0.8h, v4.h[1]
+  .long 0x4f55201b // smlal2 v27.4s, v0.8h, v5.h[1]
+  .long 0x4f56201c // smlal2 v28.4s, v0.8h, v6.h[1]
+  .long 0x4f57201d // smlal2 v29.4s, v0.8h, v7.h[1]
+  .long 0x0f64203a // smlal v26.4s, v1.4h, v4.h[2]
+  .long 0x0f65203b // smlal v27.4s, v1.4h, v5.h[2]
+  .long 0x0f66203c // smlal v28.4s, v1.4h, v6.h[2]
+  .long 0x0f67203d // smlal v29.4s, v1.4h, v7.h[2]
+  .long 0x4f74203a // smlal2 v26.4s, v1.8h, v4.h[3]
+  .long 0x4f75203b // smlal2 v27.4s, v1.8h, v5.h[3]
+  .long 0x4f76203c // smlal2 v28.4s, v1.8h, v6.h[3]
+  .long 0x4f77203d // smlal2 v29.4s, v1.8h, v7.h[3]
+  .long 0x0f44285a // smlal v26.4s, v2.4h, v4.h[4]
+  .long 0x0f45285b // smlal v27.4s, v2.4h, v5.h[4]
+  .long 0x0f46285c // smlal v28.4s, v2.4h, v6.h[4]
+  .long 0x0f47285d // smlal v29.4s, v2.4h, v7.h[4]
+  .long 0x4f54285a // smlal2 v26.4s, v2.8h, v4.h[5]
+  .long 0x4f55285b // smlal2 v27.4s, v2.8h, v5.h[5]
+  .long 0x4f56285c // smlal2 v28.4s, v2.8h, v6.h[5]
+  .long 0x4f57285d // smlal2 v29.4s, v2.8h, v7.h[5]
+  .long 0x0f64287a // smlal v26.4s, v3.4h, v4.h[6]
+  .long 0x0f65287b // smlal v27.4s, v3.4h, v5.h[6]
+  .long 0x0f66287c // smlal v28.4s, v3.4h, v6.h[6]
+  .long 0x0f67287d // smlal v29.4s, v3.4h, v7.h[6]
+  .long 0x4f74287a // smlal2 v26.4s, v3.8h, v4.h[7]
+  .long 0x4f75287b // smlal2 v27.4s, v3.8h, v5.h[7]
+  .long 0x4f76287c // smlal2 v28.4s, v3.8h, v6.h[7]
+  .long 0x4f77287d // smlal2 v29.4s, v3.8h, v7.h[7]
+.Lnominkp:
+  .long 0x4e961a80 // uzp1 v0.4s, v20.4s, v22.4s
+  .long 0x4e965a81 // uzp2 v1.4s, v20.4s, v22.4s
+  .long 0x4e971aa2 // uzp1 v2.4s, v21.4s, v23.4s
+  .long 0x4e975aa3 // uzp2 v3.4s, v21.4s, v23.4s
+  mov x12, x3
+  cbnz x5, .Ltailkp
+  .long 0xbd400038 // ldr s24, [x1]
+  .long 0x1e22c318 // fcvt d24, s24
+  .long 0xad407d9e // ldp q30, q31, [x12]
+  .long 0x0f20a406 // sxtl v6.2d, v0.2s
+  .long 0x4f20a407 // sxtl2 v7.2d, v0.4s
+  .long 0x4fd89204 // fmul v4.2d, v16.2d, v24.d[0]
+  .long 0x4fd89225 // fmul v5.2d, v17.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4e66d7de // fadd v30.2d, v30.2d, v6.2d
+  .long 0x4e67d7ff // fadd v31.2d, v31.2d, v7.2d
+  .long 0x0f20a746 // sxtl v6.2d, v26.2s
+  .long 0x4f20a747 // sxtl2 v7.2d, v26.4s
+  .long 0x4fd89244 // fmul v4.2d, v18.2d, v24.d[0]
+  .long 0x4fd89265 // fmul v5.2d, v19.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4ee6d7de // fsub v30.2d, v30.2d, v6.2d
+  .long 0x4ee7d7ff // fsub v31.2d, v31.2d, v7.2d
+  .long 0xac817d9e // stp q30, q31, [x12], #32
+  .long 0xbd4000d8 // ldr s24, [x6]
+  .long 0x1e22c318 // fcvt d24, s24
+  .long 0xad407d9e // ldp q30, q31, [x12]
+  .long 0x0f20a426 // sxtl v6.2d, v1.2s
+  .long 0x4f20a427 // sxtl2 v7.2d, v1.4s
+  .long 0x4fd89204 // fmul v4.2d, v16.2d, v24.d[0]
+  .long 0x4fd89225 // fmul v5.2d, v17.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4e66d7de // fadd v30.2d, v30.2d, v6.2d
+  .long 0x4e67d7ff // fadd v31.2d, v31.2d, v7.2d
+  .long 0x0f20a766 // sxtl v6.2d, v27.2s
+  .long 0x4f20a767 // sxtl2 v7.2d, v27.4s
+  .long 0x4fd89244 // fmul v4.2d, v18.2d, v24.d[0]
+  .long 0x4fd89265 // fmul v5.2d, v19.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4ee6d7de // fsub v30.2d, v30.2d, v6.2d
+  .long 0x4ee7d7ff // fsub v31.2d, v31.2d, v7.2d
+  .long 0xac817d9e // stp q30, q31, [x12], #32
+  .long 0xbd4000f8 // ldr s24, [x7]
+  .long 0x1e22c318 // fcvt d24, s24
+  .long 0xad407d9e // ldp q30, q31, [x12]
+  .long 0x0f20a446 // sxtl v6.2d, v2.2s
+  .long 0x4f20a447 // sxtl2 v7.2d, v2.4s
+  .long 0x4fd89204 // fmul v4.2d, v16.2d, v24.d[0]
+  .long 0x4fd89225 // fmul v5.2d, v17.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4e66d7de // fadd v30.2d, v30.2d, v6.2d
+  .long 0x4e67d7ff // fadd v31.2d, v31.2d, v7.2d
+  .long 0x0f20a786 // sxtl v6.2d, v28.2s
+  .long 0x4f20a787 // sxtl2 v7.2d, v28.4s
+  .long 0x4fd89244 // fmul v4.2d, v18.2d, v24.d[0]
+  .long 0x4fd89265 // fmul v5.2d, v19.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4ee6d7de // fsub v30.2d, v30.2d, v6.2d
+  .long 0x4ee7d7ff // fsub v31.2d, v31.2d, v7.2d
+  .long 0xac817d9e // stp q30, q31, [x12], #32
+  .long 0xbd400118 // ldr s24, [x8]
+  .long 0x1e22c318 // fcvt d24, s24
+  .long 0xad407d9e // ldp q30, q31, [x12]
+  .long 0x0f20a466 // sxtl v6.2d, v3.2s
+  .long 0x4f20a467 // sxtl2 v7.2d, v3.4s
+  .long 0x4fd89204 // fmul v4.2d, v16.2d, v24.d[0]
+  .long 0x4fd89225 // fmul v5.2d, v17.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4e66d7de // fadd v30.2d, v30.2d, v6.2d
+  .long 0x4e67d7ff // fadd v31.2d, v31.2d, v7.2d
+  .long 0x0f20a7a6 // sxtl v6.2d, v29.2s
+  .long 0x4f20a7a7 // sxtl2 v7.2d, v29.4s
+  .long 0x4fd89244 // fmul v4.2d, v18.2d, v24.d[0]
+  .long 0x4fd89265 // fmul v5.2d, v19.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4ee6d7de // fsub v30.2d, v30.2d, v6.2d
+  .long 0x4ee7d7ff // fsub v31.2d, v31.2d, v7.2d
+  .long 0xac817d9e // stp q30, q31, [x12], #32
+  b .Ldonekp
+.Ltailkp:
+  .long 0xbd400038 // ldr s24, [x1]
+  .long 0x1e22c318 // fcvt d24, s24
+  .long 0xad407d9e // ldp q30, q31, [x12]
+  .long 0x0f20a406 // sxtl v6.2d, v0.2s
+  .long 0x4f20a407 // sxtl2 v7.2d, v0.4s
+  .long 0x4fd89204 // fmul v4.2d, v16.2d, v24.d[0]
+  .long 0x4fd89225 // fmul v5.2d, v17.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4e66d7de // fadd v30.2d, v30.2d, v6.2d
+  .long 0x4e67d7ff // fadd v31.2d, v31.2d, v7.2d
+  .long 0xac817d9e // stp q30, q31, [x12], #32
+  .long 0xbd4000d8 // ldr s24, [x6]
+  .long 0x1e22c318 // fcvt d24, s24
+  .long 0xad407d9e // ldp q30, q31, [x12]
+  .long 0x0f20a426 // sxtl v6.2d, v1.2s
+  .long 0x4f20a427 // sxtl2 v7.2d, v1.4s
+  .long 0x4fd89204 // fmul v4.2d, v16.2d, v24.d[0]
+  .long 0x4fd89225 // fmul v5.2d, v17.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4e66d7de // fadd v30.2d, v30.2d, v6.2d
+  .long 0x4e67d7ff // fadd v31.2d, v31.2d, v7.2d
+  .long 0xac817d9e // stp q30, q31, [x12], #32
+  .long 0xbd4000f8 // ldr s24, [x7]
+  .long 0x1e22c318 // fcvt d24, s24
+  .long 0xad407d9e // ldp q30, q31, [x12]
+  .long 0x0f20a446 // sxtl v6.2d, v2.2s
+  .long 0x4f20a447 // sxtl2 v7.2d, v2.4s
+  .long 0x4fd89204 // fmul v4.2d, v16.2d, v24.d[0]
+  .long 0x4fd89225 // fmul v5.2d, v17.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4e66d7de // fadd v30.2d, v30.2d, v6.2d
+  .long 0x4e67d7ff // fadd v31.2d, v31.2d, v7.2d
+  .long 0xac817d9e // stp q30, q31, [x12], #32
+  .long 0xbd400118 // ldr s24, [x8]
+  .long 0x1e22c318 // fcvt d24, s24
+  .long 0xad407d9e // ldp q30, q31, [x12]
+  .long 0x0f20a466 // sxtl v6.2d, v3.2s
+  .long 0x4f20a467 // sxtl2 v7.2d, v3.4s
+  .long 0x4fd89204 // fmul v4.2d, v16.2d, v24.d[0]
+  .long 0x4fd89225 // fmul v5.2d, v17.2d, v24.d[0]
+  .long 0x4e61d8c6 // scvtf v6.2d, v6.2d
+  .long 0x4e61d8e7 // scvtf v7.2d, v7.2d
+  .long 0x6e66dc86 // fmul v6.2d, v4.2d, v6.2d
+  .long 0x6e67dca7 // fmul v7.2d, v5.2d, v7.2d
+  .long 0x4e66d7de // fadd v30.2d, v30.2d, v6.2d
+  .long 0x4e67d7ff // fadd v31.2d, v31.2d, v7.2d
+  .long 0xac817d9e // stp q30, q31, [x12], #32
+.Ldonekp:
+  add x0, x0, #1664
+  add x1, x1, #292
+  add x6, x6, #292
+  add x7, x7, #292
+  add x8, x8, #292
+  subs x2, x2, #1
+  b.ne .Lblockkp
+.Lendkp:
+end;
+
+/// quantize aBlocks blocks of 256 singles at x into Q8_K blocks at y, exactly
+// as InferQuantizeRowQ8_KPascal; returns 0, or 1 + the index of the first block
+// holding a NaN or an infinity (nothing is written for it or after it)
+// - the magnitudes are compared as integers: the order of finite singles, and
+// NaN and infinity above all of them
+// - plain NEON, v0..v7, v16..v21, v30, v31; the opcodes from clang (aarch64),
+//   the disassembly beside each
+function Q8KQuantizeRowNeon(x: PSingle; aBlocks: PtrInt;
+  y: PInferBlockQ8_K): PtrInt; assembler; nostackframe;
+asm
+  // x0 = x, x1 = aBlocks, x2 = y; x11 = aBlocks for the status
+  mov x11, x1
+  cbz x1, .Lokqk
+  .long 0x52aff009 // movz w9, #0x7f80, lsl #16
+  .long 0x5280002d // mov w13, #0x0001
+  .long 0x72a05fcd // movk w13, #0x02fe, lsl #16
+  .long 0x52b85fca // movz w10, #0xc2fe, lsl #16
+  .long 0x1e27015e // fmov s30, w10
+  .long 0x1e2e101f // fmov s31, #1.0
+.Lblockqk:
+  .long 0x4f000410 // movi v16.4s, #0
+  .long 0x4f000411 // movi v17.4s, #0
+  .long 0x4f000412 // movi v18.4s, #0
+  .long 0x4f000413 // movi v19.4s, #0
+  mov x3, x0
+  .long 0x52800104 // mov w4, #8
+.Lmaxqk:
+  .long 0x4cdf2860 // ld1 {v0.4s-v3.4s}, [x3], #64
+  .long 0x4cdf2864 // ld1 {v4.4s-v7.4s}, [x3], #64
+  .long 0x4ea0f800 // fabs v0.4s, v0.4s
+  .long 0x4ea0f821 // fabs v1.4s, v1.4s
+  .long 0x4ea0f842 // fabs v2.4s, v2.4s
+  .long 0x4ea0f863 // fabs v3.4s, v3.4s
+  .long 0x4ea0f884 // fabs v4.4s, v4.4s
+  .long 0x4ea0f8a5 // fabs v5.4s, v5.4s
+  .long 0x4ea0f8c6 // fabs v6.4s, v6.4s
+  .long 0x4ea0f8e7 // fabs v7.4s, v7.4s
+  .long 0x6ea06610 // umax v16.4s, v16.4s, v0.4s
+  .long 0x6ea16631 // umax v17.4s, v17.4s, v1.4s
+  .long 0x6ea26652 // umax v18.4s, v18.4s, v2.4s
+  .long 0x6ea36673 // umax v19.4s, v19.4s, v3.4s
+  .long 0x6ea46610 // umax v16.4s, v16.4s, v4.4s
+  .long 0x6ea56631 // umax v17.4s, v17.4s, v5.4s
+  .long 0x6ea66652 // umax v18.4s, v18.4s, v6.4s
+  .long 0x6ea76673 // umax v19.4s, v19.4s, v7.4s
+  .long 0x71000484 // subs w4, w4, #1
+  b.ne .Lmaxqk
+  .long 0x6eb16610 // umax v16.4s, v16.4s, v17.4s
+  .long 0x6eb36652 // umax v18.4s, v18.4s, v19.4s
+  .long 0x6eb26610 // umax v16.4s, v16.4s, v18.4s
+  .long 0x6eb0aa10 // umaxv s16, v16.4s
+  .long 0x1e260205 // fmov w5, s16
+  .long 0x6b0900bf // cmp w5, w9
+  b.hs .Lbadqk
+  .long 0x6b0d00bf // cmp w5, w13
+  b.lo .Lzeroqk
+  mov x3, x0
+.Lfindqk:
+  .long 0xb8404466 // ldr w6, [x3], #4
+  .long 0x120078c7 // and w7, w6, #0x7fffffff
+  .long 0x6b0500ff // cmp w7, w5
+  b.ne .Lfindqk
+  .long 0x1e2700d4 // fmov s20, w6
+  .long 0x1e341bd4 // fdiv s20, s30, s20
+  .long 0x1e341bf5 // fdiv s21, s31, s20
+  .long 0xbd000055 // str s21, [x2]
+  add x3, x2, #4
+  add x7, x2, #260
+  .long 0x52800104 // mov w4, #8
+.Lconvqk:
+  .long 0x4cdf2800 // ld1 {v0.4s-v3.4s}, [x0], #64
+  .long 0x4cdf2804 // ld1 {v4.4s-v7.4s}, [x0], #64
+  .long 0x4f949000 // fmul v0.4s, v0.4s, v20.s[0]
+  .long 0x4f949021 // fmul v1.4s, v1.4s, v20.s[0]
+  .long 0x4f949042 // fmul v2.4s, v2.4s, v20.s[0]
+  .long 0x4f949063 // fmul v3.4s, v3.4s, v20.s[0]
+  .long 0x4f949084 // fmul v4.4s, v4.4s, v20.s[0]
+  .long 0x4f9490a5 // fmul v5.4s, v5.4s, v20.s[0]
+  .long 0x4f9490c6 // fmul v6.4s, v6.4s, v20.s[0]
+  .long 0x4f9490e7 // fmul v7.4s, v7.4s, v20.s[0]
+  .long 0x4e21a800 // fcvtns v0.4s, v0.4s
+  .long 0x4e21a821 // fcvtns v1.4s, v1.4s
+  .long 0x4e21a842 // fcvtns v2.4s, v2.4s
+  .long 0x4e21a863 // fcvtns v3.4s, v3.4s
+  .long 0x4e21a884 // fcvtns v4.4s, v4.4s
+  .long 0x4e21a8a5 // fcvtns v5.4s, v5.4s
+  .long 0x4e21a8c6 // fcvtns v6.4s, v6.4s
+  .long 0x4e21a8e7 // fcvtns v7.4s, v7.4s
+  .long 0x0e614800 // sqxtn v0.4h, v0.4s
+  .long 0x4e614820 // sqxtn2 v0.8h, v1.4s
+  .long 0x0e614842 // sqxtn v2.4h, v2.4s
+  .long 0x4e614862 // sqxtn2 v2.8h, v3.4s
+  .long 0x0e614884 // sqxtn v4.4h, v4.4s
+  .long 0x4e6148a4 // sqxtn2 v4.8h, v5.4s
+  .long 0x0e6148c6 // sqxtn v6.4h, v6.4s
+  .long 0x4e6148e6 // sqxtn2 v6.8h, v7.4s
+  .long 0x4e71b810 // addv h16, v0.8h
+  .long 0x4e71b851 // addv h17, v2.8h
+  .long 0x4e71b892 // addv h18, v4.8h
+  .long 0x4e71b8d3 // addv h19, v6.8h
+  .long 0x0e214800 // sqxtn v0.8b, v0.8h
+  .long 0x4e214840 // sqxtn2 v0.16b, v2.8h
+  .long 0x0e214884 // sqxtn v4.8b, v4.8h
+  .long 0x4e2148c4 // sqxtn2 v4.16b, v6.8h
+  .long 0x0e718610 // add v16.4h, v16.4h, v17.4h
+  .long 0x0e738652 // add v18.4h, v18.4h, v19.4h
+  .long 0x7c0024f0 // str h16, [x7], #2
+  .long 0x7c0024f2 // str h18, [x7], #2
+  .long 0x3c810460 // str q0, [x3], #16
+  .long 0x3c810464 // str q4, [x3], #16
+  .long 0x71000484 // subs w4, w4, #1
+  b.ne .Lconvqk
+.Lnextqk:
+  add x2, x2, #292
+  subs x1, x1, #1
+  b.ne .Lblockqk
+.Lokqk:
+  mov x0, #0
+  b .Lretqk
+.Lzeroqk:
+  .long 0x4f000400 // movi v0.4s, #0
+  .long 0x4f000401 // movi v1.4s, #0
+  mov x3, x2
+  .long 0x52800124 // mov w4, #9
+.Lclearqk:
+  .long 0x4c9fa860 // st1 {v0.4s-v1.4s}, [x3], #32
+  .long 0x71000484 // subs w4, w4, #1
+  b.ne .Lclearqk
+  .long 0xbd000060 // str s0, [x3]
+  add x0, x0, #1024
+  b .Lnextqk
+.Lbadqk:
+  sub x0, x11, x1
+  add x0, x0, #1
+.Lretqk:
 end;
 
 /// Q4_K x Q8_K, fused: per block the sub-block sums (SDOT; nibbles 0..15,
@@ -3041,6 +4211,682 @@ begin
   result := args.A[3];
 end;
 
+/// Q4KUnpackAvx2 body: A = w, aBlocks, y - the integer parts only; ymm0..ymm4
+procedure Q4KUnpackAvx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     rcx, qword ptr [r11 + 8]
+        mov     r9, qword ptr [r11 + 16]
+        mov     eax, 0F0F0F0FH
+        vmovd   xmm4, eax
+        vpbroadcastd ymm4, xmm4          // the low nibble mask
+        test    rcx, rcx
+        jz      @done
+@block: mov     eax, dword ptr [r8 + 4]
+        mov     edx, eax
+        and     eax, 3F3F3F3FH
+        vmovd   xmm0, eax                // scales 0..3
+        shr     edx, 6
+        and     edx, 03030303H
+        shl     edx, 4
+        mov     eax, dword ptr [r8 + 12]
+        and     eax, 0F0F0F0FH
+        or      eax, edx
+        vpinsrd xmm0, xmm0, eax, 1       // scales 4..7
+        mov     eax, dword ptr [r8 + 8]
+        mov     edx, eax
+        and     eax, 3F3F3F3FH
+        vmovd   xmm1, eax                // mins 0..3
+        shr     edx, 6
+        and     edx, 03030303H
+        shl     edx, 4
+        mov     eax, dword ptr [r8 + 12]
+        shr     eax, 4
+        and     eax, 0F0F0F0FH
+        or      eax, edx
+        vpinsrd xmm1, xmm1, eax, 1       // mins 4..7
+        vpmovzxbw xmm1, xmm1
+        vpunpcklwd xmm2, xmm1, xmm1
+        vpunpckhwd xmm1, xmm1, xmm1
+        vmovdqu oword ptr [r9 + 512], xmm2      // m0 m0 m1 m1 ..
+        vmovdqu oword ptr [r9 + 528], xmm1
+        vpmovzxbw xmm0, xmm0
+        vpunpcklwd xmm2, xmm0, xmm0
+        vpunpckhwd xmm3, xmm0, xmm0
+        vpshufd xmm0, xmm2, 0
+        vmovdqu oword ptr [r9 + 256], xmm0
+        vmovdqu oword ptr [r9 + 272], xmm0
+        vpshufd xmm0, xmm2, 55H
+        vmovdqu oword ptr [r9 + 288], xmm0
+        vmovdqu oword ptr [r9 + 304], xmm0
+        vpshufd xmm0, xmm2, 0AAH
+        vmovdqu oword ptr [r9 + 320], xmm0
+        vmovdqu oword ptr [r9 + 336], xmm0
+        vpshufd xmm0, xmm2, 0FFH
+        vmovdqu oword ptr [r9 + 352], xmm0
+        vmovdqu oword ptr [r9 + 368], xmm0
+        vpshufd xmm0, xmm3, 0
+        vmovdqu oword ptr [r9 + 384], xmm0
+        vmovdqu oword ptr [r9 + 400], xmm0
+        vpshufd xmm0, xmm3, 55H
+        vmovdqu oword ptr [r9 + 416], xmm0
+        vmovdqu oword ptr [r9 + 432], xmm0
+        vpshufd xmm0, xmm3, 0AAH
+        vmovdqu oword ptr [r9 + 448], xmm0
+        vmovdqu oword ptr [r9 + 464], xmm0
+        vpshufd xmm0, xmm3, 0FFH
+        vmovdqu oword ptr [r9 + 480], xmm0
+        vmovdqu oword ptr [r9 + 496], xmm0
+        vmovdqu ymm0, yword ptr [r8 + 16]
+        vpand   ymm1, ymm0, ymm4
+        vpsrlw  ymm0, ymm0, 4
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu yword ptr [r9 + 0], ymm1
+        vmovdqu yword ptr [r9 + 32], ymm0
+        vmovdqu ymm0, yword ptr [r8 + 48]
+        vpand   ymm1, ymm0, ymm4
+        vpsrlw  ymm0, ymm0, 4
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu yword ptr [r9 + 64], ymm1
+        vmovdqu yword ptr [r9 + 96], ymm0
+        vmovdqu ymm0, yword ptr [r8 + 80]
+        vpand   ymm1, ymm0, ymm4
+        vpsrlw  ymm0, ymm0, 4
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu yword ptr [r9 + 128], ymm1
+        vmovdqu yword ptr [r9 + 160], ymm0
+        vmovdqu ymm0, yword ptr [r8 + 112]
+        vpand   ymm1, ymm0, ymm4
+        vpsrlw  ymm0, ymm0, 4
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu yword ptr [r9 + 192], ymm1
+        vmovdqu yword ptr [r9 + 224], ymm0
+        add     r8, 144
+        add     r9, 576
+        sub     rcx, 1
+        jnz     @block
+@done:  vzeroupper
+end;
+
+/// Q6KUnpackAvx2 body: A = w, aBlocks, y - the integer parts only; ymm0..ymm4
+procedure Q6KUnpackAvx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     rcx, qword ptr [r11 + 8]
+        mov     r9, qword ptr [r11 + 16]
+        mov     eax, 03030303H
+        vmovd   xmm3, eax
+        vpbroadcastd ymm3, xmm3          // the 2-bit mask
+        mov     eax, 0F0F0F0FH
+        vmovd   xmm4, eax
+        vpbroadcastd ymm4, xmm4          // the low nibble mask
+        test    rcx, rcx
+        jz      @done
+@block:
+        vmovd   xmm0, dword ptr [r8 + 192]
+        vpinsrd xmm0, xmm0, dword ptr [r8 + 196], 1
+        vpmovsxbw xmm0, xmm0
+        vpsllw  xmm1, xmm0, 5
+        vmovdqu oword ptr [r9 + 512], xmm1    // 32 * scale
+        vpunpcklwd xmm1, xmm0, xmm0
+        vpunpckhwd xmm2, xmm0, xmm0
+        vpshufd xmm0, xmm1, 0
+        vmovdqu oword ptr [r9 + 256], xmm0
+        vpshufd xmm0, xmm1, 55H
+        vmovdqu oword ptr [r9 + 272], xmm0
+        vpshufd xmm0, xmm1, 0AAH
+        vmovdqu oword ptr [r9 + 288], xmm0
+        vpshufd xmm0, xmm1, 0FFH
+        vmovdqu oword ptr [r9 + 304], xmm0
+        vpshufd xmm0, xmm2, 0
+        vmovdqu oword ptr [r9 + 320], xmm0
+        vpshufd xmm0, xmm2, 55H
+        vmovdqu oword ptr [r9 + 336], xmm0
+        vpshufd xmm0, xmm2, 0AAH
+        vmovdqu oword ptr [r9 + 352], xmm0
+        vpshufd xmm0, xmm2, 0FFH
+        vmovdqu oword ptr [r9 + 368], xmm0
+        vmovd   xmm0, dword ptr [r8 + 200]
+        vpinsrd xmm0, xmm0, dword ptr [r8 + 204], 1
+        vpmovsxbw xmm0, xmm0
+        vpsllw  xmm1, xmm0, 5
+        vmovdqu oword ptr [r9 + 528], xmm1    // 32 * scale
+        vpunpcklwd xmm1, xmm0, xmm0
+        vpunpckhwd xmm2, xmm0, xmm0
+        vpshufd xmm0, xmm1, 0
+        vmovdqu oword ptr [r9 + 384], xmm0
+        vpshufd xmm0, xmm1, 55H
+        vmovdqu oword ptr [r9 + 400], xmm0
+        vpshufd xmm0, xmm1, 0AAH
+        vmovdqu oword ptr [r9 + 416], xmm0
+        vpshufd xmm0, xmm1, 0FFH
+        vmovdqu oword ptr [r9 + 432], xmm0
+        vpshufd xmm0, xmm2, 0
+        vmovdqu oword ptr [r9 + 448], xmm0
+        vpshufd xmm0, xmm2, 55H
+        vmovdqu oword ptr [r9 + 464], xmm0
+        vpshufd xmm0, xmm2, 0AAH
+        vmovdqu oword ptr [r9 + 480], xmm0
+        vpshufd xmm0, xmm2, 0FFH
+        vmovdqu oword ptr [r9 + 496], xmm0
+        // positions 0..31
+        vmovdqu ymm0, yword ptr [r8 + 0]
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu ymm1, yword ptr [r8 + 128]
+        vpand   ymm1, ymm1, ymm3
+        vpsllw  ymm1, ymm1, 4
+        vpor    ymm0, ymm0, ymm1
+        vmovdqu yword ptr [r9 + 0], ymm0
+        // positions 32..63
+        vmovdqu ymm0, yword ptr [r8 + 32]
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu ymm1, yword ptr [r8 + 128]
+        vpsrlw  ymm1, ymm1, 2
+        vpand   ymm1, ymm1, ymm3
+        vpsllw  ymm1, ymm1, 4
+        vpor    ymm0, ymm0, ymm1
+        vmovdqu yword ptr [r9 + 32], ymm0
+        // positions 64..95
+        vmovdqu ymm0, yword ptr [r8 + 0]
+        vpsrlw  ymm0, ymm0, 4
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu ymm1, yword ptr [r8 + 128]
+        vpsrlw  ymm1, ymm1, 4
+        vpand   ymm1, ymm1, ymm3
+        vpsllw  ymm1, ymm1, 4
+        vpor    ymm0, ymm0, ymm1
+        vmovdqu yword ptr [r9 + 64], ymm0
+        // positions 96..127
+        vmovdqu ymm0, yword ptr [r8 + 32]
+        vpsrlw  ymm0, ymm0, 4
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu ymm1, yword ptr [r8 + 128]
+        vpsrlw  ymm1, ymm1, 6
+        vpand   ymm1, ymm1, ymm3
+        vpsllw  ymm1, ymm1, 4
+        vpor    ymm0, ymm0, ymm1
+        vmovdqu yword ptr [r9 + 96], ymm0
+        // positions 128..159
+        vmovdqu ymm0, yword ptr [r8 + 64]
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu ymm1, yword ptr [r8 + 160]
+        vpand   ymm1, ymm1, ymm3
+        vpsllw  ymm1, ymm1, 4
+        vpor    ymm0, ymm0, ymm1
+        vmovdqu yword ptr [r9 + 128], ymm0
+        // positions 160..191
+        vmovdqu ymm0, yword ptr [r8 + 96]
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu ymm1, yword ptr [r8 + 160]
+        vpsrlw  ymm1, ymm1, 2
+        vpand   ymm1, ymm1, ymm3
+        vpsllw  ymm1, ymm1, 4
+        vpor    ymm0, ymm0, ymm1
+        vmovdqu yword ptr [r9 + 160], ymm0
+        // positions 192..223
+        vmovdqu ymm0, yword ptr [r8 + 64]
+        vpsrlw  ymm0, ymm0, 4
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu ymm1, yword ptr [r8 + 160]
+        vpsrlw  ymm1, ymm1, 4
+        vpand   ymm1, ymm1, ymm3
+        vpsllw  ymm1, ymm1, 4
+        vpor    ymm0, ymm0, ymm1
+        vmovdqu yword ptr [r9 + 192], ymm0
+        // positions 224..255
+        vmovdqu ymm0, yword ptr [r8 + 96]
+        vpsrlw  ymm0, ymm0, 4
+        vpand   ymm0, ymm0, ymm4
+        vmovdqu ymm1, yword ptr [r8 + 160]
+        vpsrlw  ymm1, ymm1, 6
+        vpand   ymm1, ymm1, ymm3
+        vpsllw  ymm1, ymm1, 4
+        vpor    ymm0, ymm0, ymm1
+        vmovdqu yword ptr [r9 + 224], ymm0
+        add     r8, 210
+        add     r9, 576
+        sub     rcx, 1
+        jnz     @block
+@done:  vzeroupper
+end;
+
+procedure KUnpackAvx2(w: pointer; aType: TInferDType; aBlocks: PtrInt;
+  y: PInferBlockKUnpacked);
+var
+  args: TInferAvx2Args;
+  b: PtrInt;
+begin
+  args.A[0] := PtrInt(w);
+  args.A[1] := aBlocks;
+  args.A[2] := PtrInt(y);
+  if aType = idtQ4_K then
+    Q4KUnpackAvx2Asm(args)
+  else
+    Q6KUnpackAvx2Asm(args);
+  for b := 0 to aBlocks - 1 do
+  begin
+    if aType = idtQ4_K then
+    begin
+      y^.d := INFER_HALF[PInferBlockQ4_K(w)^.d];
+      y^.dmin := INFER_HALF[PInferBlockQ4_K(w)^.dmin];
+      y^.fold[0] := 0;
+      y^.fold[1] := 0;
+      inc(PInferBlockQ4_K(w));
+    end
+    else
+    begin
+      y^.d := INFER_HALF[PInferBlockQ6_K(w)^.d];
+      y^.dmin := 0;
+      y^.fold[0] := -1;
+      y^.fold[1] := -1;
+      inc(PInferBlockQ6_K(w));
+    end;
+    inc(y);
+  end;
+end;
+
+/// KDotX4Avx2 body: A = w, x, aBlocks, aAcc, aXStride
+// - one unpacked weight row against the four activation rows x + i * aXStride:
+// the exact int32 sums of every block, then the arithmetic of the reference on
+// the four rows at once, in doubles and without FMA - the bits of four single
+// rows; ymm0..ymm7
+procedure KDotX4Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        // r8 = w, r9 rdx r10 rax = the four rows, rcx = aBlocks
+        mov     r8, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     rax, qword ptr [r11 + 32]
+        lea     rdx, [r9 + rax]
+        lea     r10, [r9 + rax * 2]
+        add     rax, r10
+        mov     rcx, qword ptr [r11 + 24]
+        vmovupd ymm7, yword ptr [rcx]
+        mov     rcx, qword ptr [r11 + 16]
+        test    rcx, rcx
+        jz      @done
+@block: vpxor   ymm0, ymm0, ymm0
+        vpxor   ymm1, ymm1, ymm1
+        vpxor   ymm2, ymm2, ymm2
+        vpxor   ymm3, ymm3, ymm3
+        // positions 0..31
+        vmovdqu ymm4, yword ptr [r8 + 0]
+        vmovdqu ymm5, yword ptr [r8 + 256]
+        vpmaddubsw ymm6, ymm4, yword ptr [r9 + 4]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm0, ymm0, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rdx + 4]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm1, ymm1, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [r10 + 4]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm2, ymm2, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rax + 4]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm3, ymm3, ymm6
+        // positions 32..63
+        vmovdqu ymm4, yword ptr [r8 + 32]
+        vmovdqu ymm5, yword ptr [r8 + 288]
+        vpmaddubsw ymm6, ymm4, yword ptr [r9 + 36]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm0, ymm0, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rdx + 36]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm1, ymm1, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [r10 + 36]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm2, ymm2, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rax + 36]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm3, ymm3, ymm6
+        // positions 64..95
+        vmovdqu ymm4, yword ptr [r8 + 64]
+        vmovdqu ymm5, yword ptr [r8 + 320]
+        vpmaddubsw ymm6, ymm4, yword ptr [r9 + 68]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm0, ymm0, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rdx + 68]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm1, ymm1, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [r10 + 68]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm2, ymm2, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rax + 68]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm3, ymm3, ymm6
+        // positions 96..127
+        vmovdqu ymm4, yword ptr [r8 + 96]
+        vmovdqu ymm5, yword ptr [r8 + 352]
+        vpmaddubsw ymm6, ymm4, yword ptr [r9 + 100]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm0, ymm0, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rdx + 100]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm1, ymm1, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [r10 + 100]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm2, ymm2, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rax + 100]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm3, ymm3, ymm6
+        // positions 128..159
+        vmovdqu ymm4, yword ptr [r8 + 128]
+        vmovdqu ymm5, yword ptr [r8 + 384]
+        vpmaddubsw ymm6, ymm4, yword ptr [r9 + 132]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm0, ymm0, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rdx + 132]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm1, ymm1, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [r10 + 132]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm2, ymm2, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rax + 132]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm3, ymm3, ymm6
+        // positions 160..191
+        vmovdqu ymm4, yword ptr [r8 + 160]
+        vmovdqu ymm5, yword ptr [r8 + 416]
+        vpmaddubsw ymm6, ymm4, yword ptr [r9 + 164]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm0, ymm0, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rdx + 164]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm1, ymm1, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [r10 + 164]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm2, ymm2, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rax + 164]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm3, ymm3, ymm6
+        // positions 192..223
+        vmovdqu ymm4, yword ptr [r8 + 192]
+        vmovdqu ymm5, yword ptr [r8 + 448]
+        vpmaddubsw ymm6, ymm4, yword ptr [r9 + 196]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm0, ymm0, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rdx + 196]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm1, ymm1, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [r10 + 196]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm2, ymm2, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rax + 196]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm3, ymm3, ymm6
+        // positions 224..255
+        vmovdqu ymm4, yword ptr [r8 + 224]
+        vmovdqu ymm5, yword ptr [r8 + 480]
+        vpmaddubsw ymm6, ymm4, yword ptr [r9 + 228]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm0, ymm0, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rdx + 228]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm1, ymm1, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [r10 + 228]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm2, ymm2, ymm6
+        vpmaddubsw ymm6, ymm4, yword ptr [rax + 228]
+        vpmaddwd ymm6, ymm6, ymm5
+        vpaddd  ymm3, ymm3, ymm6
+        // the eight lanes of the four rows into [row 0, row 1, row 2, row 3]
+        vphaddd ymm0, ymm0, ymm1
+        vphaddd ymm2, ymm2, ymm3
+        vphaddd ymm0, ymm0, ymm2
+        vextracti128 xmm1, ymm0, 1
+        vpaddd  xmm0, xmm0, xmm1
+        // the same for the minimums times the activation group sums
+        vmovdqu ymm5, yword ptr [r8 + 512]
+        vpmaddwd ymm1, ymm5, yword ptr [r9 + 260]
+        vpmaddwd ymm2, ymm5, yword ptr [rdx + 260]
+        vpmaddwd ymm3, ymm5, yword ptr [r10 + 260]
+        vpmaddwd ymm4, ymm5, yword ptr [rax + 260]
+        vphaddd ymm1, ymm1, ymm2
+        vphaddd ymm3, ymm3, ymm4
+        vphaddd ymm1, ymm1, ymm3
+        vextracti128 xmm2, ymm1, 1
+        vpaddd  xmm1, xmm1, xmm2
+        vpand   xmm2, xmm1, oword ptr [r8 + 560]
+        vpsubd  xmm0, xmm0, xmm2         // Q6_K: part of the integer sum
+        vcvtdq2pd ymm0, xmm0
+        vcvtdq2pd ymm1, xmm1
+        vmovss  xmm3, dword ptr [r9]
+        vinsertps xmm3, xmm3, dword ptr [rdx], 10H
+        vinsertps xmm3, xmm3, dword ptr [r10], 20H
+        vinsertps xmm3, xmm3, dword ptr [rax], 30H
+        vcvtps2pd ymm3, xmm3             // dx
+        vmovupd xmm4, oword ptr [r8 + 544]      // d, dmin
+        vunpckhpd xmm5, xmm4, xmm4
+        vbroadcastsd ymm4, xmm4
+        vbroadcastsd ymm5, xmm5
+        vmulpd  ymm4, ymm4, ymm3
+        vmulpd  ymm5, ymm5, ymm3
+        vmulpd  ymm0, ymm0, ymm4
+        vmulpd  ymm1, ymm1, ymm5
+        vaddpd  ymm7, ymm7, ymm0
+        vsubpd  ymm7, ymm7, ymm1
+        add     r8, 576
+        add     r9, 292
+        add     rdx, 292
+        add     r10, 292
+        add     rax, 292
+        sub     rcx, 1
+        jnz     @block
+@done:  mov     rcx, qword ptr [r11 + 24]
+        vmovupd yword ptr [rcx], ymm7
+        vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        {$endif ABIWINX64}
+end;
+
+procedure KDotX4Avx2(w: PInferBlockKUnpacked; x: pointer; aBlocks: PtrInt;
+  aAcc: PDoubleArray; aXStride: PtrInt);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(w);
+  args.A[1] := PtrInt(x);
+  args.A[2] := aBlocks;
+  args.A[3] := PtrInt(aAcc);
+  args.A[4] := aXStride;
+  KDotX4Avx2Asm(args);
+end;
+
+/// Q8KQuantizeRowAvx2 body: A = x, aBlocks, y; A[3] receives the status
+// - per block of 256: m = the first value of the largest magnitude, q = x *
+// (-127 / m) to nearest even, d = 1 / (-127 / m), the sums of 16 q each; a
+// block too small for -127 / m becomes all zero; one with a NaN or an infinity
+// stops the row
+// - the magnitudes are compared as integers: the order of finite singles, and
+// NaN and infinity above all of them
+procedure Q8KQuantizeRowAvx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        vmovups oword ptr [r11 + 160], xmm8
+        vmovups oword ptr [r11 + 176], xmm9
+        vmovups oword ptr [r11 + 192], xmm10
+        vmovups oword ptr [r11 + 208], xmm11
+        vmovups oword ptr [r11 + 224], xmm12
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        // r8 = x, rcx = blocks left, r9 = y
+        mov     r8, qword ptr [r11]
+        mov     rcx, qword ptr [r11 + 8]
+        mov     r9, qword ptr [r11 + 16]
+        mov     eax, 7FFFFFFFH
+        vmovd   xmm12, eax
+        vpbroadcastd ymm12, xmm12        // |x| mask
+        mov     eax, 0C2FE0000H
+        vmovd   xmm11, eax               // -127.0
+        mov     eax, 3F800000H
+        vmovd   xmm10, eax               // 1.0
+        mov     rax, 0703060205010400H
+        vmovq   xmm9, rax
+        vpmovzxbd ymm9, xmm9             // undo the lane order of the two packs
+        mov     eax, 01010101H
+        vmovd   xmm8, eax
+        vpbroadcastd ymm8, xmm8          // 1 as bytes
+        mov     eax, 00010001H
+        vmovd   xmm7, eax
+        vpbroadcastd ymm7, xmm7          // 1 as int16
+        test    rcx, rcx
+        jz      @ok
+@block: vpxor   ymm2, ymm2, ymm2
+        vpxor   ymm3, ymm3, ymm3
+        vpxor   ymm4, ymm4, ymm4
+        vpxor   ymm5, ymm5, ymm5
+        mov     r10, r8
+        mov     edx, 8
+@max:   vpand   ymm0, ymm12, yword ptr [r10]
+        vpand   ymm1, ymm12, yword ptr [r10 + 32]
+        vpmaxsd ymm2, ymm2, ymm0
+        vpmaxsd ymm3, ymm3, ymm1
+        vpand   ymm0, ymm12, yword ptr [r10 + 64]
+        vpand   ymm1, ymm12, yword ptr [r10 + 96]
+        vpmaxsd ymm4, ymm4, ymm0
+        vpmaxsd ymm5, ymm5, ymm1
+        add     r10, 128
+        sub     edx, 1
+        jnz     @max
+        vpmaxsd ymm2, ymm2, ymm3
+        vpmaxsd ymm4, ymm4, ymm5
+        vpmaxsd ymm2, ymm2, ymm4
+        vextracti128 xmm3, ymm2, 1
+        vpmaxsd xmm2, xmm2, xmm3
+        vpshufd xmm3, xmm2, 4EH
+        vpmaxsd xmm2, xmm2, xmm3
+        vpshufd xmm3, xmm2, 0B1H
+        vpmaxsd xmm2, xmm2, xmm3
+        vmovd   eax, xmm2
+        cmp     eax, 7F800000H
+        jae     @bad
+        cmp     eax, 02FE0001H           // below, -127 / m is no single
+        jb      @zero
+        // the first value of that magnitude: its sign decides the scale
+        vpbroadcastd ymm2, xmm2
+        mov     r10, r8
+@find:  vpand   ymm0, ymm12, yword ptr [r10]
+        vpcmpeqd ymm0, ymm0, ymm2
+        vmovmskps eax, ymm0
+        add     r10, 32
+        test    eax, eax
+        jz      @find
+        bsf     eax, eax
+        vmovss  xmm0, dword ptr [r10 + rax * 4 - 32]
+        vdivss  xmm6, xmm11, xmm0        // -127 / m
+        vdivss  xmm0, xmm10, xmm6
+        vmovss  dword ptr [r9], xmm0     // d
+        vbroadcastss ymm6, xmm6
+        mov     r10, r9
+        mov     edx, 8
+@conv:  vmulps  ymm0, ymm6, yword ptr [r8]
+        vmulps  ymm1, ymm6, yword ptr [r8 + 32]
+        vmulps  ymm2, ymm6, yword ptr [r8 + 64]
+        vmulps  ymm3, ymm6, yword ptr [r8 + 96]
+        // nearest, ties to even, whatever rounding mode MXCSR holds
+        vroundps ymm0, ymm0, 8
+        vroundps ymm1, ymm1, 8
+        vroundps ymm2, ymm2, 8
+        vroundps ymm3, ymm3, 8
+        vcvttps2dq ymm0, ymm0
+        vcvttps2dq ymm1, ymm1
+        vcvttps2dq ymm2, ymm2
+        vcvttps2dq ymm3, ymm3
+        vpackssdw ymm0, ymm0, ymm1
+        vpackssdw ymm2, ymm2, ymm3
+        vpacksswb ymm0, ymm0, ymm2
+        vpermd  ymm0, ymm9, ymm0
+        vmovdqu yword ptr [r10 + 4], ymm0
+        add     r8, 128
+        add     r10, 32
+        sub     edx, 1
+        jnz     @conv
+        // the sums of 16: 8 of them per 128 bytes
+        mov     r10, r9
+        lea     rax, [r9 + 260]
+        mov     edx, 2
+@sums:  vpmaddubsw ymm0, ymm8, yword ptr [r10 + 4]
+        vpmaddubsw ymm1, ymm8, yword ptr [r10 + 36]
+        vpmaddubsw ymm2, ymm8, yword ptr [r10 + 68]
+        vpmaddubsw ymm3, ymm8, yword ptr [r10 + 100]
+        vphaddw ymm0, ymm0, ymm1
+        vphaddw ymm2, ymm2, ymm3
+        vphaddw ymm0, ymm0, ymm2
+        vpmaddwd ymm0, ymm0, ymm7        // lanes: sums 0 2 4 6, sums 1 3 5 7
+        vextracti128 xmm1, ymm0, 1
+        vpunpckldq xmm2, xmm0, xmm1
+        vpunpckhdq xmm3, xmm0, xmm1
+        vpackssdw xmm2, xmm2, xmm3
+        vmovdqu oword ptr [rax], xmm2
+        add     r10, 128
+        add     rax, 16
+        sub     edx, 1
+        jnz     @sums
+@next:  add     r9, 292
+        sub     rcx, 1
+        jnz     @block
+@ok:    xor     eax, eax
+        jmp     @ret
+@zero:  vpxor   ymm0, ymm0, ymm0
+        mov     r10, r9
+        mov     edx, 9
+@clear: vmovdqu yword ptr [r10], ymm0
+        add     r10, 32
+        sub     edx, 1
+        jnz     @clear
+        vmovd   dword ptr [r10], xmm0    // 9 * 32 + 4 = 292
+        add     r8, 1024
+        jmp     @next
+@bad:   mov     rax, qword ptr [r11 + 8]
+        sub     rax, rcx
+        add     rax, 1
+@ret:   mov     qword ptr [r11 + 24], rax
+        vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        movups  xmm8, oword ptr [r11 + 160]
+        movups  xmm9, oword ptr [r11 + 176]
+        movups  xmm10, oword ptr [r11 + 192]
+        movups  xmm11, oword ptr [r11 + 208]
+        movups  xmm12, oword ptr [r11 + 224]
+        {$endif ABIWINX64}
+end;
+
+function Q8KQuantizeRowAvx2(x: PSingle; aBlocks: PtrInt;
+  y: PInferBlockQ8_K): PtrInt;
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(x);
+  args.A[1] := aBlocks;
+  args.A[2] := PtrInt(y);
+  Q8KQuantizeRowAvx2Asm(args);
+  result := args.A[3];
+end;
+
 /// Q4KSumsAvx2 body: A = w, x, aBlocks, aOut
 // - per block: isum = sum over the 8 sub-blocks of scale * (nibbles . x), msum =
 // sum of min * (the two activation block sums of the sub-block), both exact
@@ -3172,8 +5018,11 @@ procedure Q4KSumsAvx2Asm(var aArgs: TInferAvx2Args);
         vphaddd xmm5, xmm5, xmm5
         vphaddd xmm5, xmm5, xmm5
         vmovd   dword ptr [r10], xmm5
-        mov     rax, qword ptr [r11 + 136]      // FPC 3.2: no vmovq from memory
-        vmovq   xmm1, rax
+        // two loads as the two stores above: one of 8 bytes over both waits
+        // until they have left the store buffer (8.4 instead of 5.5 ns per
+        // block on a P core of an i9-14900K)
+        vmovd   xmm1, dword ptr [r11 + 136]
+        vpinsrd xmm1, xmm1, dword ptr [r11 + 140], 1
         vpmovzxbw xmm1, xmm1                    // the mins as int16
         vpunpcklwd xmm2, xmm1, xmm1
         vpunpckhwd xmm1, xmm1, xmm1
@@ -3577,8 +5426,9 @@ procedure Q4KSums2Avx2Asm(var aArgs: TInferAvx2Args);
         vpmaddubsw ymm7, ymm2, yword ptr [rdx + 228]
         vpmaddwd ymm7, ymm7, ymm3
         vpaddd  ymm6, ymm6, ymm7
-        mov     rax, qword ptr [r11 + 48]       // FPC 3.2: no vmovq from memory
-        vmovq   xmm1, rax
+        // two loads as the two stores above (see Q4KSumsAvx2Asm)
+        vmovd   xmm1, dword ptr [r11 + 48]
+        vpinsrd xmm1, xmm1, dword ptr [r11 + 52], 1
         vpmovzxbw xmm1, xmm1                    // the mins as int16
         vpunpcklwd xmm2, xmm1, xmm1
         vpunpckhwd xmm1, xmm1, xmm1
@@ -4566,6 +6416,7 @@ function IsProcessorFeaturePresent(ProcessorFeature: cardinal): LongBool;
 
 const
   PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE = 43;
+  PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE = 66;
 {$endif OSWINDOWS}
 
 /// true if this CPU has SDOT (ARMv8.2 dot product)
@@ -4593,6 +6444,30 @@ begin
   {$ifdef OSWINDOWS}
   if not result then
     result := IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE);
+  {$endif OSWINDOWS}
+end;
+
+/// true if this CPU has SMMLA (FEAT_I8MM), asked as HasArmDotProd does
+function HasArmI8mm: boolean;
+{$ifdef OSDARWIN}
+var
+  v: integer;
+  len: PtrUInt;
+{$endif OSDARWIN}
+begin
+  result := arm64I8MM in CpuFeatures;
+  {$ifdef OSDARWIN}
+  if result then
+    exit;
+  v := 0;
+  len := SizeOf(v);
+  result := (FPsysctlbyname('hw.optional.arm.FEAT_I8MM', @v, @len, nil, 0) = 0) and
+            (len = SizeOf(v)) and
+            (v <> 0);
+  {$endif OSDARWIN}
+  {$ifdef OSWINDOWS}
+  if not result then
+    result := IsProcessorFeaturePresent(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE);
   {$endif OSWINDOWS}
 end;
 
@@ -4785,6 +6660,7 @@ begin
   InferHalfRowsF32 := TInferHalfRows(@HalfRowsF32Neon);
   InferF32HalfRow := TInferF32HalfRow(@F32HalfRowNeon);
   InferQ8QuantizeRow := TInferQ8QuantizeRow(@Q8QuantizeRowNeon);
+  InferQ8KQuantizeRow := TInferQ8KQuantizeRow(@Q8KQuantizeRowNeon);
   InferQ4Unpack := TInferQ4Unpack(@Q4UnpackNeon);
   InferQ5Unpack := TInferQ4Unpack(@Q5UnpackNeon);
   InferQ51Unpack := TInferQ4Unpack(@Q51UnpackNeon);
@@ -4806,7 +6682,14 @@ begin
     InferQ4KSums2 := TInferKSums2(@Q4KSums2NeonDot);
     InferQ6KSums := TInferKSums(@Q6KSumsNeonDot);
     InferQ6KSums2 := TInferKSums2(@Q6KSums2NeonDot);
+    InferQ4KDotRows4 := Q4KDotRows4Neon;
+    InferQ6KDotRows4 := Q6KDotRows4Neon;
     InferQ8KernelName := 'neon-dotprod';
+  end;
+  if HasArmI8mm then
+  begin
+    InferKPanelUnpack := KPanelUnpackNeon;
+    InferKPanel4x4 := TInferKPanel4x4(@KPanel4x4NeonMm);
   end;
   {$endif FPC}
   {$endif CPUAARCH64}
@@ -4824,12 +6707,15 @@ begin
     InferHalfRowsF32 := HalfRowsF32Avx2;
     InferF32HalfRow := F32HalfRowAvx2;
     InferQ8QuantizeRow := Q8QuantizeRowAvx2;
+    InferQ8KQuantizeRow := Q8KQuantizeRowAvx2;
     InferQ8BlockDots := Q8BlockDotsAvx2;
     InferQ8BlockDots4 := Q8BlockDots4Avx2;
     InferQ8DotF32x4x2 := Q8DotF32x4x2Avx2;
     InferQ4KSums := Q4KSumsAvx2;
     InferQ6KSums := Q6KSumsAvx2;
     InferQ4KSums2 := Q4KSums2Avx2;
+    InferKUnpack := KUnpackAvx2;
+    InferKDotX4 := KDotX4Avx2;
     InferQ6KSums2 := Q6KSums2Avx2;
     InferMxfp4Unpack := Mxfp4UnpackAvx2;
     InferQ5Unpack := Q5UnpackAvx2;

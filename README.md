@@ -224,6 +224,9 @@ And on an Intel i9-14900K (Windows 11, FPC 3.2.2, 22 threads, AVX2), 2026-10-16:
 | Q8_0 GGUF, 1000-token prompt | 540 tokens/s | 44 tokens/s | 1.0 GB |
 | Q4_K_M GGUF, 1000-token prompt | 369 tokens/s | 47 tokens/s | 0.8 GB |
 
+The Q4_K_M rows of these tables are older than the Q4_K kernels of 2027-01-02, which read a prompt
+1.8 to 2.6 times as fast with several threads (`docs/native-inference.md`).
+
 **Qwen3-30B-A3B** (mixture of experts, 128 experts with 8 active per token,
 `Qwen3-30B-A3B-Q4_K_M.gguf`, 18.6 GB) on the same machine, a 200-token prompt,
 2026-10-17 to 19:

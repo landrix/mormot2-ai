@@ -670,6 +670,38 @@ Alles unten ist vor einer Entscheidung am Code zu prüfen.
 - *Nächster Schritt:* unverändert Stufe 1, erweitert um die vierte Strategie, die
   Nachlade-Bytes und die zwei Durchsatz-Messungen.
 
+### Nachtrag 2027-01-02 — ESPA/LUMI: Messwerte gegen mehrere unserer Annahmen
+
+Kein Auftrag, Ergänzung zu den Stufen 1 und 4. Quelle: arXiv 2612.29160 (Abschnitte 3 und 4 in
+Auszügen gelesen, Anhang und Code nicht; ein öffentliches Repository habe ich nicht gefunden, die
+Lizenz ist damit offen). LUMI hält die Experten auf der SSD, im RAM und auf der GPU und rechnet
+bitgleich. Alle Zahlen sind Angaben der Autoren, meist DeepSeek-V4-Pro (1,6 Bio. Parameter) auf
+einem Laptop mit 24 GB VRAM: rund 2 Tokens/s, mehr als die Hälfte der Zeit liest die SSD.
+
+- *Was dort nichts brachte* (Tabelle 6 des Papers). SLRU, LFU und das Rechnen auf der CPU stehen
+  auch in unseren Stufen 1 und 4 oder im Nachtrag zu inferrax:
+
+  | Ansatz | Messung der Autoren |
+  |---|---|
+  | Experten vorhersagen und vorab laden | Decode 20 % langsamer, Trefferquote 2 % |
+  | SLRU statt LRU | Tokenzeit −0,6 % (Rauschen) |
+  | LFU statt LRU | Tokenzeit +78 % |
+  | Fehlgriffe auf der CPU rechnen | fast kein Gewinn, CPU und Kopien teilen sich den Speicher |
+  | beim Prompt ganze Schichten laden | 2,9-mal so viele Bytes wie nur die gewählten Experten |
+
+- *Bedeutung für uns:* Laut den Autoren nutzt V4-Pro seine Experten fast gleichmäßig, die
+  Trefferquote hängt dann nur an der Größe des Caches (11 % bei 88, 26 % bei 352 Plätzen). Strata
+  setzt bei Qwen3.8-Flash-Next auf das Gegenteil. Welches Bild für unsere Modelle gilt, ist genau
+  die Frage von Stufe 1; sie wird dadurch wichtiger. Die Werte gelten für Experten, die nicht in
+  den RAM passen, und sind auf „alles im RAM“ nicht ohne Messung übertragbar.
+- *Übernehmbar als Idee:* LRU mit einem festen Platz je Schicht; GPU-Cache immer Teilmenge des
+  RAM-Caches; Prompt in Wellen von der Größe des GPU-Caches.
+- *Gespräche:* Der Verlauf wird nur angehängt, Antworten werden bytegleich wieder eingesetzt, und
+  gekürzt wird selten und in großen Schritten (auf 60 %), damit der Prompt-Cache gültig bleibt. Das
+  beträfe den Aufrufer (Agent-Schleife, Gateway), nicht die Engine, und wäre auch ohne B33 nützlich.
+- *Nächster Schritt:* unverändert Stufe 1, zusätzlich die Verteilung der Zugriffe je Experte
+  ausgeben (gleichmäßig oder wenige häufige).
+
 ### Arbeitsauftrag Stufe 1: Messung für den Experten-Cache
 
 **Stand beim Ablegen (2026-12-31):** Der Text unten ist der Auftrag im Wortlaut, nur die Überschriften
@@ -1028,6 +1060,21 @@ mit `config.json`, Transformers `inkling2_loop`).
 - *Nächster Schritt, falls es aufgegriffen wird:* Deutsch und Tool-Calling per API oder mit
   einem llama.cpp-Build aus dem PR prüfen; erst bei gutem Ergebnis über eine Portierung
   entscheiden (Konzept mit Review wie bei Phase D).
+- *Nachtrag 2027-01-02, Neutrino-2* (HF `FermionResearch/Neutrino-2`, Revision `d2660590`,
+  2026-12-23): ein auf 4,80 GB komprimiertes Inkling 2 Mini, kein eigenes Modell. Nach Angabe des
+  Herstellers hält es 98,8 % der Genauigkeit über neun Benchmarks und schafft über 100 Tokens/s
+  auf einem MacBook Air M5 mit 16 GB (nicht nachgemessen). Damit wäre ein Modell dieser Klasse auf
+  kleinen Kundengeräten denkbar. Dagegen spricht:
+  - *Lizenz:* nicht Apache, sondern „Fermion Community License 1.1“. Kommerziell frei nur unter
+    1 Mio. US-Dollar Jahresumsatz **und** unter 1 Mio. US-Dollar Finanzierung, mit Registrierung
+    und sichtbarem Hinweis „Powered by Neutrino, Fermion Research“; darüber kostenpflichtig, 30
+    Tage Erprobung frei. Die Bedingungen gehen auf jeden Empfänger über, auch für umgewandelte
+    Dateien.
+  - *Technik:* Gewichte im eigenen Format `.weights`, dazu GGUF-Dateien Dritter mit der
+    Architektur `inkling2_loop`. Alles unter „Neu für die Engine“ gilt auch hier.
+
+  Kein eigener Punkt. Wird Inkling 2 Mini aufgegriffen, zuerst das Original (Apache 2.0) tragen,
+  Neutrino-2 danach nur mit geklärter Lizenz.
 
 ## B24 — Spekulatives Decoding (aufgenommen 2026-11-30)
 
@@ -1417,14 +1464,31 @@ Scan).
 Zahlen in `native-inference.md` (Bericht wie in B34 Stufe 1). Ursachen sind nicht gemessen, die
 Vermutungen unten vor jeder Änderung prüfen. Reihenfolge nach Abstand und Nutzen:
 
-1. **Q4_K auf AVX2 (Qwen3-30B-A3B Q4_K_M):** Prefill 0,58-0,63, Decode 0,67-0,73 von llama.cpp,
-   43 % der Bandbreitengrenze; 86 % der Zeit stecken in `Linear`. gpt-oss-20b mit MXFP4 liegt bei
-   1,17-1,26 und 0,93-0,95, MoE an sich ist also nicht das Problem. Verdacht: der Q4_K-Pfad selbst
-   (exakte Blocksummen, `Fp32` aus, höchstens zwei Zeilen je Durchgang). Erster Schritt: dasselbe
-   mit einem dichten Q4_K-Modell messen (`qwen3-0.6b-q4_k_m.gguf`), um Kernel und Expertenwahl zu trennen.
-2. **Q8_0-Prefill auf ARM:** 0,50 auf dem Snapdragon. Verdacht: Unser Kernel nutzt nur SDOT, nicht
-   die Matrix-Befehle von ARM (I8MM). Erster Schritt: prüfen, ob die CPU sie meldet, dann ein
-   Versuchskernel. Hilft auch dem Parakeet-Encoder, falls er Q8_0 bekommt (B30).
+1. **Q4_K und Q6_K, Rest:** Seit 2027-01-02 haben AVX2 und ARM eigene Kernel für die
+   Q8_K-Quantisierung und für mehrere Zeilen zugleich, und der Decode verteilt seine Arbeit in
+   größeren Paketen (Zahlen in `native-inference.md`). Verglichen wird ab jetzt mit llama.cpp
+   b13895. Auf dem i9 liegt Qwen3-30B-A3B im Prefill bei 1,01 und im Decode bei 1,00, das dichte
+   Qwen3-0.6B bei 0,50-0,64 und 0,89-1,02. Auf dem M5 Pro liegt Qwen3-0.6B im Decode bei
+   0,99-1,01 (4 und 6 Threads) und 0,84-0,90 (ab 8), im Prefill bei 1,00-1,04 (noch gegen b12977);
+   der Snapdragon X ist mit der neuen Aufteilung nicht gemessen. Offen:
+   - **Prefill dichter Modelle auf AVX2:** der größte Abstand, mit b13895 gewachsen (16 Threads
+     1.025 gegen 1.762 Tokens/s, b12977 1.464). Der Kernel allein braucht 2,4 ns je Block, in
+     `Linear` sind es 3,2. Ungeprüft: AVX-VNNI und acht statt vier Zeilen. Erster Schritt: messen,
+     was b13895 schneller macht (gleiche Datei, seine Bibliotheken und Schalter einzeln), dann
+     Fable und Codex mit den Zahlen fragen.
+   - **Decode mit vielen Threads auf ARM:** ab 8 Threads fehlen auf dem M5 Pro 10-16 %. Ideen aus
+     der Befragung von Fable und Codex, nicht gemessen: die Attention feiner aufteilen (bei Tiefe
+     512 nur 4-5 Pakete), Zähler des Thread-Pools auf eigene Cachelines. Ein Paket je Thread wäre
+     auf dem Mac 3-4 % schneller (18 Threads 21 %), auf dem i9 aber bis zu 18 % langsamer; eine
+     Wahl nach Kernarten lohnt erst, wenn jemand mit 18 Threads rechnet.
+   - **Dichter Decode auf dem i9 mit 22 Threads (0,89):** nur bei Bedarf; die Skalierung in
+     `double` im Einzeilen-Kernel selbst statt danach in `DotK`.
+2. **Q8_0-Prefill auf ARM:** 0,50 auf dem Snapdragon. Unser Kernel nutzt nur SDOT, nicht die
+   Matrix-Befehle von ARM (I8MM); M5 Pro und Snapdragon X haben sie beide (`HasArmI8mm`). Auf dem M5
+   schafft SMMLA aber nur halb so viele Befehle je Takt wie SDOT, der Gewinn bei Q4_K kam dort aus
+   seltenerem Laden und Entpacken. Erster Schritt: Takte je Block des heutigen Kernels auf beiden
+   Geräten messen, dann ein 4x4-Versuchskernel. Hilft auch dem Parakeet-Encoder, falls er Q8_0
+   bekommt (B30).
 3. **Q8_0-Decode auf dem i9 (Qwen3-0.6B):** 0,79-0,85, mit `KvF16` 0,84-0,89. Billigster Schritt ist
    die Vorgabe von `KvF16` (B22, Entscheidung des Nutzers); beim Prefill und den großen Modellen
    kostete sie hier nichts, was über die Streuung hinausgeht.
@@ -1485,6 +1549,13 @@ Vermutungen unten vor jeder Änderung prüfen. Reihenfolge nach Abstand und Nutz
   wenn der Rechner keinen Direktzugang hat; ob der Proxy aus `TLlmProviderConfig.Proxy` dafür
   gilt, ist ebenso ungeprüft. Vor dem ersten Kunden mit Pflicht-Proxy in einem solchen Netz messen (Dauer des
   Verbindungsaufbaus, Fehlerbild).
+- **LoRA-Adapter laden (Anlass: Ajax-9B, geprüft 2027-01-02):** Die Engine kennt keine
+  LoRA-Adapter. Ajax-9B (HF `pewdsiepie/Ajax-9B`, Apache 2.0) ist eine Feinabstimmung von
+  Qwen3.5-9B, deren Bauart (`qwen35`) die Engine schon hat; die GGUF-Fassung verlangt aber einen
+  Adapter von 0,35 GB neben der Basisdatei. Als Modell nicht aufgenommen: Die eingebauten
+  Verweigerungen sind entfernt, und die Model Card rät vom Einsatz außerhalb der zugehörigen
+  Anwendung ab. Adapter erst angehen, wenn eine eigene Feinabstimmung ansteht; einfachster
+  Weg wäre, sie vorher in die Gewichte einzurechnen, dann braucht die Engine nichts Neues.
 - Weitere Ideen ohne Termin: [ideas.md](ideas.md).
 
 ---

@@ -93,11 +93,17 @@ procedure InferQuantizeRowQ4_0(x: PSingleArray; aCount: PtrInt;
   aBlocks: PInferBlockQ4_0Array);
 
 /// quantize aCount (a multiple of 256) activations into Q8_K blocks, as
-// ggml-cpu's quantize_row_q8_K before a K-quant dot product: d = m / -127 with
-// m the first value of the largest magnitude (d a single), q = the single
-// product x * (-127 / m) rounded to nearest even, at most 127; bsums per 16
+// ggml-cpu's quantize_row_q8_K before a K-quant dot product: with m the first
+// value of the largest magnitude, s = -127 / m and d = 1 / s, each rounded to
+// single; q = the single product x * s rounded to nearest even, at most 127;
+// bsums per 16
 // - NaN and infinity are refused (EInferError)
 procedure InferQuantizeRowQ8_K(x: PSingleArray; aCount: PtrInt;
+  aBlocks: PInferBlockQ8_KArray);
+
+/// the plain Pascal quantizer behind InferQuantizeRowQ8_K - the yardstick of
+// the SIMD kernel, same contract
+procedure InferQuantizeRowQ8_KPascal(x: PSingleArray; aCount: PtrInt;
   aBlocks: PInferBlockQ8_KArray);
 
 /// the dot product of aBlocks Q4_K super-blocks with Q8_K activations: per
@@ -223,6 +229,9 @@ type
     /// true: the FP32 arithmetic of the SIMD kernel (Q8_0 or F32 weights),
     // false: the exact one
     Fp32: boolean;
+    /// true: the Q8_K rows are quantized two per item, and those of whole groups
+    // of four interleaved for InferKPanel4x4
+    Panel: boolean;
   end;
 
   /// the reference backend on all cores, with the SIMD kernels of this CPU
@@ -241,6 +250,8 @@ type
     fExact: boolean;
     // the job of the running parallel operation (fBusy held)
     fJob: TInferLinearJob;
+    // its tiles, and how many of them one work item takes
+    fTiles, fItemTiles: PtrInt;
     fX, fY, fQ, fK, fV: PSingleArray;
     fRows, fSeq, fHeadDim, fWidth: PtrInt;
     fRotDim: PtrInt; // of the running Rope
@@ -804,6 +815,16 @@ end;
 
 procedure InferQuantizeRowQ8_K(x: PSingleArray; aCount: PtrInt;
   aBlocks: PInferBlockQ8_KArray);
+begin
+  // the SIMD kernel of this CPU: the very same bytes (tests/test.infer.fast);
+  // a row it refuses goes to the Pascal code, which names the position
+  if not Assigned(InferQ8KQuantizeRow) or
+     (InferQ8KQuantizeRow(pointer(x), aCount shr 8, pointer(aBlocks)) <> 0) then
+    InferQuantizeRowQ8_KPascal(x, aCount, aBlocks);
+end;
+
+procedure InferQuantizeRowQ8_KPascal(x: PSingleArray; aCount: PtrInt;
+  aBlocks: PInferBlockQ8_KArray);
 var
   b, j, g, s: PtrInt;
   amax, m, v, iscale, t: single;
@@ -830,7 +851,7 @@ begin
       end;
     end;
     // m so small that -127 / m is no single: a zero block (ggml: only m = 0)
-    if amax < 3.7320437e-37 then // 127 / 3.4028235e38
+    if PCardinal(@amax)^ <= $02fe0000 then // 3.7321945e-37
     begin
       FillCharFast(blk^, SizeOf(blk^), 0);
       continue;
@@ -2332,9 +2353,14 @@ end;
 { TInferCpuFastBackend }
 
 const
-  /// output features per Linear work item: 16 Q8_0 rows of 1024 inputs are
+  /// output features per tile of a Linear: 16 Q8_0 rows of 1024 inputs are
   // 17 KB, kept in L1 while every token row passes over them
   TILE = 16;
+  /// work items per thread of a Linear with one token row, at most: a tile of
+  // it takes about a microsecond or less, so an item for each tile was spent
+  // on claiming them - several per thread, so that a faster core takes more
+  // of them: with one the slow cores of an i9 held up every Linear
+  ONE_ROW_ITEMS = 4;
   /// below this many multiply-adds a Linear stays on the calling thread
   PARALLEL_MIN = 1 shl 16;
 
@@ -2420,6 +2446,124 @@ begin
   end;
 end;
 
+const
+  /// token rows LinearKRows takes at a time (a multiple of 4)
+  K_ROWS = 64;
+  /// blocks of 256 inputs unpacked at a time, in L1: 9 KB in LinearKRows,
+  // 26 KB for the four outputs of LinearKPanel
+  K_BLOCKS = 16;
+  /// token rows from which unpacking four outputs for InferKPanel4x4 pays off:
+  // measured, even between 8 and 12 rows (M5 Pro, Snapdragon X)
+  PANEL_ROWS = 12;
+
+/// one Q4_K or Q6_K weight row against the first aRows (a multiple of 4) token
+// rows, four at a time - the bits of DotK
+// - unpacked once for up to K_BLOCKS blocks, a longer row once per K_ROWS rows
+procedure LinearKRows(const aJob: TInferLinearJob; w: PAnsiChar; aOut, aRows: PtrInt;
+  aBias: double);
+var
+  r, r0, n, b, nb, size, done: PtrInt;
+  acc: array[0..K_ROWS - 1] of double;
+  u: array[0..K_BLOCKS - 1] of TInferBlockKUnpacked;
+begin
+  size := INFER_DTYPE_SIZE[aJob.W.DType];
+  done := -1;
+  r0 := 0;
+  while r0 < aRows do
+  begin
+    n := MinPtrInt(aRows - r0, K_ROWS);
+    for r := 0 to n - 1 do
+      acc[r] := 0;
+    b := 0;
+    while b < aJob.Blocks do
+    begin
+      nb := MinPtrInt(aJob.Blocks - b, K_BLOCKS);
+      if done <> b then // a row of up to K_BLOCKS stays unpacked
+        InferKUnpack(w + b * size, aJob.W.DType, nb, @u);
+      done := b;
+      r := 0;
+      while r < n do
+      begin
+        InferKDotX4(@u, @aJob.Xk^[(r0 + r) * aJob.Blocks + b], nb, @acc[r],
+          aJob.Blocks * SizeOf(TInferBlockQ8_K));
+        inc(r, 4);
+      end;
+      inc(b, nb);
+    end;
+    for r := 0 to n - 1 do
+      aJob.Y^[(r0 + r) * aJob.OutCount + aOut] := aBias + acc[r];
+    inc(r0, n);
+  end;
+end;
+
+/// the Q8_K activation rows 2 * aPair and 2 * aPair + 1 of a job with Panel
+procedure LinearQuantizePair(const aJob: TInferLinearJob; aPair: PtrInt);
+var
+  r: PtrInt;
+begin
+  r := aPair * 2;
+  LinearQuantizeRow(aJob, r);
+  if r + 1 < aJob.Rows then
+    LinearQuantizeRow(aJob, r + 1);
+  if r + 1 < aJob.Rows and not 3 then
+    InferKPanelPair(@aJob.Xk^[r * aJob.Blocks], @aJob.Xk^[(r + 1) * aJob.Blocks],
+      aJob.Blocks);
+end;
+
+/// outputs aFirst .. aLast (at most four) of a Q4_K or Q6_K weight for the whole
+// groups of four token rows - the bits of DotK
+// - a panel of fewer than four outputs repeats the last one
+procedure LinearKPanel(const aJob: TInferLinearJob; aFirst, aLast: PtrInt);
+var
+  r, r0, n, b, nb, size, done, rows, k, i: PtrInt;
+  acc: array[0..K_ROWS * 4 - 1] of double;
+  bias: array[0..3] of double;
+  u: array[0..K_BLOCKS - 1] of TInferBlockKPanel;
+  w: PAnsiChar;
+begin
+  size := INFER_DTYPE_SIZE[aJob.W.DType];
+  rows := aJob.Rows and not 3;
+  for k := 0 to 3 do
+    if aJob.Bias <> nil then
+      bias[k] := aJob.Bias^[MinPtrInt(aFirst + k, aLast)]
+    else
+      bias[k] := 0;
+  done := -1;
+  r0 := 0;
+  while r0 < rows do
+  begin
+    n := MinPtrInt(rows - r0, K_ROWS);
+    FillCharFast(acc, n * 4 * SizeOf(double), 0);
+    b := 0;
+    while b < aJob.Blocks do
+    begin
+      nb := MinPtrInt(aJob.Blocks - b, K_BLOCKS);
+      if done <> b then // rows of up to K_BLOCKS stay unpacked
+        for k := 0 to 3 do
+        begin
+          w := @PByteArray(aJob.W.Data)^[
+            (MinPtrInt(aFirst + k, aLast) * aJob.Blocks + b) * size];
+          InferKPanelUnpack(w, aJob.W.DType, nb, k, @u);
+        end;
+      done := b;
+      r := 0;
+      while r < n do
+      begin
+        InferKPanel4x4(@u, @aJob.Xk^[(r0 + r) * aJob.Blocks + b], nb,
+          @acc[r * 4], aJob.Blocks * SizeOf(TInferBlockQ8_K),
+          ord(aJob.W.DType = idtQ6_K));
+        inc(r, 4);
+      end;
+      inc(b, nb);
+    end;
+    for r := 0 to n - 1 do
+      for i := aFirst to aLast do
+        aJob.Y^[(r0 + r) * aJob.OutCount + i] := bias[i - aFirst] +
+          acc[r * 4 + i - aFirst];
+    inc(r0, n);
+  end;
+end;
+
 /// output features aTile * TILE .. of every token row
 procedure LinearTileWork(const aJob: TInferLinearJob; aTile: PtrInt);
 var
@@ -2427,6 +2571,7 @@ var
   acc, acc2, a, dw: double;
   k1: TInferKSums;
   k2: TInferKSums2;
+  k4: TInferKDotRows4;
   accs: single;
   acc8: array[0..7] of double;
   out8: array[0..7] of single;
@@ -2536,23 +2681,53 @@ begin
   oEnd := MinPtrInt((aTile + 1) * TILE, aJob.OutCount) - 1;
   if aJob.W.DType in [idtQ4_K, idtQ6_K] then
   begin
-    // K-quants: per output and row - two rows at a time where the CPU has a
-    // kernel for it (the weights unpacked once for both)
+    // K-quants, by what this CPU has kernels for: whole groups of four rows
+    // first (four outputs at once, or one), then four outputs per row, then one
+    // output and two rows or one
     nb := aJob.Blocks;
     if aJob.W.DType = idtQ4_K then
     begin
       k1 := InferQ4KSums;
       k2 := InferQ4KSums2;
+      k4 := InferQ4KDotRows4;
     end
     else
     begin
       k1 := InferQ6KSums;
       k2 := InferQ6KSums2;
+      k4 := InferQ6KDotRows4;
     end;
     stride := nb * INFER_DTYPE_SIZE[aJob.W.DType];
     for o := aTile * TILE to oEnd do
     begin
       r := 0;
+      if aJob.Panel then
+      begin
+        r := aJob.Rows and not 3;
+        if o and 3 = 0 then // TILE is a multiple of 4
+          LinearKPanel(aJob, o, MinPtrInt(o + 3, oEnd));
+      end
+      else if Assigned(InferKDotX4) and (aJob.Rows >= 4) then
+      begin
+        r := aJob.Rows and not 3;
+        LinearKRows(aJob, @PByteArray(aJob.W.Data)^[o * stride], o, r, Bias(o));
+      end;
+      // what is left, four outputs at a time
+      if Assigned(k4) and (o or 3 <= oEnd) then
+      begin
+        if o and 3 = 0 then
+          while r < aJob.Rows do
+          begin
+            for i := 0 to 3 do
+              acc8[i] := 0;
+            k4(@PByteArray(aJob.W.Data)^[o * stride], @aJob.Xk^[r * nb], nb,
+              stride, @acc8);
+            for i := 0 to 3 do
+              aJob.Y^[r * aJob.OutCount + o + i] := Bias(o + i) + acc8[i];
+            inc(r);
+          end;
+        continue;
+      end;
       while r < aJob.Rows do
       begin
         // the integer sums of this CPU's kernel, then the arithmetic of the
@@ -2757,13 +2932,20 @@ begin
 end;
 
 procedure TInferCpuFastBackend.LinearTile(aItem: integer);
+var
+  t: PtrInt;
 begin
-  LinearTileWork(fJob, aItem);
+  for t := aItem * fItemTiles to
+      MinPtrInt((aItem + 1) * fItemTiles, fTiles) - 1 do
+    LinearTileWork(fJob, t);
 end;
 
 procedure TInferCpuFastBackend.QuantizeRow(aItem: integer);
 begin
-  LinearQuantizeRow(fJob, aItem);
+  if fJob.Panel then
+    LinearQuantizePair(fJob, aItem)
+  else
+    LinearQuantizeRow(fJob, aItem);
 end;
 
 procedure TInferCpuFastBackend.Linear(x: PSingleArray; aRows, aIn: PtrInt;
@@ -2798,13 +2980,14 @@ begin
   else
     job.Blocks := aIn shr 5;
   if kq then
-    job.Fp32 := false // the exact block sums for now
+    job.Fp32 := false // always the exact arithmetic: see LinearKRows
   else if w.DType <> idtF32 then // Q4_0 / Q5_0 / MXFP4 tiles become Q8_0
     job.Fp32 := not fExact and Assigned(InferQ8DotF32x4x2)
   else
     // the float row kernel needs whole lanes of 16
     job.Fp32 := not fExact and Assigned(InferDotsF32) and (aIn > 0) and
       (aIn and 15 = 0);
+  job.Panel := kq and (aRows >= PANEL_ROWS) and Assigned(InferKPanel4x4);
   n := (aOut + TILE - 1) div TILE;
   if (Int64(aRows) * aIn * aOut >= PARALLEL_MIN) and fBusy.TryLock then
   try
@@ -2831,9 +3014,18 @@ begin
       job.Sx := pointer(fSx);
     end;
     fJob := job;
-    if w.DType <> idtF32 then
+    if job.Panel then
+      RunParallel(QuantizeRow, (aRows + 1) shr 1)
+    else if w.DType <> idtF32 then
       RunParallel(QuantizeRow, aRows);
-    RunParallel(LinearTile, n);
+    fTiles := n;
+    fItemTiles := 1;
+    if aRows = 1 then
+    begin
+      r := fThreads * ONE_ROW_ITEMS;
+      fItemTiles := MaxPtrInt(1, (n + r - 1) div r);
+    end;
+    RunParallel(LinearTile, (n + fItemTiles - 1) div fItemTiles);
     exit;
   finally
     fBusy.UnLock;
@@ -2844,8 +3036,12 @@ begin
   begin
     SetLength(xk, aRows * job.Blocks);
     job.Xk := pointer(xk);
-    for r := 0 to aRows - 1 do
-      LinearQuantizeRow(job, r);
+    if job.Panel then
+      for r := 0 to (aRows - 1) shr 1 do
+        LinearQuantizePair(job, r)
+    else
+      for r := 0 to aRows - 1 do
+        LinearQuantizeRow(job, r);
   end
   else if w.DType <> idtF32 then
   begin

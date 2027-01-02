@@ -6544,6 +6544,168 @@ default KV cache (floats), in brackets with `LAI_KV_F16=1`; `llama-bench` with i
   passes in one of four shapes on the i9 and in none on the Snapdragon. The gaps are backlog B35.
 - *Not measured:* the M5 Pro (off) and Linux on the i9.
 
+### Q4_K on AVX2, step 1: the activation quantizer (2027-01-02)
+
+Backlog B35, item 1. Measured first, on the i9-14900K (FPC 3.2.4, Windows, a virtual machine
+with a load of about 1.4 cores beside it), the programs alternating within each round:
+
+- *Not the experts:* the dense Qwen3-0.6B Q4_K_M had the larger gap, prefill 546 against 1,392
+  tokens/s with 16 threads.
+- *Not AVX-VNNI, not the repacked weights:* llama.cpp b12977 (official Windows CPU build) ran the
+  prefill at 1,255 to 1,412 tokens/s with 16 threads, whether its `alderlake` or its `haswell`
+  library was loaded, with `--repack 0` or `1`.
+- *Its prefill does depend on a switch of its own:* `GGML_CPU_TILED_MM=0` against `1`, `haswell`
+  library, `--repack 0`, medians of three: 101.6 against 190.1 tokens/s with one thread, 864
+  against 1,266 with 16; the decode does not change.
+- *Not the wake-ups of the thread pool:* an empty `Run` takes 3 to 4 us with 16 threads; waking
+  only the workers that sleep changed neither that nor the tokens/s, and was dropped.
+
+Where a `Linear` of 1024 x 1024 Q4_K weights spent its time on one P core, in ns per block of 256
+weights and row, 128 rows: 9.8 in all, of which the integer kernel 4.4, the scaling of its sums in
+double about 3.6, and the quantization of the activations to Q8_K about 1.8 - plain Pascal, 1.8 us
+per block of 256 activations. With a single row, as in the decode, the calling thread quantizes
+alone while the others wait: 13 ms per token of Qwen3-30B-A3B in its experts alone, by
+calculation.
+
+Two changes, with the bytes of the Pascal code (whose limit for a block of zeros was corrected
+with them: `$02FE0000`, 3.7321945e-37, is the last magnitude for which `-127 / m` overflows):
+
+- `InferQ8KQuantizeRow`, an AVX2 kernel behind `InferQuantizeRowQ8_K`: 34 ns per block instead of
+  1,804 (E core 80 instead of 2,363).
+- The Q4_K kernels read the eight minimums back with two loads of 4 bytes, as they were stored,
+  not one of 8 over both: one row 5.5 ns per block instead of 8.4, two rows 3.3 instead of 4.4
+  (E core 16.3 instead of 17.8 and 11.9 instead of 12.7). In `Linear` with 128 rows this alone
+  gave 7.7 instead of 9.8 on the P core, more than in the kernel by itself.
+
+Medians of three rounds in tokens/s, 512 prompt tokens, then 64 new ones at depth 512, half-float KV
+cache (`LAI_KV_F16=1`) as in llama.cpp:
+
+| Model | Threads | Prefill: before | now | llama.cpp | Ratio | Decode: before | now | llama.cpp | Ratio |
+|---|---|---|---|---|---|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | 1 | 55.3 | 77.9 | 194.9 | 0.40 | 23.2 | 27.3 | 29.6 | 0.92 |
+| | 16 | 549 | 673 | 1,449 | 0.46 | 73.2 | 94.2 | 98.3 | 0.96 |
+| | 22 | 648 | 801 | 1,351 | 0.59 | 75.2 | 91.0 | 104.8 | 0.87 |
+| Qwen3-30B-A3B Q4_K_M | 16 | 83.1 | 106.1 | 139.8 | 0.76 | 16.2 | 23.2 | 22.1 | 1.05 |
+
+### Q4_K and Q6_K on AVX2, step 2: four token rows at once (2027-01-02)
+
+`InferKUnpack` unpacks a Q4_K or Q6_K weight row into one common form (quants as bytes, the group
+scales and minimums as int16, the two factors in double), `InferKDotX4` multiplies it with four
+activation rows: exact int32 sums per block, then the double arithmetic of the reference on the
+four rows in one vector, in its order and without FMA. So the results keep their bits - exact and
+fast mode alike, and one token at a time still gives the bits of the prefill. Rows left over from
+the fours take the kernels of before. `Linear` of 1024 x 1024 with 128 rows, one core of the
+i9-14900K, ns per block and row:
+
+| | before step 1 | after step 1 | now |
+|---|---|---|---|
+| Q4_K, P core | 9.8 | 5.9 | 3.2 |
+| Q6_K, P core | 8.2 | 6.5 | 3.3 |
+| Q4_K, E core | 19.7 | 16.8 | 10.4 |
+| Q6_K, E core | 18.8 | 16.6 | 10.4 |
+
+Prefill of 512 tokens in tokens/s, medians of three rounds as above, all columns but
+"before step 1" measured anew:
+
+| Model | Threads | before step 1 | after step 1 | now | llama.cpp | Ratio |
+|---|---|---|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | 1 | 55.3 | 77.6 | 125.3 | 195.3 | 0.64 |
+| | 16 | 549 | 680 | 1,013 | 1,460 | 0.69 |
+| | 22 | 648 | 804 | 1,151 | 1,340 | 0.86 |
+| Qwen3-30B-A3B Q4_K_M | 16 | 83.1 | 105.7 | 145.3 | 139.5 | 1.04 |
+
+The decode uses the one-row kernels of step 1 and did not change beyond the spread of the rounds.
+Tried and dropped: the token rows in chunks of 16 (1 %, with the two-row kernel), and prefetching
+the next four rows (Qwen3-0.6B 3 to 6 % faster, Qwen3-30B-A3B 1 % slower, E cores slower).
+
+### Q4_K and Q6_K on ARM: quantizer, 4 x 4 and 4 x 1 kernels (2027-01-02)
+
+The same gap on aarch64, closed in the same order; every kernel gives the bits of the reference, in
+exact and fast mode alike:
+
+- `InferQ8KQuantizeRow` in plain NEON: 135 ns per block of 256 activations instead of 2,115 (M5 Pro),
+  68 instead of 2,048 (Snapdragon X).
+- `InferKPanel4x4` for a prompt: four weight rows times four activation rows with SMMLA, on CPUs with
+  FEAT_I8MM (`HasArmI8mm`). `InferKPanelUnpack` unpacks the weights per call, `InferKPanelPair`
+  interleaves the activation rows in place. Used from 12 token rows on: with four rows the unpacking
+  cost more than it saved (7.2 against 4.3 ns per block on the M5 Pro).
+- `InferQ4KDotRows4` / `InferQ6KDotRows4` for one token at a time, and for what the panels leave: four
+  weight rows times one activation row with SDOT. Without I8MM they serve the prompt too, as fast as
+  the two-row kernels did.
+
+Medians of five rounds in tokens/s, the programs alternating; Qwen3-0.6B Q4_K_M, 512 prompt tokens,
+then the decode at depth 512 (64 new tokens, 32 on the laptop), half-float KV cache, llama.cpp b12977
+(its official macOS and Windows arm64 packages) on the CPU alone:
+
+| Device | Threads | Prefill: before | now | llama.cpp | Ratio | Decode: before | now | llama.cpp | Ratio |
+|---|---|---|---|---|---|---|---|---|---|
+| M5 Pro | 1 | 91.2 | 221.7 | 220.3 | 1.01 | 45.9 | 57.3 | 65.9 | 0.87 |
+| | 6 | 458 | 1,113 | 1,068 | 1.04 | 117.0 | 156.7 | 185.0 | 0.85 |
+| | 12 | 749 | 1,723 | 1,727 | 1.00 | 106.1 | 134.1 | 222.4 | 0.60 |
+| Snapdragon X | 8 | 343 | 890 | 985 | 0.90 | 64.4 | 75.1 | 99.6 | 0.75 |
+
+The laptop clocks down under load: its rounds spread by 10 to 20 % in the prefill, and more in the
+decode of llama.cpp (63.7 to 100.3).
+
+What the measurements decided:
+
+- *The M5 Pro runs half as many SMMLA per cycle as SDOT* (1.7 and 3.4 measured, in a loop of
+  nothing else): the matrix instruction, with twice the products, gains nothing by itself there. The gain of the 4 x 4 kernel comes from unpacking
+  and loading less often.
+- *Weight rows in memory order.* A first 4 x 1 kernel took one block of each of the four rows in turn:
+  faster on weights in the cache (5.2 instead of 6.4 ns per block), slower in the model (144 instead
+  of 153 tokens/s with 6 threads). Prefetching made it worse (139 and 137). One row after the other,
+  with the double arithmetic for the four rows afterwards, is faster in both.
+- *`ld1 {v2.h}[0]` keeps the rest of the register* and so waits for its last value: the double
+  arithmetic took 8.5 cycles per block and row, 2.5 with `ldr h2`.
+- *Not the attention, for the rest of the decode gap:* from depth 16 to 1,024 a token of ours gets
+  10.2 ms slower on one thread, one of llama.cpp 12.6 ms. What is left is in `Linear`, and grows with the
+  threads: 1,024 x 1,024 Q4_K weights in the cache take 25 us with one thread, 6.5 with 6 and 11.6
+  with 12 (see the next section).
+
+### One token row: fewer, larger work items (2027-01-02)
+
+A `Linear` handed its outputs to the threads in tiles of 16, each of them a work item to be claimed:
+64 items for 1,024 outputs, of about a microsecond or less each, in every one of the roughly 200
+such steps of a token (128 and 192 items for the wider ones). With one token row it now makes at most four items per thread
+(`ONE_ROW_ITEMS`), still claimed by whoever is free; several rows at once, as in a
+prompt, keep the tiles. This concerns every
+weight format, and no result changes: the tiles are the same.
+
+Decode of Qwen3-0.6B Q4_K_M at depth 512 in tokens/s, half-float KV cache, medians of five rounds
+with the programs alternating. "1", "2" and "4" are the items per thread:
+
+| M5 Pro, threads | tiles (before) | 1 | 2 | 4 (now) | llama.cpp b13895 | now / llama.cpp |
+|---|---|---|---|---|---|---|
+| 4 | 130.9 | 167.8 | 164.5 | 162.0 | 160.7 | 1.01 |
+| 6 | 152.8 | 189.6 | 186.2 | 184.0 | 185.3 | 0.99 |
+| 8 | 136.8 | 189.3 | 185.8 | 184.3 | 204.4 | 0.90 |
+| 10 | 143.5 | 197.5 | 193.5 | 191.1 | 221.0 | 0.86 |
+| 12 | 137.1 | 191.5 | 190.4 | 186.1 | 220.5 | 0.84 |
+| 18 | 101.4 | 183.4 | 175.8 | 151.5 | 178.9 | 0.85 |
+
+(The column "1" comes from a run of its own a few minutes earlier.) The i9-14900K, with 8 P and 16
+E cores, 128 new tokens; Qwen3-30B-A3B three rounds and 32 new tokens:
+
+| i9-14900K | Threads | tiles (before) | 1 | 2 | 4 (now) | b12977 | b13895 | now / b13895 |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | 8 | 104.9 | 109.1 | 110.6 | 110.6 | 109.0 | 108.7 | 1.02 |
+| | 16 | 97.4 | 83.9 | 97.2 | 99.0 | 100.4 | 100.5 | 0.99 |
+| | 22 | 94.6 | 87.4 | 95.1 | 93.2 | 106.5 | 104.7 | 0.89 |
+| Qwen3-30B-A3B Q4_K_M | 16 | 23.3 | 19.2 | 22.4 | 23.3 | 23.3 | 23.2 | 1.00 |
+
+- *One item per thread is best on the Mac and worst on the i9:* there it costs up to 18 % as soon as
+  E cores take part, because every `Linear` then waits for the slowest core. Four items cost the i9
+  nothing beyond the spread and keep most of the gain on the Mac, except with 18 threads.
+- *Dropped:* an even split into exactly as many items as intended (rounding up leaves 1,024 outputs
+  on 18 threads with 16 items); it differed from the rounded one by less than the spread on both
+  machines.
+
+The newer llama.cpp (b13895, 2027-01-01) reads prompts faster on the i9 than b12977, which the
+sections above compare with: Qwen3-0.6B Q4_K_M 1,613, 1,762 and 1,824 tokens/s with 8, 16 and 22
+threads instead of 1,268, 1,464 and 1,347; ours are at 813, 1,025 and 1,169, a ratio of 0.50, 0.58
+and 0.64. With Qwen3-30B-A3B and 16 threads it is 148.0 against our 148.8.
+
 ### After that — as needed
 
 Reranker (BGE-Reranker), sparse/ColBERT output of BGE-M3, Qwen3-Embedding; for further
