@@ -232,6 +232,9 @@ type
     /// true: the Q8_K rows are quantized two per item, and those of whole groups
     // of four interleaved for InferKPanel4x4
     Panel: boolean;
+    /// the whole groups of four rows once more, for InferQ4KGroupX4 and
+    // InferQ6KGroupX4: nil without the kernel
+    Xg: PInferBlockXGroup;
   end;
 
   /// the reference backend on all cores, with the SIMD kernels of this CPU
@@ -258,6 +261,7 @@ type
     fKeep: PIntegerArray;
     fXq: array of TInferBlockQ8_0;
     fXk: array of TInferBlockQ8_K;
+    fXg: TByteDynArray; // TInferBlockXGroup, aligned by AlignGroups
     fDx: TDoubleDynArray;
     fDxs: TSingleDynArray;
     fSx: TDoubleDynArray;
@@ -2412,6 +2416,25 @@ begin
     inherited RunItems(aJob, aCount);
 end;
 
+/// activation block aBlock of a job with Xg
+function GroupBlock(const aJob: TInferLinearJob; aBlock: PtrInt): PInferBlockXGroup;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  result := aJob.Xg;
+  inc(result, aBlock);
+end;
+
+/// room for aCount grouped activation blocks, from a cache line on
+function AlignGroups(var aBuffer: TByteDynArray; aCount: PtrInt): PInferBlockXGroup;
+begin
+  if length(aBuffer) < aCount * SizeOf(TInferBlockXGroup) + 63 then
+  begin
+    aBuffer := nil; // nothing to keep
+    SetLength(aBuffer, aCount * SizeOf(TInferBlockXGroup) + 63);
+  end;
+  result := pointer((PtrUInt(pointer(aBuffer)) + 63) and not PtrUInt(63));
+end;
+
 procedure LinearQuantizeRow(const aJob: TInferLinearJob; aRow: PtrInt);
 var
   b, first, j: PtrInt;
@@ -2422,6 +2445,8 @@ begin
   begin
     InferQuantizeRowQ8_K(@aJob.X^[aRow * aJob.InCount], aJob.InCount,
       @aJob.Xk^[first]);
+    if (aJob.Xg <> nil) and (aRow < aJob.Rows and not 3) then
+      InferKGroupRow(@aJob.Xk^[first], aJob.Blocks, GroupBlock(aJob, first));
     exit;
   end;
   InferQuantizeRowQ8_0(@aJob.X^[aRow * aJob.InCount], aJob.InCount,
@@ -2492,6 +2517,84 @@ begin
     end;
     for r := 0 to n - 1 do
       aJob.Y^[(r0 + r) * aJob.OutCount + aOut] := aBias + acc[r];
+    inc(r0, n);
+  end;
+end;
+
+const
+  /// LinearKGroups: what it takes at a time, for the L1 cache - with 16 outputs
+  // 26 KB of weights and 20 KB of activations
+  G_BLOCKS = 4;
+  G_ROWS = 16;
+  /// token rows per unpacking of the weights
+  G_MAXROWS = 512;
+
+/// outputs aFirst .. aLast (at most TILE) of a job with Xg, for the whole groups
+// of four token rows - the bits of DotK
+procedure LinearKGroups(const aJob: TInferLinearJob; aFirst, aLast: PtrInt);
+var
+  r, r0, r1, n, b, nb, size, rows, o, outs, step: PtrInt;
+  kernel: TInferKGroupX4;
+  u: PInferBlockKGroup;
+  x: PInferBlockXGroup;
+  bias: double;
+  acc: array[0..TILE - 1, 0..G_MAXROWS - 1] of double;
+  buf: array[0..TILE * G_BLOCKS * SizeOf(TInferBlockKGroup) + 31] of byte;
+
+  function Weights(aOut: PtrInt): PInferBlockKGroup;
+  begin
+    result := u;
+    inc(result, aOut * G_BLOCKS);
+  end;
+
+begin
+  u := pointer((PtrUInt(@buf) + 31) and not PtrUInt(31));
+  if aJob.W.DType = idtQ4_K then
+    kernel := InferQ4KGroupX4
+  else
+    kernel := InferQ6KGroupX4;
+  size := INFER_DTYPE_SIZE[aJob.W.DType];
+  step := aJob.Blocks * SizeOf(TInferBlockXGroup);
+  outs := aLast - aFirst + 1;
+  rows := aJob.Rows and not 3;
+  r0 := 0;
+  while r0 < rows do
+  begin
+    n := MinPtrInt(rows - r0, G_MAXROWS);
+    for o := 0 to outs - 1 do
+      FillCharFast(acc[o], n * SizeOf(double), 0);
+    b := 0;
+    while b < aJob.Blocks do
+    begin
+      nb := MinPtrInt(aJob.Blocks - b, G_BLOCKS);
+      for o := 0 to outs - 1 do
+        InferKGroupUnpack(@PByteArray(aJob.W.Data)^[
+          ((aFirst + o) * aJob.Blocks + b) * size], aJob.W.DType, nb, Weights(o));
+      r1 := 0;
+      while r1 < n do
+      begin
+        for o := 0 to outs - 1 do
+        begin
+          r := r1;
+          while r < MinPtrInt(r1 + G_ROWS, n) do
+          begin
+            x := GroupBlock(aJob, (r0 + r) * aJob.Blocks + b);
+            kernel(Weights(o), x, nb, @acc[o, r], step);
+            inc(r, 4);
+          end;
+        end;
+        inc(r1, G_ROWS);
+      end;
+      inc(b, nb);
+    end;
+    for o := 0 to outs - 1 do
+    begin
+      bias := 0;
+      if aJob.Bias <> nil then
+        bias := aJob.Bias^[aFirst + o];
+      for r := 0 to n - 1 do
+        aJob.Y^[(r0 + r) * aJob.OutCount + aFirst + o] := bias + acc[o, r];
+    end;
     inc(r0, n);
   end;
 end;
@@ -2682,8 +2785,8 @@ begin
   if aJob.W.DType in [idtQ4_K, idtQ6_K] then
   begin
     // K-quants, by what this CPU has kernels for: whole groups of four rows
-    // first (four outputs at once, or one), then four outputs per row, then one
-    // output and two rows or one
+    // first (the outputs of the tile, four of them or one at a time), then four
+    // outputs per row, then one output and two rows or one
     nb := aJob.Blocks;
     if aJob.W.DType = idtQ4_K then
     begin
@@ -2706,6 +2809,12 @@ begin
         r := aJob.Rows and not 3;
         if o and 3 = 0 then // TILE is a multiple of 4
           LinearKPanel(aJob, o, MinPtrInt(o + 3, oEnd));
+      end
+      else if aJob.Xg <> nil then
+      begin
+        r := aJob.Rows and not 3;
+        if o = aTile * TILE then
+          LinearKGroups(aJob, o, oEnd);
       end
       else if Assigned(InferKDotX4) and (aJob.Rows >= 4) then
       begin
@@ -2954,11 +3063,12 @@ var
   job: TInferLinearJob;
   xq: array of TInferBlockQ8_0;
   xk: array of TInferBlockQ8_K;
+  xg: TByteDynArray;
   dx: TDoubleDynArray;
   dxs: TSingleDynArray;
   sx: TDoubleDynArray;
   r, t, n: PtrInt;
-  kq: boolean;
+  kq, groups: boolean;
 begin
   if not (w.DType in [idtF32, idtQ8_0, idtQ4_0, idtQ5_0, idtQ4_K, idtQ6_K,
      idtMXFP4, idtQ5_1]) or
@@ -2988,6 +3098,10 @@ begin
     job.Fp32 := not fExact and Assigned(InferDotsF32) and (aIn > 0) and
       (aIn and 15 = 0);
   job.Panel := kq and (aRows >= PANEL_ROWS) and Assigned(InferKPanel4x4);
+  job.Xg := nil;
+  groups := kq and not job.Panel and (aRows >= 4) and
+    (((w.DType = idtQ4_K) and Assigned(InferQ4KGroupX4)) or
+     ((w.DType = idtQ6_K) and Assigned(InferQ6KGroupX4)));
   n := (aOut + TILE - 1) div TILE;
   if (Int64(aRows) * aIn * aOut >= PARALLEL_MIN) and fBusy.TryLock then
   try
@@ -2997,6 +3111,8 @@ begin
       if length(fXk) < aRows * job.Blocks then
         SetLength(fXk, aRows * job.Blocks);
       job.Xk := pointer(fXk);
+      if groups then
+        job.Xg := AlignGroups(fXg, (aRows and not 3) * job.Blocks);
     end
     else if w.DType <> idtF32 then
     begin
@@ -3036,6 +3152,8 @@ begin
   begin
     SetLength(xk, aRows * job.Blocks);
     job.Xk := pointer(xk);
+    if groups then
+      job.Xg := AlignGroups(xg, (aRows and not 3) * job.Blocks);
     if job.Panel then
       for r := 0 to (aRows - 1) shr 1 do
         LinearQuantizePair(job, r)
@@ -3794,14 +3912,61 @@ const
   /// elements per SwiGlu work item: a decoded token has a few of them
   SWIGLU_ITEM = 1024;
 
+/// TInferCpuBackend.RmsNorm with InferRowSquares4 and InferScaleRow - its bits
+procedure RmsNormKernels(x: PSingleArray; aRows, aCols: PtrInt; w: PSingleArray;
+  const aEps: double; y: PSingleArray);
+var
+  r, i, c, n, fours, eights: PtrInt;
+  sums: array[0..3] of double;
+  a, inv: double;
+  xr, yr: PSingleArray;
+  v: single;
+begin
+  eights := aCols and not 7;
+  r := 0;
+  while r < aRows do
+  begin
+    n := MinPtrInt(4, aRows - r);
+    fours := 0;
+    FillCharFast(sums, SizeOf(sums), 0);
+    if n = 4 then
+    begin
+      fours := aCols and not 3;
+      InferRowSquares4(@x^[r * aCols], aCols * SizeOf(single), fours, @sums);
+    end;
+    for i := 0 to n - 1 do
+    begin
+      xr := @x^[(r + i) * aCols];
+      yr := @y^[(r + i) * aCols];
+      for c := fours to aCols - 1 do
+      begin
+        a := xr^[c];
+        sums[i] := sums[i] + a * a;
+      end;
+      inv := 1 / Sqrt(sums[i] / aCols + aEps);
+      InferScaleRow(pointer(xr), inv, pointer(w), eights, pointer(yr));
+      for c := eights to aCols - 1 do
+      begin
+        v := xr^[c] * inv;
+        yr^[c] := w^[c] * v;
+      end;
+    end;
+    inc(r, n);
+  end;
+end;
+
 procedure TInferCpuFastBackend.RmsNormRows(aItem: integer);
 var
   first: PtrInt;
 begin
   // the reference arithmetic, each row on one thread: bit-identical
   first := PtrInt(aItem) * RMSNORM_ROWS;
-  inherited RmsNorm(@fX^[first * fCols], MinPtrInt(RMSNORM_ROWS, fRows - first),
-    fCols, fGamma, fEps, @fY^[first * fCols]);
+  if Assigned(InferRowSquares4) then
+    RmsNormKernels(@fX^[first * fCols], MinPtrInt(RMSNORM_ROWS, fRows - first),
+      fCols, fGamma, fEps, @fY^[first * fCols])
+  else
+    inherited RmsNorm(@fX^[first * fCols], MinPtrInt(RMSNORM_ROWS, fRows - first),
+      fCols, fGamma, fEps, @fY^[first * fCols]);
 end;
 
 procedure TInferCpuFastBackend.RmsNorm(x: PSingleArray; aRows, aCols: PtrInt;
@@ -3810,7 +3975,10 @@ begin
   if (aRows < 2 * RMSNORM_ROWS) or (aRows * aCols < 8192) or
      not fBusy.TryLock then
   begin
-    inherited RmsNorm(x, aRows, aCols, w, aEps, y);
+    if Assigned(InferRowSquares4) then
+      RmsNormKernels(x, aRows, aCols, w, aEps, y)
+    else
+      inherited RmsNorm(x, aRows, aCols, w, aEps, y);
     exit;
   end;
   try

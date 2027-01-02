@@ -93,6 +93,9 @@ type
     procedure LinearOneRowSplits;
     /// the kernel for four activation rows: the doubles of the reference
     procedure KernelKX4MatchesReference;
+    /// InferQ4KGroupX4 / InferQ6KGroupX4: the bits of InferDotQ4K / InferDotQ6K,
+    // also with large quants and scales
+    procedure KernelKGroupsMatchReference;
     /// InferQ4KDotRows4 / InferQ6KDotRows4 and InferKPanel4x4 (ARM): the bits of
     // InferDotQ4K / InferDotQ6K for up to 35 blocks, in one call and in two that
     // add to the same accumulators
@@ -841,6 +844,74 @@ begin
     end;
 end;
 
+procedure TTestInferFast.KernelKGroupsMatchReference;
+const
+  TYPES: array[0..1] of TInferDType = (idtQ4_K, idtQ6_K);
+var
+  t, nb, r, full: PtrInt;
+  x: TSingleDynArray;
+  xk: array of TInferBlockQ8_K;
+  xg: array of TInferBlockXGroup;
+  u: array of TInferBlockKGroup;
+  wq: RawByteString;
+  kernel: TInferKGroupX4;
+  acc: array[0..3] of double;
+  ref: double;
+begin
+  CheckEqual(ord(Assigned(InferQ4KGroupX4)), ord(InferQ8KernelName = 'avx2'),
+    'every AVX2 CPU has the Q4_K group kernel');
+  {$ifdef CPUX64}
+  CheckEqual(ord(Assigned(InferQ6KGroupX4)), ord((InferQ8KernelName = 'avx2') and
+    (cfAVXVNNI in CpuFeatures)), 'Q6_K group kernel with AVX-VNNI');
+  {$endif CPUX64}
+  AddConsole('K group kernels: Q4_K %, Q6_K %', [BOOL_STR[Assigned(InferQ4KGroupX4)],
+    BOOL_STR[Assigned(InferQ6KGroupX4)]]);
+  for t := 0 to high(TYPES) do
+  begin
+    if TYPES[t] = idtQ4_K then
+      kernel := InferQ4KGroupX4
+    else
+      kernel := InferQ6KGroupX4;
+    if not Assigned(kernel) then
+      continue;
+    for full := 0 to 1 do // 1: large quants and group scales, all of one sign
+      for nb := 1 to 9 do
+      begin
+        Fill(x, 4 * nb * 256, 2100 + nb, 3);
+        if full = 1 then
+          for r := 0 to high(x) do
+            x[r] := 3; // every activation quant -127
+        SetLength(xk, 4 * nb);
+        InferQuantizeRowQ8_K(pointer(x), length(x), pointer(xk));
+        SetLength(xg, 4 * nb);
+        InferKGroupRow(pointer(xk), 4 * nb, pointer(xg));
+        wq := RandomK(TYPES[t], 1, nb * 256, 2150 + nb + 20 * t);
+        if full = 1 then
+          for r := 0 to nb - 1 do
+            if TYPES[t] = idtQ4_K then // all but d and dmin, or but d
+              FillCharFast(PByteArray(wq)^[r * INFER_DTYPE_SIZE[idtQ4_K] + 4],
+                INFER_DTYPE_SIZE[idtQ4_K] - 4, 255)
+            else
+              FillCharFast(PByteArray(wq)^[r * INFER_DTYPE_SIZE[idtQ6_K]],
+                INFER_DTYPE_SIZE[idtQ6_K] - 2, 127);
+        SetLength(u, nb);
+        InferKGroupUnpack(pointer(wq), TYPES[t], nb, pointer(u));
+        for r := 0 to 3 do
+          acc[r] := 0;
+        kernel(pointer(u), pointer(xg), nb, @acc, nb * SizeOf(TInferBlockXGroup));
+        for r := 0 to 3 do
+        begin
+          if TYPES[t] = idtQ4_K then
+            ref := InferDotQ4K(pointer(wq), @xk[r * nb], nb)
+          else
+            ref := InferDotQ6K(pointer(wq), @xk[r * nb], nb);
+          CheckUtf8(PInt64(@acc[r])^ = PInt64(@ref)^, '% group x4, % blocks, row %: % <> %',
+            [INFER_DTYPE_NAME[TYPES[t]], nb, r, acc[r], ref]);
+        end;
+      end;
+  end;
+end;
+
 procedure TTestInferFast.KernelKRowsMatchReference;
 const
   TYPES: array[0..1] of TInferDType = (idtQ4_K, idtQ6_K);
@@ -932,12 +1003,14 @@ const
   // 20 and 33 blocks: beyond the 16 unpacked at a time, 71 and 130 rows beyond
   // the 64 of one pass, with rows left over from the four-row kernel - at 2
   // blocks the row unpacked for the first pass serves the second too
-  SHAPES: array[0..8, 0..2] of integer = (
+  // 517 rows: beyond the 512 of one pass of LinearKGroups; the last two stay
+  // below the threshold of the pool, with buffers of their own
+  SHAPES: array[0..11, 0..2] of integer = (
     (1, 256, 1), (3, 512, 17), (37, 1024, 33), (5, 3072, 20), (64, 256, 40),
     (2, 513 * 256, 2), (71, 20 * 256, 3), (130, 33 * 256, 2),
-    (71, 512, 3));
+    (71, 512, 3), (517, 5 * 256, 18), (5, 256, 3), (6, 5 * 256, 4));
 var
-  i, k, r, o, rows, nin, nout, nb: PtrInt;
+  i, k, v, r, o, rows, nin, nout, nb: PtrInt;
   mine, pascal: TIntegerDynArray;
   xk, xk2: array of TInferBlockQ8_K;
   x, x2, bias, y1, y2, y3, wf: TSingleDynArray;
@@ -945,6 +1018,7 @@ var
   kind: TInferDType;
   cmp: TInferCompare;
   k2: TInferKSums2;
+  g4, g6: TInferKGroupX4;
 begin
   for k := 0 to 1 do
   begin
@@ -974,6 +1048,28 @@ begin
       // the fast backend computes K-quants in the exact arithmetic too
       CheckUtf8(SameBits(pointer(y3), pointer(y1), rows * nout),
         '% fast % x % x %', [INFER_DTYPE_NAME[kind], rows, nin, nout]);
+      // the same as on a CPU without AVX-VNNI (v = 0) and without any group
+      // kernel (v = 1)
+      g4 := InferQ4KGroupX4;
+      g6 := InferQ6KGroupX4;
+      if Assigned(g4) then
+      try
+        InferQ6KGroupX4 := nil;
+        InferQ4KGroupX4 := InferQ4KGroupX4NoVnni;
+        for v := 0 to 1 do
+        begin
+          FillCharFast(pointer(y3)^, rows * nout * SizeOf(single), 0);
+          fFast.Linear(pointer(x), rows, nin, InferWeight(pointer(wq), kind), nout,
+            pointer(bias), pointer(y3));
+          CheckUtf8(SameBits(pointer(y3), pointer(y1), rows * nout),
+            '% without group kernels (%) % x % x %',
+            [INFER_DTYPE_NAME[kind], v, rows, nin, nout]);
+          InferQ4KGroupX4 := nil;
+        end;
+      finally
+        InferQ4KGroupX4 := g4;
+        InferQ6KGroupX4 := g6;
+      end;
       // the kernel of this CPU (NEON, AVX2) gives the ints of the Pascal one
       nb := nin div 256;
       SetLength(xk, nb);
@@ -2129,10 +2225,11 @@ end;
 
 procedure TTestInferFast.DecoderNormAndSwiGlu;
 const
-  // rows, cols: below, at and above the parallel thresholds; 128 = a head
-  NORMS: array[0..6, 0..1] of integer = (
+  // rows, cols: below, at and above the parallel thresholds; 128 = a head;
+  // 1003: columns left over from the lanes
+  NORMS: array[0..7, 0..1] of integer = (
     (1, 1024), (7, 1024), (8, 1024), (9, 1024), (200, 1024), (16, 128),
-    (3200, 128));
+    (3200, 128), (9, 1003));
   // 3000: in parallel, with a partial last slice
   GLUS: array[0..6] of integer = (1, 1000, 2047, 2048, 3000, 3072, 200 * 3072);
   ROPES: array[0..4] of integer = (1, 7, 8, 9, 200);
@@ -2142,7 +2239,27 @@ var
   sum, a: double;
   silu, gc, uc, alpha: single;
   cmp: TInferCompare;
+  sums: array[0..3] of double;
 begin
+  // the sums of the squares in double: rounded to single the order of the
+  // columns would not show
+  CheckEqual(ord(Assigned(InferRowSquares4)), ord(InferQ8KernelName = 'avx2'),
+    'every AVX2 CPU has the RmsNorm kernels');
+  if Assigned(InferRowSquares4) then
+  begin
+    Fill(x, 4 * 1004, 890, 4);
+    InferRowSquares4(pointer(x), 1004 * SizeOf(single), 1004, @sums);
+    for r := 0 to 3 do
+    begin
+      sum := 0;
+      for c := 0 to 1003 do
+      begin
+        a := x[r * 1004 + c];
+        sum := sum + a * a;
+      end;
+      Check(PInt64(@sum)^ = PInt64(@sums[r])^, 'squares of four rows');
+    end;
+  end;
   for i := 0 to high(NORMS) do
   begin
     rows := NORMS[i, 0];

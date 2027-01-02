@@ -6614,7 +6614,8 @@ Prefill of 512 tokens in tokens/s, medians of three rounds as above, all columns
 | | 22 | 648 | 804 | 1,151 | 1,340 | 0.86 |
 | Qwen3-30B-A3B Q4_K_M | 16 | 83.1 | 105.7 | 145.3 | 139.5 | 1.04 |
 
-The decode uses the one-row kernels of step 1 and did not change beyond the spread of the rounds.
+Step 3 below replaces `InferKDotX4` for Q4_K, and for Q6_K on CPUs with AVX-VNNI. The decode uses
+the one-row kernels of step 1 and did not change beyond the spread of the rounds.
 Tried and dropped: the token rows in chunks of 16 (1 %, with the two-row kernel), and prefetching
 the next four rows (Qwen3-0.6B 3 to 6 % faster, Qwen3-30B-A3B 1 % slower, E cores slower).
 
@@ -6703,8 +6704,69 @@ E cores, 128 new tokens; Qwen3-30B-A3B three rounds and 32 new tokens:
 
 The newer llama.cpp (b13895, 2027-01-01) reads prompts faster on the i9 than b12977, which the
 sections above compare with: Qwen3-0.6B Q4_K_M 1,613, 1,762 and 1,824 tokens/s with 8, 16 and 22
-threads instead of 1,268, 1,464 and 1,347; ours are at 813, 1,025 and 1,169, a ratio of 0.50, 0.58
-and 0.64. With Qwen3-30B-A3B and 16 threads it is 148.0 against our 148.8.
+threads instead of 1,268, 1,464 and 1,347. Ours were at 813, 1,025 and 1,169 at this point, a ratio
+of 0.50, 0.58 and 0.64, and at 148.8 against 148.0 with Qwen3-30B-A3B and 16 threads; the next
+section has the state after it.
+
+### Q4_K and Q6_K on AVX2, step 3: grouped blocks, AVX-VNNI, RMSNorm (2027-01-02)
+
+*What makes b13895 faster*, measured first: Qwen3-0.6B Q4_K_M on the i9-14900K, `llama-bench -p 512
+-n 0`, official Windows CPU builds, medians of three in tokens/s. `alderlake` and `haswell` are two
+of the CPU libraries of the build, the first being the one it picks on this CPU:
+
+| | 1 thread | 16 threads |
+|---|---|---|
+| b12977, `alderlake` | 190.8 | 1,450 |
+| b13895, `alderlake` | 247.7 | 1,778 |
+| b13895, `haswell` | 187.0 | 1,419 |
+| b13895, `alderlake`, `--repack 0` | 202.5 | 1,308 |
+| b13895, `alderlake`, `GGML_CPU_TILED_MM=0` | 208.0 | 1,597 |
+| b13895, `alderlake`, both | 98.6 | 844 |
+| b13895, `alderlake`, `-fa off` | 187.6 | 1,155 |
+
+So the gain over b12977 comes with the library for CPUs with AVX-VNNI; without it b13895 is as fast
+as its predecessor. Our own prefill spent 76 % of its time in `Linear` with one thread, 16 % in the
+attention and 6 % in RMSNorm.
+
+*The kernels.* `InferKGroupUnpack` and `InferKGroupRow` put weights and activations into the same
+order: each 32-bit lane of a vector holds four quants of one group, so that a group scale is
+applied to sums of its products, no longer to every pair of them. `InferQ4KGroupX4` and `InferQ6KGroupX4` multiply that with four
+token rows, with `vpdpbusd` on CPUs with AVX-VNNI; Q4_K has a variant for AVX2 alone, Q6_K without
+AVX-VNNI stays with `InferKDotX4` of step 2. The sums per block are the exact int32 ones, the double
+arithmetic after them is that of the reference in its order, without FMA: the results keep their
+bits. Kernel alone, four blocks and 64 rows, ns per block and row:
+
+| | step 2 | AVX2 | AVX-VNNI |
+|---|---|---|---|
+| Q4_K, P core | 2.75 | 2.13 | 1.91 |
+| Q6_K, P core | 2.74 | - | 2.13 |
+| Q4_K, E core | 9.52 | 6.94 | 6.58 |
+| Q6_K, E core | 9.53 | - | 7.75 |
+
+- *Aligned activation blocks:* 320 bytes from a cache line on instead of the 292 of a Q8_K block
+  made the kernel 16 to 23 % faster on the P core.
+- *In pieces that stay in the L1 cache:* the first version took all rows of a prompt for one output
+  after the other and gained only 12 to 18 % in the model. Now it is four blocks, 16 rows and the 16
+  outputs of a tile at a time.
+- *RMSNorm* has AVX2 kernels for the sums of squares of four rows (`InferRowSquares4`) and for the
+  scaling (`InferScaleRow`), with the bits of the Pascal code: about 1 % of the prefill instead
+  of 6. NEON still runs the Pascal code.
+
+512 prompt tokens, decode at depth 512, half-float KV cache, tokens/s, medians of five rounds
+(three with one thread and for Qwen3-30B-A3B), the programs alternating; Windows 11, FPC 3.2.4,
+"before" with the kernels of step 2 and the work items of the previous section:
+
+| Model | Threads | Prefill: before | now | b13895 | Ratio | Decode: before | now | b13895 | Ratio |
+|---|---|---|---|---|---|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | 1 | 122.7 | 183.3 | 253.0 | 0.72 | 25.0 | 23.7 | 27.7 | 0.86 |
+| | 8 | 792 | 1,164 | 1,605 | 0.73 | 105.9 | 111.9 | 105.8 | 1.06 |
+| | 16 | 1,033 | 1,419 | 1,786 | 0.79 | 95.3 | 101.5 | 104.5 | 0.97 |
+| | 22 | 1,161 | 1,529 | 1,854 | 0.82 | 96.7 | 98.1 | 108.1 | 0.91 |
+| Qwen3-30B-A3B Q4_K_M | 16 | 147.4 | 183.3 | 148.0 | 1.24 | 23.6 | 23.6 | 23.8 | 0.99 |
+
+The decode does not use the new kernels for the weights; its differences between "before" and "now"
+are within or near the spread of the rounds. With one thread `Linear` now takes about 75 % of the
+prefill and the attention about 21 %: the next candidate, for the dense models.
 
 ### After that — as needed
 

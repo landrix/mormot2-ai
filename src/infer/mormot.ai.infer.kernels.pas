@@ -83,6 +83,51 @@ type
   TInferKDotX4 = procedure(w: PInferBlockKUnpacked; x: pointer; aBlocks: PtrInt;
     aAcc: PDoubleArray; aXStride: PtrInt);
 
+  /// a Q4_K or Q6_K block unpacked for TInferKGroupX4, as TInferBlockKUnpacked
+  // but for the order of the quants: 32-bit lane g of vector j (of 32 bytes,
+  // j = 0..3) holds the quants 4 * j .. 4 * j + 3 of group g, that of vector
+  // 4 + j those of group 8 + g, so a lane adds up one group and is scaled once
+  TInferBlockKGroup = packed record
+    qs: array[0..255] of byte;
+    /// the scales of the 16 groups: 0..3, 8..11, 4..7, 12..15
+    scales: array[0..15] of smallint;
+    /// the scales in order - Q4_K: twice, as two int16
+    wide: array[0..15] of integer;
+    mins: array[0..15] of smallint;
+    d, dmin: double;
+    fold: array[0..1] of Int64;
+  end;
+  PInferBlockKGroup = ^TInferBlockKGroup;
+
+  /// a Q8_K activation block in the order of TInferBlockKGroup, 320 bytes: at
+  // an address divisible by 32 no vector of it crosses a cache line
+  TInferBlockXGroup = packed record
+    qs: array[0..255] of shortint;
+    bsums: array[0..15] of smallint;
+    d: single;
+    _pad: array[0..6] of single;
+  end;
+  PInferBlockXGroup = ^TInferBlockXGroup;
+
+  /// unpack aBlocks blocks of a Q4_K or Q6_K weight row
+  TInferKGroupUnpack = procedure(w: pointer; aType: TInferDType; aBlocks: PtrInt;
+    y: PInferBlockKGroup);
+  /// aBlocks activation blocks in the order of the groups
+  TInferKGroupRow = procedure(x: PInferBlockQ8_K; aBlocks: PtrInt;
+    y: PInferBlockXGroup);
+  /// TInferKDotX4 over grouped blocks: the same bits
+  TInferKGroupX4 = procedure(w: PInferBlockKGroup; x: PInferBlockXGroup;
+    aBlocks: PtrInt; aAcc: PDoubleArray; aXStride: PtrInt);
+
+  /// aSums[i] := the sum of the squares of row i, in double and in the order of
+  // the columns, for four rows aStride bytes apart; aCols a multiple of 4
+  TInferRowSquares4 = procedure(x: PSingle; aStride, aCols: PtrInt;
+    aSums: PDoubleArray);
+  /// y[i] := w[i] * single(x[i] * aFactor), the inner product in double - aCount
+  // a multiple of 8; y may be x
+  TInferScaleRow = procedure(x: PSingle; const aFactor: double; w: PSingle;
+    aCount: PtrInt; y: PSingle);
+
   /// a block of four Q4_K or Q6_K weight rows unpacked for TInferKPanel4x4
   // - Q6_K has no minimums: mins and dmin are neither set nor read
   TInferBlockKPanel = packed record
@@ -241,6 +286,18 @@ var
   // the kernels for one or two rows
   InferKUnpack: TInferKUnpack;
   InferKDotX4: TInferKDotX4;
+  /// the same over grouped blocks, taken before InferKDotX4: Q4_K with AVX2,
+  // faster with AVX-VNNI; Q6_K with AVX-VNNI only - nil without a kernel
+  InferQ4KGroupX4: TInferKGroupX4;
+  InferQ6KGroupX4: TInferKGroupX4;
+  /// the InferQ4KGroupX4 of CPUs with AVX2 but without AVX-VNNI, for tests
+  InferQ4KGroupX4NoVnni: TInferKGroupX4;
+  /// what they need, set whenever one of them is
+  InferKGroupUnpack: TInferKGroupUnpack;
+  InferKGroupRow: TInferKGroupRow;
+  /// the two passes of RmsNorm, nil without them: the bits of the reference
+  InferRowSquares4: TInferRowSquares4;
+  InferScaleRow: TInferScaleRow;
   /// four Q4_K or Q6_K weight rows against one activation row (a token at a
   // time), nil without them: the caller then works with the sums above
   InferQ4KDotRows4: TInferKDotRows4;
@@ -4710,6 +4767,817 @@ begin
   KDotX4Avx2Asm(args);
 end;
 
+/// KGroupRowAvx2 and KGroupUnpackAvx2 body: A = aFrom, aTo, aBlocks, aFromStep,
+// aToStep
+// - the 256 quants of every block, from 16 groups of 16 to the order of
+// TInferBlockKGroup; ymm0..ymm7
+procedure KTransposeAvx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     rcx, qword ptr [r11 + 16]
+        mov     rax, qword ptr [r11 + 24]
+        mov     rdx, qword ptr [r11 + 32]
+        test    rcx, rcx
+        jz      @done
+@block: vmovdqu ymm0, yword ptr [r8 + 0]      // groups 0 1
+        vmovdqu ymm1, yword ptr [r8 + 32]     // 2 3
+        vmovdqu ymm2, yword ptr [r8 + 64]     // 4 5
+        vmovdqu ymm3, yword ptr [r8 + 96]     // 6 7
+        vperm2i128 ymm4, ymm0, ymm2, 20H // 0 4
+        vperm2i128 ymm5, ymm0, ymm2, 31H // 1 5
+        vperm2i128 ymm6, ymm1, ymm3, 20H // 2 6
+        vperm2i128 ymm7, ymm1, ymm3, 31H // 3 7
+        vpunpckldq ymm0, ymm4, ymm5
+        vpunpckhdq ymm1, ymm4, ymm5
+        vpunpckldq ymm2, ymm6, ymm7
+        vpunpckhdq ymm3, ymm6, ymm7
+        vpunpcklqdq ymm4, ymm0, ymm2
+        vpunpckhqdq ymm5, ymm0, ymm2
+        vpunpcklqdq ymm6, ymm1, ymm3
+        vpunpckhqdq ymm7, ymm1, ymm3
+        vmovdqu yword ptr [r9 + 0], ymm4
+        vmovdqu yword ptr [r9 + 32], ymm5
+        vmovdqu yword ptr [r9 + 64], ymm6
+        vmovdqu yword ptr [r9 + 96], ymm7
+        vmovdqu ymm0, yword ptr [r8 + 128]      // groups 8 9
+        vmovdqu ymm1, yword ptr [r8 + 160]     // 10 11
+        vmovdqu ymm2, yword ptr [r8 + 192]     // 12 13
+        vmovdqu ymm3, yword ptr [r8 + 224]     // 14 15
+        vperm2i128 ymm4, ymm0, ymm2, 20H // 8 12
+        vperm2i128 ymm5, ymm0, ymm2, 31H // 9 13
+        vperm2i128 ymm6, ymm1, ymm3, 20H // 10 14
+        vperm2i128 ymm7, ymm1, ymm3, 31H // 11 15
+        vpunpckldq ymm0, ymm4, ymm5
+        vpunpckhdq ymm1, ymm4, ymm5
+        vpunpckldq ymm2, ymm6, ymm7
+        vpunpckhdq ymm3, ymm6, ymm7
+        vpunpcklqdq ymm4, ymm0, ymm2
+        vpunpckhqdq ymm5, ymm0, ymm2
+        vpunpcklqdq ymm6, ymm1, ymm3
+        vpunpckhqdq ymm7, ymm1, ymm3
+        vmovdqu yword ptr [r9 + 128], ymm4
+        vmovdqu yword ptr [r9 + 160], ymm5
+        vmovdqu yword ptr [r9 + 192], ymm6
+        vmovdqu yword ptr [r9 + 224], ymm7
+        add     r8, rax
+        add     r9, rdx
+        sub     rcx, 1
+        jnz     @block
+@done:
+        vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        {$endif ABIWINX64}
+end;
+
+procedure KTransposeAvx2(aFrom, aTo: pointer; aBlocks, aFromStep, aToStep: PtrInt);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(aFrom);
+  args.A[1] := PtrInt(aTo);
+  args.A[2] := aBlocks;
+  args.A[3] := aFromStep;
+  args.A[4] := aToStep;
+  KTransposeAvx2Asm(args);
+end;
+
+/// TInferKGroupRow
+procedure KGroupRowAvx2(x: PInferBlockQ8_K; aBlocks: PtrInt; y: PInferBlockXGroup);
+var
+  b: PtrInt;
+begin
+  KTransposeAvx2(@x^.qs, y, aBlocks, SizeOf(x^), SizeOf(y^));
+  for b := 1 to aBlocks do
+  begin
+    PHash256(@y^.bsums)^ := PHash256(@x^.bsums)^;
+    y^.d := x^.d;
+    inc(x);
+    inc(y);
+  end;
+end;
+
+/// TInferKGroupUnpack, over the common form of KUnpackAvx2
+procedure KGroupUnpackAvx2(w: pointer; aType: TInferDType; aBlocks: PtrInt;
+  y: PInferBlockKGroup);
+const
+  // the groups as vpackssdw leaves their sums
+  PACKED_GROUP: array[0..15] of byte = (
+    0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15);
+var
+  u: TInferBlockKUnpacked;
+  b, i, s: PtrInt;
+begin
+  for b := 1 to aBlocks do
+  begin
+    KUnpackAvx2(w, aType, 1, @u);
+    KTransposeAvx2(@u.qs, y, 1, 0, 0);
+    for i := 0 to 15 do
+    begin
+      y^.scales[i] := u.scales[PACKED_GROUP[i], 0];
+      s := u.scales[i, 0];
+      if aType = idtQ4_K then
+        s := s * $10001; // both halves of a pair of int16 sums (s is 0..63)
+      y^.wide[i] := s;
+    end;
+    PHash256(@y^.mins)^ := PHash256(@u.mins)^;
+    y^.d := u.d;
+    y^.dmin := u.dmin;
+    y^.fold[0] := u.fold[0];
+    y^.fold[1] := u.fold[1];
+    inc(PByte(w), INFER_DTYPE_SIZE[aType]);
+    inc(y);
+  end;
+end;
+
+/// Q4KGroupX4Vnni body: A = w, x, aBlocks, aAcc, aXStride
+// - one grouped weight row against the four activation rows x + i * aXStride:
+// the exact int32 sums of every block, then the arithmetic of the reference as
+// in KDotX4Avx2; ymm0..ymm10
+procedure Q4KGroupX4VnniAsm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        vmovups oword ptr [r11 + 160], xmm8
+        vmovups oword ptr [r11 + 176], xmm9
+        vmovups oword ptr [r11 + 192], xmm10
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        // r8 = w, r9 rdx r10 rax = the four rows, rcx = aBlocks
+        mov     r8, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     rax, qword ptr [r11 + 32]
+        lea     rdx, [r9 + rax]
+        lea     r10, [r9 + rax * 2]
+        add     rax, r10
+        mov     rcx, qword ptr [r11 + 24]
+        vmovupd ymm10, yword ptr [rcx]
+        mov     rcx, qword ptr [r11 + 16]
+        test    rcx, rcx
+        jz      @done
+@block: vpxor   ymm0, ymm0, ymm0
+        vpxor   ymm1, ymm1, ymm1
+        vpxor   ymm2, ymm2, ymm2
+        vpxor   ymm3, ymm3, ymm3
+        vpxor   ymm4, ymm4, ymm4
+        vpxor   ymm5, ymm5, ymm5
+        vpxor   ymm6, ymm6, ymm6
+        vpxor   ymm7, ymm7, ymm7
+        // quants 0..3 of every group: 0..7 in ymm0..3, 8..15 in ymm4..7
+        vmovdqu ymm8, yword ptr [r8 + 0]
+        vmovdqu ymm9, yword ptr [r8 + 128]
+        // vpdpbusd ymm0, ymm8, yword ptr [r9 + 0]
+        db      0C4H, 0C2H, 3DH, 50H, 81H, 00H, 00H, 00H, 00H
+        // vpdpbusd ymm1, ymm8, yword ptr [rdx + 0]
+        db      0C4H, 0E2H, 3DH, 50H, 8AH, 00H, 00H, 00H, 00H
+        // vpdpbusd ymm2, ymm8, yword ptr [r10 + 0]
+        db      0C4H, 0C2H, 3DH, 50H, 92H, 00H, 00H, 00H, 00H
+        // vpdpbusd ymm3, ymm8, yword ptr [rax + 0]
+        db      0C4H, 0E2H, 3DH, 50H, 98H, 00H, 00H, 00H, 00H
+        // vpdpbusd ymm4, ymm9, yword ptr [r9 + 128]
+        db      0C4H, 0C2H, 35H, 50H, 0A1H, 80H, 00H, 00H, 00H
+        // vpdpbusd ymm5, ymm9, yword ptr [rdx + 128]
+        db      0C4H, 0E2H, 35H, 50H, 0AAH, 80H, 00H, 00H, 00H
+        // vpdpbusd ymm6, ymm9, yword ptr [r10 + 128]
+        db      0C4H, 0C2H, 35H, 50H, 0B2H, 80H, 00H, 00H, 00H
+        // vpdpbusd ymm7, ymm9, yword ptr [rax + 128]
+        db      0C4H, 0E2H, 35H, 50H, 0B8H, 80H, 00H, 00H, 00H
+        // quants 4..7 of every group: 0..7 in ymm0..3, 8..15 in ymm4..7
+        vmovdqu ymm8, yword ptr [r8 + 32]
+        vmovdqu ymm9, yword ptr [r8 + 160]
+        // vpdpbusd ymm0, ymm8, yword ptr [r9 + 32]
+        db      0C4H, 0C2H, 3DH, 50H, 81H, 20H, 00H, 00H, 00H
+        // vpdpbusd ymm1, ymm8, yword ptr [rdx + 32]
+        db      0C4H, 0E2H, 3DH, 50H, 8AH, 20H, 00H, 00H, 00H
+        // vpdpbusd ymm2, ymm8, yword ptr [r10 + 32]
+        db      0C4H, 0C2H, 3DH, 50H, 92H, 20H, 00H, 00H, 00H
+        // vpdpbusd ymm3, ymm8, yword ptr [rax + 32]
+        db      0C4H, 0E2H, 3DH, 50H, 98H, 20H, 00H, 00H, 00H
+        // vpdpbusd ymm4, ymm9, yword ptr [r9 + 160]
+        db      0C4H, 0C2H, 35H, 50H, 0A1H, 0A0H, 00H, 00H, 00H
+        // vpdpbusd ymm5, ymm9, yword ptr [rdx + 160]
+        db      0C4H, 0E2H, 35H, 50H, 0AAH, 0A0H, 00H, 00H, 00H
+        // vpdpbusd ymm6, ymm9, yword ptr [r10 + 160]
+        db      0C4H, 0C2H, 35H, 50H, 0B2H, 0A0H, 00H, 00H, 00H
+        // vpdpbusd ymm7, ymm9, yword ptr [rax + 160]
+        db      0C4H, 0E2H, 35H, 50H, 0B8H, 0A0H, 00H, 00H, 00H
+        // quants 8..11 of every group: 0..7 in ymm0..3, 8..15 in ymm4..7
+        vmovdqu ymm8, yword ptr [r8 + 64]
+        vmovdqu ymm9, yword ptr [r8 + 192]
+        // vpdpbusd ymm0, ymm8, yword ptr [r9 + 64]
+        db      0C4H, 0C2H, 3DH, 50H, 81H, 40H, 00H, 00H, 00H
+        // vpdpbusd ymm1, ymm8, yword ptr [rdx + 64]
+        db      0C4H, 0E2H, 3DH, 50H, 8AH, 40H, 00H, 00H, 00H
+        // vpdpbusd ymm2, ymm8, yword ptr [r10 + 64]
+        db      0C4H, 0C2H, 3DH, 50H, 92H, 40H, 00H, 00H, 00H
+        // vpdpbusd ymm3, ymm8, yword ptr [rax + 64]
+        db      0C4H, 0E2H, 3DH, 50H, 98H, 40H, 00H, 00H, 00H
+        // vpdpbusd ymm4, ymm9, yword ptr [r9 + 192]
+        db      0C4H, 0C2H, 35H, 50H, 0A1H, 0C0H, 00H, 00H, 00H
+        // vpdpbusd ymm5, ymm9, yword ptr [rdx + 192]
+        db      0C4H, 0E2H, 35H, 50H, 0AAH, 0C0H, 00H, 00H, 00H
+        // vpdpbusd ymm6, ymm9, yword ptr [r10 + 192]
+        db      0C4H, 0C2H, 35H, 50H, 0B2H, 0C0H, 00H, 00H, 00H
+        // vpdpbusd ymm7, ymm9, yword ptr [rax + 192]
+        db      0C4H, 0E2H, 35H, 50H, 0B8H, 0C0H, 00H, 00H, 00H
+        // quants 12..15 of every group: 0..7 in ymm0..3, 8..15 in ymm4..7
+        vmovdqu ymm8, yword ptr [r8 + 96]
+        vmovdqu ymm9, yword ptr [r8 + 224]
+        // vpdpbusd ymm0, ymm8, yword ptr [r9 + 96]
+        db      0C4H, 0C2H, 3DH, 50H, 81H, 60H, 00H, 00H, 00H
+        // vpdpbusd ymm1, ymm8, yword ptr [rdx + 96]
+        db      0C4H, 0E2H, 3DH, 50H, 8AH, 60H, 00H, 00H, 00H
+        // vpdpbusd ymm2, ymm8, yword ptr [r10 + 96]
+        db      0C4H, 0C2H, 3DH, 50H, 92H, 60H, 00H, 00H, 00H
+        // vpdpbusd ymm3, ymm8, yword ptr [rax + 96]
+        db      0C4H, 0E2H, 3DH, 50H, 98H, 60H, 00H, 00H, 00H
+        // vpdpbusd ymm4, ymm9, yword ptr [r9 + 224]
+        db      0C4H, 0C2H, 35H, 50H, 0A1H, 0E0H, 00H, 00H, 00H
+        // vpdpbusd ymm5, ymm9, yword ptr [rdx + 224]
+        db      0C4H, 0E2H, 35H, 50H, 0AAH, 0E0H, 00H, 00H, 00H
+        // vpdpbusd ymm6, ymm9, yword ptr [r10 + 224]
+        db      0C4H, 0C2H, 35H, 50H, 0B2H, 0E0H, 00H, 00H, 00H
+        // vpdpbusd ymm7, ymm9, yword ptr [rax + 224]
+        db      0C4H, 0E2H, 35H, 50H, 0B8H, 0E0H, 00H, 00H, 00H
+        // the group sums fit in int16 (16 * 15 * 127): one multiplication for all
+        vpackssdw ymm0, ymm0, ymm4
+        vpackssdw ymm1, ymm1, ymm5
+        vpackssdw ymm2, ymm2, ymm6
+        vpackssdw ymm3, ymm3, ymm7
+        vmovdqu ymm8, yword ptr [r8 + 256]
+        vpmaddwd ymm0, ymm0, ymm8
+        vpmaddwd ymm1, ymm1, ymm8
+        vpmaddwd ymm2, ymm2, ymm8
+        vpmaddwd ymm3, ymm3, ymm8
+        // the eight lanes of the four rows into [row 0, row 1, row 2, row 3]
+        vphaddd ymm0, ymm0, ymm1
+        vphaddd ymm2, ymm2, ymm3
+        vphaddd ymm0, ymm0, ymm2
+        vextracti128 xmm1, ymm0, 1
+        vpaddd  xmm0, xmm0, xmm1
+        // the same for the minimums times the activation group sums
+        vmovdqu ymm5, yword ptr [r8 + 352]
+        vpmaddwd ymm1, ymm5, yword ptr [r9 + 256]
+        vpmaddwd ymm2, ymm5, yword ptr [rdx + 256]
+        vpmaddwd ymm3, ymm5, yword ptr [r10 + 256]
+        vpmaddwd ymm4, ymm5, yword ptr [rax + 256]
+        vphaddd ymm1, ymm1, ymm2
+        vphaddd ymm3, ymm3, ymm4
+        vphaddd ymm1, ymm1, ymm3
+        vextracti128 xmm2, ymm1, 1
+        vpaddd  xmm1, xmm1, xmm2
+        vpand   xmm2, xmm1, oword ptr [r8 + 400]
+        vpsubd  xmm0, xmm0, xmm2         // Q6_K: part of the integer sum
+        vcvtdq2pd ymm0, xmm0
+        vcvtdq2pd ymm1, xmm1
+        vmovss  xmm3, dword ptr [r9 + 288]
+        vinsertps xmm3, xmm3, dword ptr [rdx + 288], 10H
+        vinsertps xmm3, xmm3, dword ptr [r10 + 288], 20H
+        vinsertps xmm3, xmm3, dword ptr [rax + 288], 30H
+        vcvtps2pd ymm3, xmm3             // dx
+        vmovupd xmm4, oword ptr [r8 + 384]      // d, dmin
+        vunpckhpd xmm5, xmm4, xmm4
+        vbroadcastsd ymm4, xmm4
+        vbroadcastsd ymm5, xmm5
+        vmulpd  ymm4, ymm4, ymm3
+        vmulpd  ymm5, ymm5, ymm3
+        vmulpd  ymm0, ymm0, ymm4
+        vmulpd  ymm1, ymm1, ymm5
+        vaddpd  ymm10, ymm10, ymm0
+        vsubpd  ymm10, ymm10, ymm1
+        add     r8, 416
+        add     r9, 320
+        add     rdx, 320
+        add     r10, 320
+        add     rax, 320
+        sub     rcx, 1
+        jnz     @block
+@done:  mov     rcx, qword ptr [r11 + 24]
+        vmovupd yword ptr [rcx], ymm10
+        vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        movups  xmm8, oword ptr [r11 + 160]
+        movups  xmm9, oword ptr [r11 + 176]
+        movups  xmm10, oword ptr [r11 + 192]
+        {$endif ABIWINX64}
+end;
+
+procedure Q4KGroupX4Vnni(w: PInferBlockKGroup; x: PInferBlockXGroup; aBlocks: PtrInt;
+  aAcc: PDoubleArray; aXStride: PtrInt);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(w);
+  args.A[1] := PtrInt(x);
+  args.A[2] := aBlocks;
+  args.A[3] := PtrInt(aAcc);
+  args.A[4] := aXStride;
+  Q4KGroupX4VnniAsm(args);
+end;
+
+/// Q6KGroupX4Vnni body, as Q4KGroupX4VnniAsm: the group sums need int32
+procedure Q6KGroupX4VnniAsm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        vmovups oword ptr [r11 + 160], xmm8
+        vmovups oword ptr [r11 + 176], xmm9
+        vmovups oword ptr [r11 + 192], xmm10
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        // r8 = w, r9 rdx r10 rax = the four rows, rcx = aBlocks
+        mov     r8, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     rax, qword ptr [r11 + 32]
+        lea     rdx, [r9 + rax]
+        lea     r10, [r9 + rax * 2]
+        add     rax, r10
+        mov     rcx, qword ptr [r11 + 24]
+        vmovupd ymm10, yword ptr [rcx]
+        mov     rcx, qword ptr [r11 + 16]
+        test    rcx, rcx
+        jz      @done
+@block: vpxor   ymm0, ymm0, ymm0
+        vpxor   ymm1, ymm1, ymm1
+        vpxor   ymm2, ymm2, ymm2
+        vpxor   ymm3, ymm3, ymm3
+        vpxor   ymm4, ymm4, ymm4
+        vpxor   ymm5, ymm5, ymm5
+        vpxor   ymm6, ymm6, ymm6
+        vpxor   ymm7, ymm7, ymm7
+        // quants 0..3 of every group: 0..7 in ymm0..3, 8..15 in ymm4..7
+        vmovdqu ymm8, yword ptr [r8 + 0]
+        vmovdqu ymm9, yword ptr [r8 + 128]
+        // vpdpbusd ymm0, ymm8, yword ptr [r9 + 0]
+        db      0C4H, 0C2H, 3DH, 50H, 81H, 00H, 00H, 00H, 00H
+        // vpdpbusd ymm1, ymm8, yword ptr [rdx + 0]
+        db      0C4H, 0E2H, 3DH, 50H, 8AH, 00H, 00H, 00H, 00H
+        // vpdpbusd ymm2, ymm8, yword ptr [r10 + 0]
+        db      0C4H, 0C2H, 3DH, 50H, 92H, 00H, 00H, 00H, 00H
+        // vpdpbusd ymm3, ymm8, yword ptr [rax + 0]
+        db      0C4H, 0E2H, 3DH, 50H, 98H, 00H, 00H, 00H, 00H
+        // vpdpbusd ymm4, ymm9, yword ptr [r9 + 128]
+        db      0C4H, 0C2H, 35H, 50H, 0A1H, 80H, 00H, 00H, 00H
+        // vpdpbusd ymm5, ymm9, yword ptr [rdx + 128]
+        db      0C4H, 0E2H, 35H, 50H, 0AAH, 80H, 00H, 00H, 00H
+        // vpdpbusd ymm6, ymm9, yword ptr [r10 + 128]
+        db      0C4H, 0C2H, 35H, 50H, 0B2H, 80H, 00H, 00H, 00H
+        // vpdpbusd ymm7, ymm9, yword ptr [rax + 128]
+        db      0C4H, 0E2H, 35H, 50H, 0B8H, 80H, 00H, 00H, 00H
+        // quants 4..7 of every group: 0..7 in ymm0..3, 8..15 in ymm4..7
+        vmovdqu ymm8, yword ptr [r8 + 32]
+        vmovdqu ymm9, yword ptr [r8 + 160]
+        // vpdpbusd ymm0, ymm8, yword ptr [r9 + 32]
+        db      0C4H, 0C2H, 3DH, 50H, 81H, 20H, 00H, 00H, 00H
+        // vpdpbusd ymm1, ymm8, yword ptr [rdx + 32]
+        db      0C4H, 0E2H, 3DH, 50H, 8AH, 20H, 00H, 00H, 00H
+        // vpdpbusd ymm2, ymm8, yword ptr [r10 + 32]
+        db      0C4H, 0C2H, 3DH, 50H, 92H, 20H, 00H, 00H, 00H
+        // vpdpbusd ymm3, ymm8, yword ptr [rax + 32]
+        db      0C4H, 0E2H, 3DH, 50H, 98H, 20H, 00H, 00H, 00H
+        // vpdpbusd ymm4, ymm9, yword ptr [r9 + 160]
+        db      0C4H, 0C2H, 35H, 50H, 0A1H, 0A0H, 00H, 00H, 00H
+        // vpdpbusd ymm5, ymm9, yword ptr [rdx + 160]
+        db      0C4H, 0E2H, 35H, 50H, 0AAH, 0A0H, 00H, 00H, 00H
+        // vpdpbusd ymm6, ymm9, yword ptr [r10 + 160]
+        db      0C4H, 0C2H, 35H, 50H, 0B2H, 0A0H, 00H, 00H, 00H
+        // vpdpbusd ymm7, ymm9, yword ptr [rax + 160]
+        db      0C4H, 0E2H, 35H, 50H, 0B8H, 0A0H, 00H, 00H, 00H
+        // quants 8..11 of every group: 0..7 in ymm0..3, 8..15 in ymm4..7
+        vmovdqu ymm8, yword ptr [r8 + 64]
+        vmovdqu ymm9, yword ptr [r8 + 192]
+        // vpdpbusd ymm0, ymm8, yword ptr [r9 + 64]
+        db      0C4H, 0C2H, 3DH, 50H, 81H, 40H, 00H, 00H, 00H
+        // vpdpbusd ymm1, ymm8, yword ptr [rdx + 64]
+        db      0C4H, 0E2H, 3DH, 50H, 8AH, 40H, 00H, 00H, 00H
+        // vpdpbusd ymm2, ymm8, yword ptr [r10 + 64]
+        db      0C4H, 0C2H, 3DH, 50H, 92H, 40H, 00H, 00H, 00H
+        // vpdpbusd ymm3, ymm8, yword ptr [rax + 64]
+        db      0C4H, 0E2H, 3DH, 50H, 98H, 40H, 00H, 00H, 00H
+        // vpdpbusd ymm4, ymm9, yword ptr [r9 + 192]
+        db      0C4H, 0C2H, 35H, 50H, 0A1H, 0C0H, 00H, 00H, 00H
+        // vpdpbusd ymm5, ymm9, yword ptr [rdx + 192]
+        db      0C4H, 0E2H, 35H, 50H, 0AAH, 0C0H, 00H, 00H, 00H
+        // vpdpbusd ymm6, ymm9, yword ptr [r10 + 192]
+        db      0C4H, 0C2H, 35H, 50H, 0B2H, 0C0H, 00H, 00H, 00H
+        // vpdpbusd ymm7, ymm9, yword ptr [rax + 192]
+        db      0C4H, 0E2H, 35H, 50H, 0B8H, 0C0H, 00H, 00H, 00H
+        // quants 12..15 of every group: 0..7 in ymm0..3, 8..15 in ymm4..7
+        vmovdqu ymm8, yword ptr [r8 + 96]
+        vmovdqu ymm9, yword ptr [r8 + 224]
+        // vpdpbusd ymm0, ymm8, yword ptr [r9 + 96]
+        db      0C4H, 0C2H, 3DH, 50H, 81H, 60H, 00H, 00H, 00H
+        // vpdpbusd ymm1, ymm8, yword ptr [rdx + 96]
+        db      0C4H, 0E2H, 3DH, 50H, 8AH, 60H, 00H, 00H, 00H
+        // vpdpbusd ymm2, ymm8, yword ptr [r10 + 96]
+        db      0C4H, 0C2H, 3DH, 50H, 92H, 60H, 00H, 00H, 00H
+        // vpdpbusd ymm3, ymm8, yword ptr [rax + 96]
+        db      0C4H, 0E2H, 3DH, 50H, 98H, 60H, 00H, 00H, 00H
+        // vpdpbusd ymm4, ymm9, yword ptr [r9 + 224]
+        db      0C4H, 0C2H, 35H, 50H, 0A1H, 0E0H, 00H, 00H, 00H
+        // vpdpbusd ymm5, ymm9, yword ptr [rdx + 224]
+        db      0C4H, 0E2H, 35H, 50H, 0AAH, 0E0H, 00H, 00H, 00H
+        // vpdpbusd ymm6, ymm9, yword ptr [r10 + 224]
+        db      0C4H, 0C2H, 35H, 50H, 0B2H, 0E0H, 00H, 00H, 00H
+        // vpdpbusd ymm7, ymm9, yword ptr [rax + 224]
+        db      0C4H, 0E2H, 35H, 50H, 0B8H, 0E0H, 00H, 00H, 00H
+        vmovdqu ymm8, yword ptr [r8 + 288]
+        vmovdqu ymm9, yword ptr [r8 + 320]
+        vpmulld ymm0, ymm0, ymm8
+        vpmulld ymm4, ymm4, ymm9
+        vpaddd  ymm0, ymm0, ymm4
+        vpmulld ymm1, ymm1, ymm8
+        vpmulld ymm5, ymm5, ymm9
+        vpaddd  ymm1, ymm1, ymm5
+        vpmulld ymm2, ymm2, ymm8
+        vpmulld ymm6, ymm6, ymm9
+        vpaddd  ymm2, ymm2, ymm6
+        vpmulld ymm3, ymm3, ymm8
+        vpmulld ymm7, ymm7, ymm9
+        vpaddd  ymm3, ymm3, ymm7
+        // the eight lanes of the four rows into [row 0, row 1, row 2, row 3]
+        vphaddd ymm0, ymm0, ymm1
+        vphaddd ymm2, ymm2, ymm3
+        vphaddd ymm0, ymm0, ymm2
+        vextracti128 xmm1, ymm0, 1
+        vpaddd  xmm0, xmm0, xmm1
+        // the same for the minimums times the activation group sums
+        vmovdqu ymm5, yword ptr [r8 + 352]
+        vpmaddwd ymm1, ymm5, yword ptr [r9 + 256]
+        vpmaddwd ymm2, ymm5, yword ptr [rdx + 256]
+        vpmaddwd ymm3, ymm5, yword ptr [r10 + 256]
+        vpmaddwd ymm4, ymm5, yword ptr [rax + 256]
+        vphaddd ymm1, ymm1, ymm2
+        vphaddd ymm3, ymm3, ymm4
+        vphaddd ymm1, ymm1, ymm3
+        vextracti128 xmm2, ymm1, 1
+        vpaddd  xmm1, xmm1, xmm2
+        vpand   xmm2, xmm1, oword ptr [r8 + 400]
+        vpsubd  xmm0, xmm0, xmm2         // Q6_K: part of the integer sum
+        vcvtdq2pd ymm0, xmm0
+        vcvtdq2pd ymm1, xmm1
+        vmovss  xmm3, dword ptr [r9 + 288]
+        vinsertps xmm3, xmm3, dword ptr [rdx + 288], 10H
+        vinsertps xmm3, xmm3, dword ptr [r10 + 288], 20H
+        vinsertps xmm3, xmm3, dword ptr [rax + 288], 30H
+        vcvtps2pd ymm3, xmm3             // dx
+        vmovupd xmm4, oword ptr [r8 + 384]      // d, dmin
+        vunpckhpd xmm5, xmm4, xmm4
+        vbroadcastsd ymm4, xmm4
+        vbroadcastsd ymm5, xmm5
+        vmulpd  ymm4, ymm4, ymm3
+        vmulpd  ymm5, ymm5, ymm3
+        vmulpd  ymm0, ymm0, ymm4
+        vmulpd  ymm1, ymm1, ymm5
+        vaddpd  ymm10, ymm10, ymm0
+        vsubpd  ymm10, ymm10, ymm1
+        add     r8, 416
+        add     r9, 320
+        add     rdx, 320
+        add     r10, 320
+        add     rax, 320
+        sub     rcx, 1
+        jnz     @block
+@done:  mov     rcx, qword ptr [r11 + 24]
+        vmovupd yword ptr [rcx], ymm10
+        vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        movups  xmm8, oword ptr [r11 + 160]
+        movups  xmm9, oword ptr [r11 + 176]
+        movups  xmm10, oword ptr [r11 + 192]
+        {$endif ABIWINX64}
+end;
+
+procedure Q6KGroupX4Vnni(w: PInferBlockKGroup; x: PInferBlockXGroup; aBlocks: PtrInt;
+  aAcc: PDoubleArray; aXStride: PtrInt);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(w);
+  args.A[1] := PtrInt(x);
+  args.A[2] := aBlocks;
+  args.A[3] := PtrInt(aAcc);
+  args.A[4] := aXStride;
+  Q6KGroupX4VnniAsm(args);
+end;
+
+/// Q4KGroupX4Avx2 body, as Q4KGroupX4VnniAsm without AVX-VNNI: the sums of the
+// products stay in int16 (8 of them, at most 15240) until the scales
+procedure Q4KGroupX4Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        vmovups oword ptr [r11 + 128], xmm6
+        vmovups oword ptr [r11 + 144], xmm7
+        vmovups oword ptr [r11 + 160], xmm8
+        vmovups oword ptr [r11 + 176], xmm9
+        vmovups oword ptr [r11 + 192], xmm10
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        // r8 = w, r9 rdx r10 rax = the four rows, rcx = aBlocks
+        mov     r8, qword ptr [r11]
+        mov     r9, qword ptr [r11 + 8]
+        mov     rax, qword ptr [r11 + 32]
+        lea     rdx, [r9 + rax]
+        lea     r10, [r9 + rax * 2]
+        add     rax, r10
+        mov     rcx, qword ptr [r11 + 24]
+        vmovupd ymm10, yword ptr [rcx]
+        mov     rcx, qword ptr [r11 + 16]
+        test    rcx, rcx
+        jz      @done
+@block:
+        // groups 0..7: the int16 sums of the products in ymm0..ymm3
+        vmovdqu ymm8, yword ptr [r8 + 0]
+        vpmaddubsw ymm0, ymm8, yword ptr [r9 + 0]
+        vpmaddubsw ymm1, ymm8, yword ptr [rdx + 0]
+        vpmaddubsw ymm2, ymm8, yword ptr [r10 + 0]
+        vpmaddubsw ymm3, ymm8, yword ptr [rax + 0]
+        vmovdqu ymm8, yword ptr [r8 + 32]
+        vpmaddubsw ymm9, ymm8, yword ptr [r9 + 32]
+        vpaddw  ymm0, ymm0, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rdx + 32]
+        vpaddw  ymm1, ymm1, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [r10 + 32]
+        vpaddw  ymm2, ymm2, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rax + 32]
+        vpaddw  ymm3, ymm3, ymm9
+        vmovdqu ymm8, yword ptr [r8 + 64]
+        vpmaddubsw ymm9, ymm8, yword ptr [r9 + 64]
+        vpaddw  ymm0, ymm0, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rdx + 64]
+        vpaddw  ymm1, ymm1, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [r10 + 64]
+        vpaddw  ymm2, ymm2, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rax + 64]
+        vpaddw  ymm3, ymm3, ymm9
+        vmovdqu ymm8, yword ptr [r8 + 96]
+        vpmaddubsw ymm9, ymm8, yword ptr [r9 + 96]
+        vpaddw  ymm0, ymm0, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rdx + 96]
+        vpaddw  ymm1, ymm1, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [r10 + 96]
+        vpaddw  ymm2, ymm2, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rax + 96]
+        vpaddw  ymm3, ymm3, ymm9
+        // groups 8..15: the int16 sums of the products in ymm4..ymm7
+        vmovdqu ymm8, yword ptr [r8 + 128]
+        vpmaddubsw ymm4, ymm8, yword ptr [r9 + 128]
+        vpmaddubsw ymm5, ymm8, yword ptr [rdx + 128]
+        vpmaddubsw ymm6, ymm8, yword ptr [r10 + 128]
+        vpmaddubsw ymm7, ymm8, yword ptr [rax + 128]
+        vmovdqu ymm8, yword ptr [r8 + 160]
+        vpmaddubsw ymm9, ymm8, yword ptr [r9 + 160]
+        vpaddw  ymm4, ymm4, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rdx + 160]
+        vpaddw  ymm5, ymm5, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [r10 + 160]
+        vpaddw  ymm6, ymm6, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rax + 160]
+        vpaddw  ymm7, ymm7, ymm9
+        vmovdqu ymm8, yword ptr [r8 + 192]
+        vpmaddubsw ymm9, ymm8, yword ptr [r9 + 192]
+        vpaddw  ymm4, ymm4, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rdx + 192]
+        vpaddw  ymm5, ymm5, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [r10 + 192]
+        vpaddw  ymm6, ymm6, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rax + 192]
+        vpaddw  ymm7, ymm7, ymm9
+        vmovdqu ymm8, yword ptr [r8 + 224]
+        vpmaddubsw ymm9, ymm8, yword ptr [r9 + 224]
+        vpaddw  ymm4, ymm4, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rdx + 224]
+        vpaddw  ymm5, ymm5, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [r10 + 224]
+        vpaddw  ymm6, ymm6, ymm9
+        vpmaddubsw ymm9, ymm8, yword ptr [rax + 224]
+        vpaddw  ymm7, ymm7, ymm9
+        vmovdqu ymm8, yword ptr [r8 + 288]
+        vmovdqu ymm9, yword ptr [r8 + 320]
+        vpmaddwd ymm0, ymm0, ymm8
+        vpmaddwd ymm4, ymm4, ymm9
+        vpaddd  ymm0, ymm0, ymm4
+        vpmaddwd ymm1, ymm1, ymm8
+        vpmaddwd ymm5, ymm5, ymm9
+        vpaddd  ymm1, ymm1, ymm5
+        vpmaddwd ymm2, ymm2, ymm8
+        vpmaddwd ymm6, ymm6, ymm9
+        vpaddd  ymm2, ymm2, ymm6
+        vpmaddwd ymm3, ymm3, ymm8
+        vpmaddwd ymm7, ymm7, ymm9
+        vpaddd  ymm3, ymm3, ymm7
+        // the eight lanes of the four rows into [row 0, row 1, row 2, row 3]
+        vphaddd ymm0, ymm0, ymm1
+        vphaddd ymm2, ymm2, ymm3
+        vphaddd ymm0, ymm0, ymm2
+        vextracti128 xmm1, ymm0, 1
+        vpaddd  xmm0, xmm0, xmm1
+        // the same for the minimums times the activation group sums
+        vmovdqu ymm5, yword ptr [r8 + 352]
+        vpmaddwd ymm1, ymm5, yword ptr [r9 + 256]
+        vpmaddwd ymm2, ymm5, yword ptr [rdx + 256]
+        vpmaddwd ymm3, ymm5, yword ptr [r10 + 256]
+        vpmaddwd ymm4, ymm5, yword ptr [rax + 256]
+        vphaddd ymm1, ymm1, ymm2
+        vphaddd ymm3, ymm3, ymm4
+        vphaddd ymm1, ymm1, ymm3
+        vextracti128 xmm2, ymm1, 1
+        vpaddd  xmm1, xmm1, xmm2
+        vpand   xmm2, xmm1, oword ptr [r8 + 400]
+        vpsubd  xmm0, xmm0, xmm2         // Q6_K: part of the integer sum
+        vcvtdq2pd ymm0, xmm0
+        vcvtdq2pd ymm1, xmm1
+        vmovss  xmm3, dword ptr [r9 + 288]
+        vinsertps xmm3, xmm3, dword ptr [rdx + 288], 10H
+        vinsertps xmm3, xmm3, dword ptr [r10 + 288], 20H
+        vinsertps xmm3, xmm3, dword ptr [rax + 288], 30H
+        vcvtps2pd ymm3, xmm3             // dx
+        vmovupd xmm4, oword ptr [r8 + 384]      // d, dmin
+        vunpckhpd xmm5, xmm4, xmm4
+        vbroadcastsd ymm4, xmm4
+        vbroadcastsd ymm5, xmm5
+        vmulpd  ymm4, ymm4, ymm3
+        vmulpd  ymm5, ymm5, ymm3
+        vmulpd  ymm0, ymm0, ymm4
+        vmulpd  ymm1, ymm1, ymm5
+        vaddpd  ymm10, ymm10, ymm0
+        vsubpd  ymm10, ymm10, ymm1
+        add     r8, 416
+        add     r9, 320
+        add     rdx, 320
+        add     r10, 320
+        add     rax, 320
+        sub     rcx, 1
+        jnz     @block
+@done:  mov     rcx, qword ptr [r11 + 24]
+        vmovupd yword ptr [rcx], ymm10
+        vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        movups  xmm7, oword ptr [r11 + 144]
+        movups  xmm8, oword ptr [r11 + 160]
+        movups  xmm9, oword ptr [r11 + 176]
+        movups  xmm10, oword ptr [r11 + 192]
+        {$endif ABIWINX64}
+end;
+
+procedure Q4KGroupX4Avx2(w: PInferBlockKGroup; x: PInferBlockXGroup; aBlocks: PtrInt;
+  aAcc: PDoubleArray; aXStride: PtrInt);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(w);
+  args.A[1] := PtrInt(x);
+  args.A[2] := aBlocks;
+  args.A[3] := PtrInt(aAcc);
+  args.A[4] := aXStride;
+  Q4KGroupX4Avx2Asm(args);
+end;
+
+/// RowSquares4Avx2 body: A = x, aStride, aCols, aSums
+// - four rows side by side, each adding up its squares in its own order;
+// ymm0..ymm6
+procedure RowSquares4Avx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        vmovups oword ptr [r11 + 128], xmm6
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     rax, qword ptr [r11 + 8]
+        mov     rcx, qword ptr [r11 + 16]
+        lea     r9, [r8 + rax]
+        lea     r10, [r8 + rax * 2]
+        add     rax, r10
+        vxorpd  ymm6, ymm6, ymm6
+        shr     rcx, 2
+        jz      @done
+@four:  vmovups xmm0, oword ptr [r8]
+        vmovups xmm1, oword ptr [r9]
+        vmovups xmm2, oword ptr [r10]
+        vmovups xmm3, oword ptr [rax]
+        // four columns of four rows
+        vunpcklps xmm4, xmm0, xmm1
+        vunpckhps xmm0, xmm0, xmm1
+        vunpcklps xmm5, xmm2, xmm3
+        vunpckhps xmm2, xmm2, xmm3
+        vmovlhps xmm1, xmm4, xmm5
+        vmovhlps xmm3, xmm5, xmm4
+        vcvtps2pd ymm1, xmm1
+        vmulpd  ymm1, ymm1, ymm1
+        vaddpd  ymm6, ymm6, ymm1
+        vcvtps2pd ymm3, xmm3
+        vmulpd  ymm3, ymm3, ymm3
+        vaddpd  ymm6, ymm6, ymm3
+        vmovlhps xmm1, xmm0, xmm2
+        vmovhlps xmm3, xmm2, xmm0
+        vcvtps2pd ymm1, xmm1
+        vmulpd  ymm1, ymm1, ymm1
+        vaddpd  ymm6, ymm6, ymm1
+        vcvtps2pd ymm3, xmm3
+        vmulpd  ymm3, ymm3, ymm3
+        vaddpd  ymm6, ymm6, ymm3
+        add     r8, 16
+        add     r9, 16
+        add     r10, 16
+        add     rax, 16
+        sub     rcx, 1
+        jnz     @four
+@done:  mov     rcx, qword ptr [r11 + 24]
+        vmovupd yword ptr [rcx], ymm6
+        vzeroupper
+        {$ifdef ABIWINX64}
+        movups  xmm6, oword ptr [r11 + 128]
+        {$endif ABIWINX64}
+end;
+
+procedure RowSquares4Avx2(x: PSingle; aStride, aCols: PtrInt; aSums: PDoubleArray);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(x);
+  args.A[1] := aStride;
+  args.A[2] := aCols;
+  args.A[3] := PtrInt(aSums);
+  RowSquares4Avx2Asm(args);
+end;
+
+/// ScaleRowAvx2 body: A = x, aFactor, w, aCount, y; ymm0..ymm3
+procedure ScaleRowAvx2Asm(var aArgs: TInferAvx2Args);
+  {$ifdef FPC} nostackframe; assembler; asm {$else} asm .noframe {$endif}
+        {$ifdef ABIWINX64}
+        mov     r11, rcx
+        {$else}
+        mov     r11, rdi
+        {$endif ABIWINX64}
+        mov     r8, qword ptr [r11]
+        mov     rax, qword ptr [r11 + 8]
+        mov     rax, qword ptr [rax]
+        vmovq   xmm3, rax
+        vbroadcastsd ymm3, xmm3
+        mov     r9, qword ptr [r11 + 16]
+        mov     rcx, qword ptr [r11 + 24]
+        mov     rdx, qword ptr [r11 + 32]
+        shr     rcx, 3
+        jz      @done
+@eight: vmovups xmm0, oword ptr [r8]
+        vmovups xmm1, oword ptr [r8 + 16]
+        vcvtps2pd ymm0, xmm0
+        vcvtps2pd ymm1, xmm1
+        vmulpd  ymm0, ymm0, ymm3
+        vmulpd  ymm1, ymm1, ymm3
+        // vcvtpd2ps xmm0, ymm0 - as bytes: the compilers name it differently
+        db      0C5H, 0FDH, 5AH, 0C0H
+        // vcvtpd2ps xmm1, ymm1
+        db      0C5H, 0FDH, 5AH, 0C9H
+        vinsertf128 ymm0, ymm0, xmm1, 1
+        vmulps  ymm0, ymm0, yword ptr [r9]
+        vmovups yword ptr [rdx], ymm0
+        add     r8, 32
+        add     r9, 32
+        add     rdx, 32
+        sub     rcx, 1
+        jnz     @eight
+@done:
+        vzeroupper
+end;
+
+procedure ScaleRowAvx2(x: PSingle; const aFactor: double; w: PSingle;
+  aCount: PtrInt; y: PSingle);
+var
+  args: TInferAvx2Args;
+begin
+  args.A[0] := PtrInt(x);
+  args.A[1] := PtrInt(@aFactor);
+  args.A[2] := PtrInt(w);
+  args.A[3] := aCount;
+  args.A[4] := PtrInt(y);
+  ScaleRowAvx2Asm(args);
+end;
+
 /// Q8KQuantizeRowAvx2 body: A = x, aBlocks, y; A[3] receives the status
 // - per block of 256: m = the first value of the largest magnitude, q = x *
 // (-127 / m) to nearest even, d = 1 / (-127 / m), the sums of 16 q each; a
@@ -6716,6 +7584,17 @@ begin
     InferQ4KSums2 := Q4KSums2Avx2;
     InferKUnpack := KUnpackAvx2;
     InferKDotX4 := KDotX4Avx2;
+    InferKGroupUnpack := KGroupUnpackAvx2;
+    InferKGroupRow := KGroupRowAvx2;
+    InferRowSquares4 := RowSquares4Avx2;
+    InferScaleRow := ScaleRowAvx2;
+    InferQ4KGroupX4NoVnni := Q4KGroupX4Avx2;
+    InferQ4KGroupX4 := Q4KGroupX4Avx2;
+    if cfAVXVNNI in CpuFeatures then
+    begin
+      InferQ4KGroupX4 := Q4KGroupX4Vnni;
+      InferQ6KGroupX4 := Q6KGroupX4Vnni;
+    end;
     InferQ6KSums2 := Q6KSums2Avx2;
     InferMxfp4Unpack := Mxfp4UnpackAvx2;
     InferQ5Unpack := Q5UnpackAvx2;

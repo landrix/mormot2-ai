@@ -124,11 +124,14 @@ the full reports of the inference engine are in
 
 - **Q4_K and Q6_K weights are faster on AVX2** (B35): the activations are quantized by an AVX2
   kernel (`InferQ8KQuantizeRow`), the Q4_K kernels no longer wait for their own stores, and a
-  prompt goes through a kernel for four rows at once (`InferKUnpack`, `InferKDotX4`). On an
-  i9-14900K with 16 threads Qwen3-30B-A3B Q4_K_M decodes at 23 instead of 16 tokens/s and
-  reads its prompt at 145 instead of 83; the results are the same bit for bit (but for the
-  limit under "Fixed"). New:
-  `InferQuantizeRowQ8_KPascal`, the yardstick of the kernel.
+  prompt goes through kernels for four rows at once (`InferQ4KGroupX4`, `InferQ6KGroupX4`, with
+  AVX-VNNI where the CPU has it; `InferKDotX4` for Q6_K where it has not). On an i9-14900K with 16
+  threads Qwen3-30B-A3B Q4_K_M decodes at 24 instead of 16 tokens/s and reads a prompt of 512 tokens
+  at 183 instead of 83, Qwen3-0.6B Q4_K_M at 1,419 instead of 549; the results are the same bit for
+  bit (but for the limit under "Fixed"). New: `InferQuantizeRowQ8_KPascal`, the yardstick of the
+  quantizer.
+- **RMSNorm uses AVX2** (B35): `InferRowSquares4` and `InferScaleRow`, with the same bits. It took
+  6 % of the prefill of Qwen3-0.6B Q4_K_M on one thread, now about 1 %.
 - **Q4_K and Q6_K weights are faster on ARM** (B35): a NEON kernel quantizes the activations, a
   prompt goes through a kernel for four outputs and four rows with the matrix instructions
   (`InferKPanelUnpack`, `InferKPanel4x4`, CPUs with FEAT_I8MM), a single token through one for four
