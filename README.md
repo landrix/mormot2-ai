@@ -9,7 +9,7 @@ RTTI, SQLite and crypto are the foundation, not a dependency we tolerate.
 
 > **Status, 2026-12-06 (release 0.1.0):** MCP, LLM clients, agent loop, RAG and the native
 > vector store are done and in use. The native inference engine runs BGE-M3 embeddings
-> from the same GGUF file as `lembed`, with the same quality and 1.6 to 2 times its speed
+> from the same GGUF file as `lembed`, with the same quality and 1.6 to 2.2 times its speed
 > on x86_64, and it is the recommended provider of the consuming backend. Behind
 > `ILlmClient` it runs the decoder families **Qwen3**, **Qwen3-MoE**, **Qwen2.5**,
 > **gpt-oss**, **Gemma 4** (E2B to 31B, dense and mixture of experts) and **Qwen3.5 /
@@ -149,20 +149,31 @@ is tested against the reference with stated tolerances.
 
 BGE-M3 (`bge-m3-q8_0.gguf`, the file lembed uses) on the embed-de corpus: 320 texts,
 16268 tokens, mean 51 tokens per text, one text at a time. `demos/infer/embed-bench`
-runs both engines over the same loop (`embed-bench [gguf] all [threads|lembed]`); runs
-alternate between the engines so that heat and background load hit both alike.
+runs the native engine and lembed (`embed-bench [gguf] all [threads|lembed]`),
+`tools/infer-ref/bench_embed.py` the other engines over the same texts; runs
+alternate between the engines so that heat and background load hit all alike.
 
 **x86_64, AVX2** — Intel Core i9-14900K (8 P-cores with HT + 16 E-cores, 32 threads),
-Windows 11, FPC 3.2.2 win64, 2026-10-14:
+Windows 11, FPC 3.2.4 win64, 2027-01-02, medians of three rounds (lembed: two runs, in
+turn with the native engine):
 
-| | lembed | native | native / lembed |
-|---|---|---|---|
-| default threads, run 1 / 2 | 524 / 525 tokens/s | 1039 / 1027 tokens/s (22 threads) | 1.98x / 1.96x |
-| native with 8 / 16 / 24 / 32 threads | | 739 / 954 / 1040 / 959 tokens/s | |
-| peak working set | 514 MB | 377 MB | 0.73x |
+| Engine | Weights | Threads | tokens/s | native / engine | lowest cosine to FP32 | nDCG@10 |
+|---|---|---|---|---|---|---|
+| **native** | Q8_0 GGUF | 22 (default) | **1107** | | 0.9985 | 0.9018 |
+| llama.cpp b13895, `llama-server` | the same file | default | 1185 | 0.93x | 0.9988 | 0.9010 |
+| lembed | the same file | default | 521 / 502 | 2.1x / 2.2x | 0.9988 | 0.8991 |
+| ONNX Runtime 1.32.0 | FP32 | default | 1334 | 0.83x | 1.0000 | 0.8939 |
+| ONNX Runtime 1.32.0 | INT8 (`Xenova/bge-m3`) | default | 2895 | 0.38x | 0.9678 | 0.8911 |
+| OpenVINO 2026.5.1 | FP32 | 8 | 1146 | 0.97x | 1.0000 | 0.8939 |
+| OpenVINO 2026.5.1 | the same INT8 file | 8 | 828 | 1.34x | 0.9666 | 0.8916 |
 
-Started over SSH, both engines ran at about half that speed on this machine (lembed 187,
-native 417 tokens/s): Windows power throttling slowed the windowless process down.
+The native engine is a little behind llama.cpp and well behind ONNX Runtime with INT8 weights,
+whose vectors are further from the FP32 ones while the ranking on this corpus hardly changes.
+Peak working set: native 379 MB, lembed 514 MB. Details, one thread and the calls:
+[docs/native-inference.md](docs/native-inference.md).
+
+Started over SSH (2026-10-14), both engines ran at well under half their speed on this machine
+(native 417 tokens/s, lembed 187): Windows power throttling slowed the windowless process down.
 Switching off execution-speed throttling for the process
 (`SetProcessInformation(ProcessPowerThrottling)`) restored the numbers above;
 `embed-bench` does so unless `LAI_THROTTLE` is set. A Windows service doing bulk

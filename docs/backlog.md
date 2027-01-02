@@ -1396,7 +1396,7 @@ prüfen und einen klaren Fehler melden.
 Bisher messen wir gegen lembed (Embeddings), `transformers` (Token und Logits, `tools/infer-ref`),
 ggml (Quantisierung) und llama.cpp auf der GPU (`llama-bench`, B31). Fast alles davon gehört zur
 ggml-Familie: Ist sie an einer Stelle langsam, fällt es nicht auf. lembed fliegt zudem raus
-(„Nicht mehr verfolgen“); an lembed hängt noch der Tempovergleich in `embed-bench`. Dieser Eintrag ergänzt
+(„Nicht mehr verfolgen“). Dieser Eintrag ergänzt
 Referenzen, die davon unabhängig sind. Alle nur als Messlatte: kein Code übernehmen, Lizenz nur
 prüfen, falls doch eine Vorlage daraus wird (Tabelle „Vorlagen und Lizenzen“ in
 `native-inference.md`).
@@ -1421,17 +1421,18 @@ Modus von `llm-bench`). Was unter den Schwellen liegt, steht in B35. Offen:
 
 ### Stufe 2 — BGE-M3 ohne lembed
 
-Ablauf (Nutzerentscheidung 2027-01-02), Schritt 1 ist erledigt: Die Tests vergleichen BGE-M3 nur noch
+Ablauf (Nutzerentscheidung 2027-01-02). Schritt 1 ist erledigt: Die Tests vergleichen BGE-M3 nur noch
 mit den FP32-Vektoren aus `transformers` und mit SentencePiece (Zahlen in `native-inference.md`,
-Phase 1b). Offen:
+Phase 1b). Schritt 2 ist auf dem i9 unter Windows erledigt (Bericht „BGE-M3 on the CPU against other
+engines“): Der Vorsprung gegen lembed (2,1-2,2x) ist einer gegen lembed, der `llama-server` b13895 ist mit
+derselben Datei 7 % schneller als wir, ONNX Runtime mit INT8 2,6-mal so schnell; was daraus folgt,
+steht in B35, Punkt 4. Offen:
 
-- *Schritt 2, Tempo:* ONNX Runtime (CPU, FP32 und INT8) und llama.cpp mit derselben GGUF-Datei auf
-  denselben 320 Texten statt lembed in `embed-bench`, auf dem i9 zusätzlich OpenVINO (vorher prüfen, ob
-  das Paket von llama.cpp dafür alles mitbringt). Beantwortet, ob der Vorsprung gegen lembed (README:
-  1,96-1,98x unter Windows, 1,58x unter WSL, auf dem Snapdragon 0,99-1,15x) an uns liegt oder an lembed.
-- *Schritt 3, ausbauen:* `vec0` hängt nicht am Orakel und kann vorgezogen werden, `lembed` erst nach
-  Schritt 2, dann auch `tests/data/infer-ref/lembed-tokens/` (liest kein Test mehr) samt Ziel im
-  Generator. `tests/data/embed-de/reference/` (Vektoren von lembed) lesen noch `embed-bench`,
+- *Schritt 2, Rest:* dieselbe Messung auf dem Snapdragon X und dem M5 Pro
+  (`tools/infer-ref/bench_embed.py`), zusammen mit B35 Punkt 2.
+- *Schritt 3, ausbauen:* `vec0` und `lembed` samt dem lembed-Lauf in `embed-bench`, dann auch
+  `tests/data/infer-ref/lembed-tokens/` (liest kein Test mehr) samt Ziel im
+  Generator. `tests/data/embed-de/reference/` (Vektoren von lembed) lesen noch
   `vector-bench` und der Test des nativen Stores. Mehrere Generatoren in `tools/infer-ref` laden die
   ggml-Bibliotheken des lembed-Pakets; vor dem Löschen von `vendor/sqlite-ext` brauchen sie ein anderes.
   Der Ausbau ist für Anwender inkompatibel: beide Units (`mormot.ai.vectorstore.sqlitevec`,
@@ -1501,7 +1502,16 @@ Vermutungen unten vor jeder Änderung prüfen. Reihenfolge nach Abstand und Nutz
 3. **Q8_0-Decode auf dem i9 (Qwen3-0.6B):** 0,79-0,85, mit `KvF16` 0,84-0,89. Billigster Schritt ist
    die Vorgabe von `KvF16` (B22, Entscheidung des Nutzers); beim Prefill und den großen Modellen
    kostete sie hier nichts, was über die Streuung hinausgeht.
-4. **Float-Kern gegen `sgemm`:** 0,54-0,65 auf dem i9 (kleinste Form 0,99), 0,32-0,37 auf dem
+4. **Q8_0 für mehrere Zeilen auf dem i9 (BGE-M3, 2027-01-02):** mit einem Thread 0,69 gegen den
+   `llama-server` b13895 auf derselben Datei, mit allen Threads 0,93; `Linear`
+   kostet dabei 81 %. Anders als Q4_K und Q6_K hat Q8_0 auf AVX2 noch keinen Kernel mit AVX-VNNI und
+   keine gruppierten Blöcke, nur den Kernel für vier Ausgänge und zwei Zeilen (`InferQ8DotF32x4x2`).
+   Nächster Schritt: Takte je Block messen, Fable und Codex fragen, dann der Umbau nach dem Vorbild von Q4_K; er hilft auch dem Q8_0-Prefill der Decoder. Danach die GELU (erf, 7 %).
+   *Davon getrennt, Entscheidung des Nutzers:* ONNX Runtime mit INT8 ist 2,6-mal so schnell wie wir (ein
+   Thread 5-mal), bei Kosinus 0,968 statt 0,9985 und fast gleichem nDCG@10 (0,8911, FP32 0,8939). Ein
+   eigenes, gröberes INT8-Format wäre ein neues Gewichtsformat mit eigenem Gütegate. Vorher
+   messen, woher das Tempo kommt.
+5. **Float-Kern gegen `sgemm`:** 0,54-0,65 auf dem i9 (kleinste Form 0,99), 0,32-0,37 auf dem
    Snapdragon. `Linear` mit F32 rechnet Zeile für Zeile über `InferDotsF32` (bei durch 16 teilbarer
    Eingangsbreite, sonst die skalare Schleife), ohne Blockung über mehrere Zeilen. Zählt nur, wo F32 läuft (Parakeet- und Qwen3-ASR-Encoder, BGE-M3 F32).
 

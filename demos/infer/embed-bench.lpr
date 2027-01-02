@@ -1,9 +1,10 @@
 // LandrixAI - throughput of the native embedder (phase 1c of
 // docs/native-inference.md)
-// - embeds the embed-de corpus (documents, then queries) one text at a time, as
-//   the lembed oracle does when its reference was made, and reports texts/s,
-//   tokens/s, the time per backend operation, the peak memory and the cosine
-//   against the lembed vectors of tests/data/embed-de/reference
+// - embeds the embed-de corpus (documents, then queries) one text at a time and
+//   reports texts/s, tokens/s, the time per backend operation, the peak memory and
+//   the cosine against the FP32 vectors of transformers
+//   (tests/data/infer-ref/bge-m3-embed-de)
+// - tools/infer-ref/bench_embed.py measures other engines over the same texts
 //
 //   usage: embed-bench [gguf] [texts=all] [threads=0 (default) | ref | lembed]
 //   - ref: the scalar reference backend, otherwise TInferCpuFastBackend
@@ -88,6 +89,11 @@ type
     procedure RunItems(const aJob: TOnInferItem; aCount: integer); override;
     procedure Rope(x: PSingleArray; aRows, aHeads, aHeadDim: PtrInt;
       aCos, aSin: PSingleArray; aRotDim: PtrInt = 0); override;
+    procedure DeltaRule(qkv: PSingleArray; aRows, aStride, aKeyHeads,
+      aValueHeads, aKeyDim, aValueDim, aGroup: PtrInt; beta, decay, state,
+      y: PSingleArray); override;
+    /// forget the times so far, e.g. those of the warm-up
+    procedure Reset;
     function Report(aTotal: Int64): RawUtf8;
   end;
 
@@ -108,6 +114,12 @@ constructor TTimedBackend.Create(aInner: TInferBackend);
 begin
   inherited Create;
   fInner := aInner;
+end;
+
+procedure TTimedBackend.Reset;
+begin
+  FillCharFast(fTime, SizeOf(fTime), 0);
+  FillCharFast(fCalls, SizeOf(fCalls), 0);
 end;
 
 procedure TTimedBackend.Enter;
@@ -234,6 +246,14 @@ begin
   Leave(ioRope);
 end;
 
+procedure TTimedBackend.DeltaRule(qkv: PSingleArray; aRows, aStride, aKeyHeads,
+  aValueHeads, aKeyDim, aValueDim, aGroup: PtrInt; beta, decay, state,
+  y: PSingleArray);
+begin
+  fInner.DeltaRule(qkv, aRows, aStride, aKeyHeads, aValueHeads, aKeyDim,
+    aValueDim, aGroup, beta, decay, state, y); // no encoder uses it
+end;
+
 function TTimedBackend.Report(aTotal: Int64): RawUtf8;
 var
   op: TInferOp;
@@ -321,10 +341,36 @@ end;
 const
   /// the largest text of each length bucket, in tokens (512 = the model limit)
   BUCKET_MAX: array[0..3] of integer = (16, 64, 256, 512);
+  /// texts embedded before the clock starts
+  WARMUP = 8;
   /// the folder of the sqlite-lembed build for this platform
   EXT_PLATFORM =
     {$ifdef CPUX64} 'x86_64-' {$else} 'aarch64-' {$endif CPUX64} +
     {$ifdef OSWINDOWS} 'win64' {$else} 'linux' {$endif OSWINDOWS};
+
+/// the lowest cosine of aCount vectors against those of the reference
+function MinCosine(const aVectors, aRef: TSingleDynArray; aCount, aDim: PtrInt;
+  out aBelow: PtrInt): double;
+var
+  i, j: PtrInt;
+  cos, a: double;
+begin
+  result := 1;
+  aBelow := 0;
+  for i := 0 to aCount - 1 do
+  begin
+    cos := 0;
+    for j := i * aDim to (i + 1) * aDim - 1 do
+    begin
+      a := aVectors[j]; // widened before multiplying
+      cos := cos + a * aRef[j];
+    end;
+    if cos < result then
+      result := cos;
+    if cos < 0.999 then
+      inc(aBelow);
+  end;
+end;
 
 /// current resident memory in MB, -1 if unknown
 function RssMB: integer;
@@ -369,7 +415,7 @@ begin
 end;
 
 var
-  gguf, corpus, queries, refDocs, refQueries: TFileName;
+  gguf, corpus, queries, refVectors: TFileName;
   texts, lines: TRawUtf8DynArray;
   ref, v: TSingleDynArray;
   raw: RawUtf8;
@@ -381,10 +427,10 @@ var
   emb: TInferEmbedder;
   i, n, limit, tokens, h, below: PtrInt;
   t0, t1: Int64;
-  cos, minCos, a: double;
+  minCos: double;
   j: PtrInt;
   t2, t3: Int64;
-  // soak test
+  // soak test (first: all vectors of the plain run as well)
   soakMin, interval, pass, done, mism, tokTotal, lastTok: Int64;
   tLast: Int64;
   first: TSingleDynArray;
@@ -408,15 +454,15 @@ begin
     limit := GetInteger(pointer(StringToUtf8(ParamStr(2))));
   corpus := FindUp(MakePath(['tests', 'data', 'embed-de', 'corpus.jsonl']));
   queries := FindUp(MakePath(['tests', 'data', 'embed-de', 'queries.jsonl']));
-  refDocs := FindUp(MakePath(['tests', 'data', 'embed-de', 'reference', 'docs.f32']));
-  refQueries := FindUp(MakePath(['tests', 'data', 'embed-de', 'reference', 'queries.f32']));
+  refVectors := FindUp(MakePath(['tests', 'data', 'infer-ref', 'bge-m3-embed-de',
+    'tensors.bin']));
   if (gguf = '') or (corpus = '') then
   begin
     ConsoleWrite('usage: embed-bench [gguf] [texts=all] - model or corpus not found');
     ExitCode := 2;
     exit;
   end;
-  // documents then queries, in file order: the order of the lembed vectors
+  // documents then queries, in file order: the order of the reference vectors
   texts := nil;
   ref := nil;
   for i := 0 to 1 do
@@ -435,7 +481,7 @@ begin
         AddRawUtf8(texts, row.U['text']);
       end;
   end;
-  raw := StringFromFile(refDocs) + StringFromFile(refQueries);
+  raw := StringFromFile(refVectors); // one F32 tensor [texts, 1024]
   if length(raw) = length(texts) * 1024 * 4 then
   begin
     SetLength(ref, length(texts) * 1024);
@@ -468,25 +514,16 @@ begin
       StringToUtf8(gguf), 'bench');
     QueryPerformanceMicroSeconds(t1);
     ConsoleWrite('backend: lembed %, loaded in % ms', [EXT_PLATFORM, (t1 - t0) div 1000]);
-    minCos := 1;
-    below := 0;
+    first := nil;
+    for i := 0 to MinPtrInt(n, WARMUP) - 1 do
+      lembed.Embed(texts[i]);
     QueryPerformanceMicroSeconds(t0);
     for i := 0 to n - 1 do
     begin
       v := lembed.Embed(texts[i]);
-      if ref <> nil then
-      begin
-        cos := 0;
-        for j := 0 to high(v) do
-        begin
-          a := v[j];
-          cos := cos + a * ref[i * length(v) + j];
-        end;
-        if cos < minCos then
-          minCos := cos;
-        if cos < 0.999 then
-          inc(below);
-      end;
+      if first = nil then
+        SetLength(first, n * length(v));
+      MoveFast(pointer(v)^, first[i * length(v)], length(v) * SizeOf(single));
     end;
     QueryPerformanceMicroSeconds(t1);
     ConsoleWrite('peak RSS: % MB', [PeakRssMB]);
@@ -506,8 +543,10 @@ begin
       [n, tokens, tokens / MaxPtrInt(n, 1), (t1 - t0) div 1000,
        n * 1e6 / NotZero(t1 - t0), tokens * 1e6 / NotZero(t1 - t0)]);
     if ref <> nil then
-      ConsoleWrite('cosine against the lembed reference: min %, % below 0.999',
-        [minCos, below]);
+    begin
+      minCos := MinCosine(first, ref, n, 1024, below);
+      ConsoleWrite('cosine against FP32: min %, % below 0.999', [minCos, below]);
+    end;
     exit;
   end;
   if (ParamCount >= 3) and (ParamStr(3) = 'ref') then
@@ -590,15 +629,20 @@ begin
       exit;
     end;
     tokens := 0;
-    minCos := 1;
-    below := 0;
+    SetLength(first, n * h);
     FillCharFast(bTexts, SizeOf(bTexts), 0);
     FillCharFast(bTokens, SizeOf(bTokens), 0);
     FillCharFast(bTime, SizeOf(bTime), 0);
+    SetLength(tokc, n); // counted before the clock starts: Embed() tokenizes itself
+    for i := 0 to n - 1 do
+      tokc[i] := length(emb.Tokenizer.Encode(texts[i]));
+    for i := 0 to MinPtrInt(n, WARMUP) - 1 do
+      emb.Embed([texts[i]]);
+    timed.Reset;
     QueryPerformanceMicroSeconds(t0);
     for i := 0 to n - 1 do
     begin
-      j := length(emb.Tokenizer.Encode(texts[i]));
+      j := tokc[i];
       inc(tokens, j);
       if j <= 16 then
         bucket := 0
@@ -614,26 +658,17 @@ begin
       inc(bTexts[bucket]);
       inc(bTokens[bucket], j);
       inc(bTime[bucket], t3 - t2);
-      if ref <> nil then
-      begin
-        cos := 0;
-        for j := 0 to h - 1 do
-        begin
-          a := v[j];
-          cos := cos + a * ref[i * h + j];
-        end;
-        if cos < minCos then
-          minCos := cos;
-        if cos < 0.999 then
-          inc(below);
-      end;
+      MoveFast(pointer(v)^, first[i * h], h * SizeOf(single));
     end;
     QueryPerformanceMicroSeconds(t1);
     ConsoleWrite('% texts, % tokens (mean %) in % ms: % texts/s, % tokens/s',
       [n, tokens, tokens / MaxPtrInt(n, 1), (t1 - t0) div 1000,
        n * 1e6 / NotZero(t1 - t0), tokens * 1e6 / NotZero(t1 - t0)]);
     if ref <> nil then
-      ConsoleWrite('cosine against lembed: min %, % below 0.999', [minCos, below]);
+    begin
+      minCos := MinCosine(first, ref, n, h, below);
+      ConsoleWrite('cosine against FP32: min %, % below 0.999', [minCos, below]);
+    end;
     for bucket := 0 to 3 do
       if bTexts[bucket] > 0 then
         ConsoleWrite('  up to % tokens: % texts, % tokens, % ms per text, % tokens/s',

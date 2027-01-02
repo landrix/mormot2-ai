@@ -130,6 +130,11 @@ the full reports of the inference engine are in
   at 183 instead of 83, Qwen3-0.6B Q4_K_M at 1,419 instead of 549; the results are the same bit for
   bit (but for the limit under "Fixed"). New: `InferQuantizeRowQ8_KPascal`, the yardstick of the
   quantizer.
+- **BGE-M3 is timed against current engines** (B34): `tools/infer-ref/bench_embed.py` runs the texts of
+  `embed-bench` through llama.cpp, ONNX Runtime and OpenVINO. On an i9-14900K the native engine embeds
+  1,107 tokens/s, llama.cpp b13895 1,185 from the same file, ONNX Runtime 1.32.0 1,334 in FP32 and 2,895
+  with INT8 weights, lembed 521. `embed-bench` compares with the FP32 vectors of `transformers` instead of
+  those of lembed, and no longer counts the tokens within the measured time.
 - **RMSNorm uses AVX2** (B35): `InferRowSquares4` and `InferScaleRow`, with the same bits. It took
   6 % of the prefill of Qwen3-0.6B Q4_K_M on one thread, now about 1 %.
 - **The attention of a prompt takes about half the time on AVX2** (B35): the softmax scales its scores

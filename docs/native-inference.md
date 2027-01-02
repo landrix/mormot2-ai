@@ -400,7 +400,8 @@ encoding, because FPC 3.2 does not assemble NEON register lists), `threads` (ded
   never writes -128). The vpsignb trick of ggml requires this; the test adheres to it.
 - **LayerNorm on all cores**, row by row, with the reference arithmetic per row: bit-identical
   in both modes. On the i9 it thus dropped from 26 % to 3 % of the time.
-- **Measurement** (i9-14900K, Windows 11, FPC 3.2.2 win64; numbers in the README): native
+- **Measurement** (i9-14900K, Windows 11, FPC 3.2.2 win64; newer numbers, against other engines too, under
+  "BGE-M3 on the CPU against other engines"): native
   1039 tokens/s against lembed 524 (×1.98), 377 MB against 514 MB peak memory, cosine
   ≥ 0.9991. The default (22 threads) is also the best value.
 - **Windows throttles windowless processes** (power throttling/EcoQoS, e.g. started via SSH or
@@ -6821,6 +6822,47 @@ were measured there only as part of the combinations): key tiles of 32 and 64* r
 aligned to 64 bytes with a stride that is no power of two*; the values in sub-blocks of 32* keys; these
 together (32, aligned, 32 and 64, aligned, 64); the loads of the queries folded into the FMAs. The kernels
 of ARM have no counterpart of the two softmax loops yet.
+
+### BGE-M3 on the CPU against other engines (2027-01-02)
+
+Until now the embeddings were timed against lembed only. i9-14900K, Windows 11, FPC 3.2.4, the 320 texts
+of embed-de (16,268 tokens, 5 to 234 each), one text at a time after eight to warm up; three rounds,
+the engines in turn, medians. The cosine is the lowest against the FP32 vectors of `transformers`, the
+nDCG@10 that of the vectors of each engine (FP32: 0.8939).
+
+| Engine | Weights | Threads | tokens/s | Cosine | nDCG@10 |
+|---|---|---|---|---|---|
+| native | Q8_0 | 22 (default) | 1,107 | 0.9985 | 0.9018 |
+| llama.cpp b13895, `llama-server` | Q8_0, the same file | default | 1,185 | 0.9988 | 0.9010 |
+| | | 8 | 1,104 | | |
+| | | 24 | 1,184 | | |
+| llama.cpp b13895, `llama-embedding` | Q8_0, the same file | 8 | 1,128 | 0.9988 | 0.9010 |
+| | | 24 | 1,227 | | |
+| lembed (two runs) | Q8_0, the same file | default | 521 / 502 | 0.9988 | 0.8991 |
+| ONNX Runtime 1.32.0 | FP32 | default | 1,334 | 1.0000 | 0.8939 |
+| ONNX Runtime 1.32.0 | INT8 | default | 2,895 | 0.9678 | 0.8911 |
+| OpenVINO 2026.5.1 | FP32 | 8 | 1,146 | 1.0000 | 0.8939 |
+| OpenVINO 2026.5.1 | INT8, the same file | 8 | 828 | 0.9666 | 0.8916 |
+
+With one thread (one run each): native 122, llama.cpp 176, ONNX Runtime FP32 221 and INT8 609 tokens/s.
+
+- *The lead over lembed is one over lembed.* The server of a current llama.cpp is 7 % faster than
+  the native engine on the same file with all threads, tokenizer and HTTP included, and 1.4 times as fast
+  with one. `llama-embedding`, whose time has neither tokenizer nor warm-up, comes to 11 %. The linear
+  layers take 81 % of the native time (attention 5 %, GELU 7 %, LayerNorm 3 %).
+- *ONNX Runtime with INT8* is 2.6 times as fast as the native engine. Its vectors are further from the FP32
+  ones (0.968), the ranking on this corpus is not noticeably worse. Why it is this fast is not measured.
+- *OpenVINO* gains nothing from that INT8 file. 8 threads were the fastest of 8, 16 and 24 in a trial with
+  every fourth text.
+
+Files: `BAAI/bge-m3` at `5617a9f61b02` (`onnx/model.onnx` with its data file) and `Xenova/bge-m3` at
+`4de132583038` (`onnx/model_int8.onnx`). Calls: `embed-bench <gguf> all [threads|lembed]` and
+`bench_embed.py ort|openvino|llama …` in `tools/infer-ref`. `llama-embedding` is not in the packages of
+llama.cpp: it was built from the tag, with the `ggml` libraries of the official package, and changed in
+two places: one text per pass (it fills a pass with several texts; with up to 64 texts and 2,048 tokens per pass it
+reached 1,267 tokens/s), and the time of its loop printed, without the tokenizer. An empty request to
+`llama-server` takes 0.2 to 0.4 ms of the 43 ms per text. Under Windows lembed finds its libraries only
+with their folder in `PATH`.
 
 ### After that — as needed
 

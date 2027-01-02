@@ -55,6 +55,15 @@ LAI_LLAMA_CPP=<llama.cpp checkout> python tools/infer-ref/quantize_q5_1.py \
   vendor/models/qwen3-0.6b vendor/models/qwen3-0.6b-q8_0.gguf vendor/models/qwen3-0.6b-q5_1.gguf
 ```
 
+## Throughput of other engines
+
+`bench_embed.py` is no generator: it measures BGE-M3 on the CPU in ONNX Runtime, OpenVINO and
+llama.cpp over the texts of `demos/infer/embed-bench`, and prints tokens/s, the lowest cosine
+against the FP32 vectors and the nDCG@10. The engines are not in `requirements.txt`; the
+results, versions and model files are in
+[docs/native-inference.md](../../docs/native-inference.md), "BGE-M3 on the CPU against other
+engines".
+
 ## Sliding window and NoPE (phase D, D4)
 
 `make_reference_d4.py` uses the same environment and the helpers of `make_reference_qwen3.py`
