@@ -9,6 +9,7 @@
   Examples:
     .\scripts\run-delphi-tests.ps1                  # all suites (MCP, LLM, inference)
     .\scripts\run-delphi-tests.ps1 -Suite mcp       # one suite
+    .\scripts\run-delphi-tests.ps1 -Suite infer -Tests TTestInferFast   # one class
     .\scripts\run-delphi-tests.ps1 -ShowAll         # full compiler + test log
     .\scripts\run-delphi-tests.ps1 -Dcc 'C:\...\dcc64.exe'   # explicit compiler, no version check
 
@@ -27,10 +28,17 @@ param(
   [switch]$ShowAll,
   # compile only, do not run (e.g. to test the binary on another machine;
   # under x64 emulation the suite takes hours)
-  [switch]$BuildOnly
+  [switch]$BuildOnly,
+  # only these test classes, e.g. TTestInferFast,TTestInferGguf (with one -Suite);
+  # the test runner matches parts of names
+  [string[]]$Tests = @()
 )
 
 $ErrorActionPreference = 'Stop'
+# -Tests a,b arrives as one string when called through "pwsh -File"
+$Tests = @($Tests | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+if ($Tests -and ($Suite -eq 'all')) { throw '-Tests needs one -Suite: mcp, llm or infer.' }
+$testArgs = @($Tests | ForEach-Object { '--test'; $_ })
 $baseline = '37.0'   # Delphi 13
 
 $lai = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -119,12 +127,13 @@ foreach ($s in $suites) {
   }
 
   # mORMot TSynTests: without parameters -> Run; exit code reflects failed assertions
-  $runOut = & (Join-Path $out "$prog.exe") 2>&1
+  $runOut = & (Join-Path $out "$prog.exe") @testArgs 2>&1
   $runRc = $LASTEXITCODE
   $runOut | Set-Content -Path $testLog -Encoding utf8
   if ($ShowAll) { $runOut }
   $summary = $runOut | Select-String -Pattern 'Total assertions failed for all test suits' | Select-Object -Last 1
-  if (($runRc -eq 0) -and $summary) {
+  # more than zero assertions: a name in -Tests that matches nothing must not pass
+  if (($runRc -eq 0) -and ($summary -match ':\s+0 / [1-9]')) {
     Write-Host "PASS: $prog - $($summary.Line.Trim()) (Log: $testLog)"
   } else {
     Write-Host "FAIL: $prog (rc=$runRc) - full log: $testLog" -ForegroundColor Red

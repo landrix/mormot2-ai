@@ -32,10 +32,17 @@ param(
   [switch]$ShowAll,
   # compile only, do not run (e.g. to test the binary on another machine;
   # under x64 emulation the suite takes hours)
-  [switch]$BuildOnly
+  [switch]$BuildOnly,
+  # only these test classes, e.g. TTestInferFast,TTestInferGguf (with one -Suite);
+  # the test runner matches parts of names
+  [string[]]$Tests = @()
 )
 
 $ErrorActionPreference = 'Stop'
+# -Tests a,b arrives as one string when called through "pwsh -File"
+$Tests = @($Tests | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+if ($Tests -and ($Suite -eq 'all')) { throw '-Tests needs one -Suite: mcp, llm or infer.' }
+$testArgs = @($Tests | ForEach-Object { '--test'; $_ })
 
 $lai = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $mormot2 = if ($env:MORMOT2_ROOT) { $env:MORMOT2_ROOT } else { Join-Path $lai '..\..\..\shared\delphi\libs\_git_Synopse2' }
@@ -134,12 +141,13 @@ foreach ($s in $suites) {
   # Delphi 7 does not allow dots in the program name: "mcp.tests" becomes mcp.exe
   $exe = Join-Path $out "$s.exe"
   if (-not (Test-Path $exe)) { $exe = Join-Path $out "$prog.exe" }
-  $runOut = & $exe 2>&1
+  $runOut = & $exe @testArgs 2>&1
   $runRc = $LASTEXITCODE
   $runOut | Set-Content -Path $testLog -Encoding utf8
   if ($ShowAll) { $runOut }
   $summary = $runOut | Select-String -Pattern 'Total assertions failed for all test suits' | Select-Object -Last 1
-  if (($runRc -eq 0) -and $summary) {
+  # more than zero assertions: a name in -Tests that matches nothing must not pass
+  if (($runRc -eq 0) -and ($summary -match ':\s+0 / [1-9]')) {
     Write-Host "PASS: $prog - $($summary.Line.Trim()) (Log: $testLog)"
   } else {
     Write-Host "FAIL: $prog (rc=$runRc) - full log: $testLog" -ForegroundColor Red

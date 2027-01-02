@@ -674,6 +674,10 @@ bash scripts/build-demo.sh           # all demos (or pass one, e.g. llm/llm-agen
 .\scripts\build-delphi-demos.ps1             # all demos (or -Demo infer\llm-bench.lpr)
 .\scripts\build-delphi-demos.ps1 -Delphi7 -FastMM4 <dir>   # the same with Delphi 7
 # logs and binaries land in bin\delphi\
+.\scripts\run-delphi-tests.ps1 -Suite infer -Tests TTestInferFast   # some classes only, also with Delphi 7
+# FPC, on Windows (x64): one suite, some classes of it, or the whole inference suite in parallel
+.\scripts\run-fpc-win64-tests.ps1 -Suite infer -Tests TTestInferFast
+.\scripts\run-fpc-win64-tests.ps1 -Suite infer -Lanes
 # Delphi 7 (Win32):
 .\scripts\run-delphi7-tests.ps1 -FastMM4 <dir>   # same suites; bin\delphi7\
 ```
@@ -777,7 +781,8 @@ mormot2-ai/
   docs/     native-inference.md · native-embeddings.md · specs/mcp-2026-07-28/
   vendor/   mormot.ext.os (adopted) · models, sqlite-ext (gitignored, not in git)
   scripts/  run-fpc-{tests,llm-tests,infer-tests}.sh · build-demo.sh · fpc-env.sh
-            run-delphi-tests.ps1 · run-delphi7-tests.ps1 · build-delphi-demos.ps1
+            run-fpc-win64-tests.ps1 · run-delphi-tests.ps1 · run-delphi7-tests.ps1
+            build-delphi-demos.ps1
             x64-ext-verify.sh
   CONCEPT.md  DESIGN.md  LICENSE  NOTICE  SECURITY.md  UPSTREAM_BASE
 ```
