@@ -8,8 +8,8 @@
   "tokenizer_json_sha256": "21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08"
  },
  "environment": {
-  "created_utc": "2026-10-14T11:55:22Z",
-  "platform": "Linux aarch64",
+  "created_utc": "2027-01-02T14:35:12Z",
+  "platform": "Windows AMD64",
   "python": "3.12.13",
   "torch": "2.14.1+cpu",
   "transformers": "5.19.0",
@@ -10768,13 +10768,31 @@
    "text": "\ud83d\ude00X",
    "tokens": 4,
    "normalized": "\u2581\ud83d\ude00X"
+  },
+  {
+   "id": "unused_piece",
+   "text": "[PAD250000]",
+   "tokens": 7,
+   "normalized": "\u2581[PAD250000]"
+  },
+  {
+   "id": "unused_piece_glued",
+   "text": "x[PAD250000]y",
+   "tokens": 9,
+   "normalized": "\u2581x[PAD250000]y"
+  },
+  {
+   "id": "unused_piece_spaced",
+   "text": "a [PAD250000] b",
+   "tokens": 9,
+   "normalized": "\u2581a\u2581[PAD250000]\u2581b"
   }
  ],
  "format": 1,
  "blob": {
   "file": "tensors.bin",
-  "bytes": 377140,
-  "sha256": "87810896e2ef049096e977bd0da91eaf88c10fd1aaebdb9096b8e99186533429",
+  "bytes": 377368,
+  "sha256": "a518d173b89825c21dd6a7b57057444193ed64d2620d73439312a92f527a9408",
   "byte_order": "little",
   "layout": "row-major (C order)"
  },
@@ -10783,66 +10801,66 @@
    "name": "texts",
    "dtype": "u8",
    "shape": [
-    96995
+    97034
    ],
    "offset": 0,
-   "bytes": 96995,
-   "sha256": "caaaaa150e25f8b28f9cd81f177b933d0372768c43d5ba639cc5b21aa10fdb71",
+   "bytes": 97034,
+   "sha256": "ac2e68d3902bc85fa8c3dcfa0ee43c3ac48ee8208dccd9c109b7475d9a890fbf",
    "note": "UTF-8 of all case texts concatenated"
   },
   {
    "name": "text_offsets",
    "dtype": "i32",
    "shape": [
-    1349
+    1352
    ],
-   "offset": 96996,
-   "bytes": 5396,
-   "sha256": "37c6ba160ac7194c500b9ebb0eaf92c245b9ae1c960f47124a1a9bcca1caf78d",
+   "offset": 97036,
+   "bytes": 5408,
+   "sha256": "ddd9554338804518b143083b8ff2dd5c56942fc6a7c15eb4a194171927aaa029",
    "note": "case i = texts[text_offsets[i] .. text_offsets[i+1]-1]"
   },
   {
    "name": "normalized",
    "dtype": "u8",
    "shape": [
-    117331
+    117383
    ],
-   "offset": 102392,
-   "bytes": 117331,
-   "sha256": "b9b974887a281689509472d8700a53166224917e10115a92b41b0460346c5098",
+   "offset": 102444,
+   "bytes": 117383,
+   "sha256": "873db59a268710c6bfd9269fa3a8df817dfea0e90ac6f79397d2a73ff390c681",
    "note": "UTF-8 of all SentencePiece-normalized texts concatenated"
   },
   {
    "name": "normalized_offsets",
    "dtype": "i32",
    "shape": [
-    1349
+    1352
    ],
-   "offset": 219724,
-   "bytes": 5396,
-   "sha256": "e447e4b7fb7ad79c8ebe5128c18990e1b33b7336cfe788012f3897899cc540b9",
+   "offset": 219828,
+   "bytes": 5408,
+   "sha256": "f3251fbfe1a3a1bbec2e27afee1f2bf2ad796ea7d0328a97439e7a1b17f8ca06",
    "note": "case i = normalized[normalized_offsets[i] .. normalized_offsets[i+1]-1]"
   },
   {
    "name": "ids",
    "dtype": "i32",
    "shape": [
-    36656
+    36681
    ],
-   "offset": 225120,
-   "bytes": 146624,
-   "sha256": "dcfd2cc23457302ae3843bc4d410e5e2d08c1967559b265197d0b48449d627f9",
+   "offset": 225236,
+   "bytes": 146724,
+   "sha256": "a3f1364539254813001227c2b551e68964149e6eda9b8539267b99968129bf17",
    "note": "all cases concatenated"
   },
   {
    "name": "offsets",
    "dtype": "i32",
    "shape": [
-    1349
+    1352
    ],
-   "offset": 371744,
-   "bytes": 5396,
-   "sha256": "070f07d73f88d05b7634042b6a8cfca345130729ccb20eb7286660dace40e230",
+   "offset": 371960,
+   "bytes": 5408,
+   "sha256": "09cfe2ede8b3842b659e0958070129db2f47c94158d80437035eadb056a0ebd2",
    "note": "case i = ids[offsets[i] .. offsets[i+1]-1]"
   }
  ]

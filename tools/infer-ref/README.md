@@ -414,8 +414,9 @@ Targets:
   its control symbols (`<s>`, `</s>`, `<pad>`) in the text. That is `parse_special=false`, and
   this is how the native tokenizer must work. The HF tokenizer, in contrast, recognizes `<s>`
   even with `split_special_tokens` or `encode_special_tokens`, because `<s>` is an entry of its
-  Unigram vocabulary (measured, see `tokenizer_checks` in the manifest). For every text
-  without such a literal the script checks that both give the same IDs. Mapping to
+  Unigram vocabulary (measured, see `tokenizer_checks` in the manifest). For the cases of
+  `bge-m3` and the corpus texts the script checks that both give the same IDs without such a
+  literal; `bge-m3-tokens` has more cases where they differ, each with its `hf_ids`. Mapping to
   XLM-R: SentencePiece ID + 1, except `<unk>` 0→3, `<s>` 1→0, `</s>` 2→2.
 
 Regenerate only when the model, the environment or the cases change. Then rewrite all

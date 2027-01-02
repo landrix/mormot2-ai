@@ -366,8 +366,8 @@ begin
           EInferError.RaiseUtf8('%: piece % is a second unknown token', [self, i]);
       TT_CONTROL, TT_UNUSED:
         // never matched in text: control pieces by parse_special=false, unused
-        // ones as the oracle does (lembed reads "[PAD250000]" of BGE-M3 as
-        // plain text - lembed-tokens, extra cases)
+        // ones because they are none of the SentencePiece model ("[PAD250000]"
+        // of BGE-M3 is plain text there - bge-m3-tokens, unused_piece)
         ;
       TT_USER_DEFINED, TT_BYTE:
         // matched in the normalizer, or byte fallback: not implemented, so

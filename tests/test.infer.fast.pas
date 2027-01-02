@@ -4031,8 +4031,8 @@ begin
       'BGE-M3 Q8 vector, exact mode = reference');
     cmp := InferCompare(pointer(v3), pointer(v1), length(v1), 1, 1);
     // float lanes against double: the activation quantization amplifies the
-    // rounding differences (measured 0.99981); the gate against lembed is the
-    // corpus test in test.infer.gguf
+    // rounding differences (measured 0.99981); the gate against the FP32
+    // vectors is the corpus test in test.infer.gguf
     CheckUtf8(cmp.Cosine >= 0.9995, 'BGE-M3 Q8 vector, fast mode: cosine %',
       [cmp.Cosine]);
   finally

@@ -1396,17 +1396,15 @@ prüfen und einen klaren Fehler melden.
 Bisher messen wir gegen lembed (Embeddings), `transformers` (Token und Logits, `tools/infer-ref`),
 ggml (Quantisierung) und llama.cpp auf der GPU (`llama-bench`, B31). Fast alles davon gehört zur
 ggml-Familie: Ist sie an einer Stelle langsam, fällt es nicht auf. lembed fliegt zudem raus
-(„Nicht mehr verfolgen“); die Gates für BGE-M3 hängen aber noch an lembed (Kosinus ≥ 0,999 und
-nDCG@10 in `tests/test.infer.gguf.pas`, Tempovergleich in `embed-bench`). Dieser Eintrag ergänzt
+(„Nicht mehr verfolgen“); an lembed hängt noch der Tempovergleich in `embed-bench`. Dieser Eintrag ergänzt
 Referenzen, die davon unabhängig sind. Alle nur als Messlatte: kein Code übernehmen, Lizenz nur
 prüfen, falls doch eine Vorlage daraus wird (Tabelle „Vorlagen und Lizenzen“ in
 `native-inference.md`).
 
 Schon vorhanden, deshalb nicht Teil dieses Eintrags: llama.cpp auf der GPU (B31), Recall des
 1-Bit-Index gegen den exakten Scan (`native-embeddings.md`), GFLOPS und Bandbreite der GPU-Kernel
-(`native-inference.md`), FP32-Vektoren von BGE-M3 aus `transformers` für embed-de
-(`tests/data/infer-ref/bge-m3-embed-de/`, in `tests/test.infer.pas` nur gegen das lembed-Orakel
-geprüft) und die Token-IDs gegen SentencePiece (alle 1348 Fälle von `bge-m3-tokens`). Die
+(`native-inference.md`), das Gütegate von BGE-M3 gegen
+`transformers` (FP32) und die Token-IDs gegen SentencePiece. Die
 Schwellen unten sind Vorschläge, keine Entscheidung.
 
 ### Stufe 1 — CPU: llama.cpp und die Grenze des Rechners (Rest)
@@ -1423,29 +1421,26 @@ Modus von `llm-bench`). Was unter den Schwellen liegt, steht in B35. Offen:
 
 ### Stufe 2 — BGE-M3 ohne lembed
 
-Ablauf (Nutzerentscheidung 2027-01-02): (1) Güte-Gates und Token-IDs auf `transformers` und
-SentencePiece umstellen, als eigene Scheibe nach der Attention im Prefill (B35); (2) den
-Tempovergleich in `embed-bench` auf ONNX Runtime und llama.cpp mit derselben GGUF-Datei umstellen
-(vorher prüfen, ob dessen Paket dafür alles mitbringt); (3) ausbauen: `vec0` hängt nicht am Orakel
-und kann vorgezogen werden, `lembed` erst nach (1) und (2). Die Tests laden lembed für BGE-M3 nicht,
-sie lesen gespeicherte Vektoren. Der Ausbau ist für Anwender inkompatibel: beide Units
-(`mormot.ai.vectorstore.sqlitevec`, `mormot.ai.embed.lembed`) in einem Release als veraltet
-kennzeichnen, im folgenden entfernen. Vorher im Monorepo nachsehen, ob dort lembed als Rückfall
-eingestellt ist oder `vec0`-Tabellen in Datenbanken liegen.
+Ablauf (Nutzerentscheidung 2027-01-02), Schritt 1 ist erledigt: Die Tests vergleichen BGE-M3 nur noch
+mit den FP32-Vektoren aus `transformers` und mit SentencePiece (Zahlen in `native-inference.md`,
+Phase 1b). Offen:
 
-- Güte: die Gates von lembed auf die vorhandenen FP32-Vektoren aus `transformers`
-  (`bge-m3-embed-de/`) umstellen. Gate (Vorschlag): Kosinus ≥ 0,9999 mit `idtF32`; für Q8_0 gegen
-  FP32 eine eigene Toleranz festlegen (der Referenzvertrag v1 hängt heute an der Q8-Datei von
-  lembed, siehe `native-inference.md` Phase 1b); nDCG@10 nicht unter dem heutigen Gate (0,8863).
-- Zweite Gegenprobe: FlagEmbedding (BAAI, FP32) in `tools/infer-ref` auf demselben Korpus; beim
-  Umsetzen prüfen, welche Teile es mit dem Weg über `transformers` gemeinsam hat. Soll später auch
+- *Schritt 2, Tempo:* ONNX Runtime (CPU, FP32 und INT8) und llama.cpp mit derselben GGUF-Datei auf
+  denselben 320 Texten statt lembed in `embed-bench`, auf dem i9 zusätzlich OpenVINO (vorher prüfen, ob
+  das Paket von llama.cpp dafür alles mitbringt). Beantwortet, ob der Vorsprung gegen lembed (README:
+  1,96-1,98x unter Windows, 1,58x unter WSL, auf dem Snapdragon 0,99-1,15x) an uns liegt oder an lembed.
+- *Schritt 3, ausbauen:* `vec0` hängt nicht am Orakel und kann vorgezogen werden, `lembed` erst nach
+  Schritt 2, dann auch `tests/data/infer-ref/lembed-tokens/` (liest kein Test mehr) samt Ziel im
+  Generator. `tests/data/embed-de/reference/` (Vektoren von lembed) lesen noch `embed-bench`,
+  `vector-bench` und der Test des nativen Stores. Mehrere Generatoren in `tools/infer-ref` laden die
+  ggml-Bibliotheken des lembed-Pakets; vor dem Löschen von `vendor/sqlite-ext` brauchen sie ein anderes.
+  Der Ausbau ist für Anwender inkompatibel: beide Units (`mormot.ai.vectorstore.sqlitevec`,
+  `mormot.ai.embed.lembed`) in einem Release als veraltet kennzeichnen, im folgenden entfernen. Vorher
+  im Monorepo nachsehen, ob dort lembed als Rückfall eingestellt ist oder `vec0`-Tabellen in
+  Datenbanken liegen.
+- *Bei Bedarf, zweite Gegenprobe:* FlagEmbedding (BAAI, FP32) in `tools/infer-ref` auf demselben Korpus;
+  beim Umsetzen prüfen, welche Teile es mit dem Weg über `transformers` gemeinsam hat. Soll später auch
   die Referenz für Sparse- und ColBERT-Ausgabe liefern, sofern es beide ausgibt.
-- Tempo: ONNX Runtime (CPU, FP32 und INT8) auf denselben 320 Texten, auf dem i9 zusätzlich
-  OpenVINO. Beantwortet, ob der Vorsprung gegen lembed (README: 1,96-1,98x unter Windows, 1,58x
-  unter WSL, auf dem Snapdragon 0,99-1,15x) an uns liegt oder an lembed.
-- Erst wenn Güte und Tempo ohne lembed gemessen sind, kann lembed als Orakel wegfallen (dann auch
-  `lembed-tokens/`; die Token-IDs deckt SentencePiece ab, bis auf die drei Fälle mit `[PAD250000]`
-  in `extra/` - die vorher in die SentencePiece-Referenz übernehmen).
 
 ### Stufe 3 — Eigene KLD für quantisierte Decoder
 
@@ -1580,5 +1575,4 @@ Vermutungen unten vor jeder Änderung prüfen. Reihenfolge nach Abstand und Nutz
   NVFP4): gestrichen (Nutzerentscheidung 2026-10-20) - vier neue Bausteine für ein Modell,
   eigene Lizenz. Nur bei konkretem Bedarf wieder aufnehmen.
 - SQLite-Extensions `vec0` / `lembed`: fliegen langfristig raus (nativer Store und native
-  Engine ersetzen sie) — kein Ausbau mehr. lembed ist heute noch das Orakel für BGE-M3; Ablauf
-  des Ausbaus in B34, Stufe 2.
+  Engine ersetzen sie) — kein Ausbau mehr. Ablauf des Ausbaus in B34, Stufe 2.

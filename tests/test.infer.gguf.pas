@@ -5,8 +5,8 @@
 //   oracle), the GGUF reader against a tiny file and damaged variants of it, the
 //   tiny XLM-R as GGUF against a forward with ggml's kernels
 // - the real gate needs vendor/models/bge-m3-q8_0.gguf (or $LAI_GGUF), the file of
-//   reference contract v1: token ids against SentencePiece and lembed, vectors
-//   against tests/data/embed-de/reference (lembed). Says SKIP without the file,
+//   reference contract v1: token ids against SentencePiece, vectors against the
+//   FP32 ones of transformers (bge-m3-embed-de). Says SKIP without the file,
 //   LAI_REQUIRE_MODEL=1 makes that a failure. The full corpus with nDCG@10 is
 //   slow on the scalar reference: it runs with LAI_INFER_GATE=1 only, a few short
 //   texts run always
@@ -36,7 +36,7 @@ uses
   test.infer.ref;
 
 type
-  /// phase 1b: GGUF reader, Q8_0 kernels, BGE-M3 Q8 against lembed
+  /// phase 1b: GGUF reader, Q8_0 kernels, BGE-M3 Q8 against FP32
   TTestInferGguf = class(TSynTestCase)
   protected
     fCpu: TInferCpuBackend;
@@ -49,7 +49,7 @@ type
       aRows, aWidth: PtrInt);
     /// the real Q8 file, '' with SKIP (or a failure if LAI_REQUIRE_MODEL=1)
     function RealModel: TFileName;
-    /// embed corpus texts and compare with the lembed vectors; aAll = whole
+    /// embed corpus texts and compare with the FP32 vectors; aAll = whole
     // corpus plus nDCG@10, otherwise the aShort shortest docs and queries
     procedure CheckCorpus(aAll: boolean; aShort: PtrInt; aBackend: TInferBackend;
       const aName: RawUtf8);
@@ -96,11 +96,14 @@ type
     /// tokenizer metadata of another pipeline is refused
     procedure GgufTokenizerRefusesForeignMetadata;
     /// BGE-M3 tokenizer from the GGUF metadata: ids like SentencePiece on every
-    // case and like lembed on every case without a special-token literal
+    // case, special-token literals and an unused piece as text included
     procedure BgeM3GgufTokenizer;
-    /// BGE-M3 Q8: short corpus texts against the lembed vectors
+    /// the yardstick of the quality gate, without a model: the FP32 vectors rank
+    // the corpus as measured when they were made
+    procedure Fp32VectorsRankCorpus;
+    /// BGE-M3 Q8: short corpus texts against the FP32 vectors of transformers
     procedure BgeM3Q8ShortTexts;
-    /// the gate of phase 1b: whole corpus, cosine >= 0.999, nDCG@10 >= 0.8863
+    /// the quality gate: whole corpus, cosine to FP32, nDCG@10 >= 0.8863
     // (LAI_INFER_GATE=1)
     procedure BgeM3Q8CorpusGate;
   end;
@@ -112,11 +115,13 @@ function FindBgeM3Gguf: TFileName;
 implementation
 
 const
-  /// nDCG@10 of the lembed oracle on embed-de, and the gate: at most one point
-  // below (docs/native-inference.md, phase 1b)
-  LEMBED_NDCG10 = 0.89629361138298;
+  /// nDCG@10 of the FP32 vectors of transformers on embed-de (bge-m3-embed-de,
+  // Fp32VectorsRankCorpus computes it again), and the gate of phase 1b for Q8_0
+  FP32_NDCG10 = 0.89386297685;
   GATE_NDCG10 = 0.8863;
-  GATE_COSINE = 0.999;
+  /// what Q8_0 may cost against FP32: measured 2027-01-02: at
+  // least 0.99850 over the 320 texts
+  GATE_COSINE = 0.998;
 
 function FindBgeM3Gguf: TFileName;
 var
@@ -1300,15 +1305,15 @@ end;
 procedure TTestInferGguf.BgeM3GgufTokenizer;
 var
   fn: TFileName;
-  dir, ldir: TFileName;
+  dir: TFileName;
   g: TGgufFile;
   tok: TUgmTokenizer;
-  ref, lem: TInferRefSet;
+  ref: TInferRefSet;
   cases: PDocVariantData;
-  ids, offsets, lids, loffsets, literal: PIntegerArray;
+  ids, offsets: PIntegerArray;
   texts, norms: PByteArray;
   textOffsets, normOffsets: PIntegerArray;
-  n, i, j, first, count, refBad, normBad, lembedSame, lembedOther: PtrInt;
+  n, i, first, count, refBad, normBad, literal, unused: PtrInt;
   mine: TIntegerDynArray;
   text, expected: RawUtf8;
 
@@ -1331,13 +1336,11 @@ begin
   if fn = '' then
     exit;
   dir := FindInferRefDir('bge-m3-tokens');
-  ldir := FindInferRefDir('lembed-tokens');
-  if CheckFailed((dir <> '') and (ldir <> ''), 'token references found') then
+  if CheckFailed(dir <> '', 'token reference found') then
     exit;
   g := nil;
   tok := nil;
   ref := nil;
-  lem := nil;
   try
     g := TGgufFile.Create(fn);
     tok := TUgmTokenizer.CreateFromGguf(g);
@@ -1345,7 +1348,6 @@ begin
     CheckUtf8((tok.BosId = 0) and (tok.PadId = 1) and (tok.EosId = 2) and
       (tok.UnkId = 3), 'special ids');
     ref := TInferRefSet.CreateFromFolder(dir);
-    lem := TInferRefSet.CreateFromFolder(ldir);
     cases := ref.Manifest^.A['cases'];
     ids := ref.I32('ids', n);
     offsets := ref.I32('offsets', n);
@@ -1353,14 +1355,10 @@ begin
     textOffsets := ref.I32('text_offsets', n);
     norms := ref.U8('normalized', n);
     normOffsets := ref.I32('normalized_offsets', n);
-    lids := lem.I32('ids', n);
-    loffsets := lem.I32('offsets', n);
-    literal := lem.I32('special_literal', n);
-    CheckEqual(n, cases^.Count, 'lembed ids for every case');
     refBad := 0;
     normBad := 0;
-    lembedSame := 0;
-    lembedOther := 0;
+    literal := 0;
+    unused := 0;
     for i := 0 to cases^.Count - 1 do
     begin
       FastSetString(text, @texts^[textOffsets^[i]], textOffsets^[i + 1] - textOffsets^[i]);
@@ -1373,40 +1371,20 @@ begin
         normOffsets^[i + 1] - normOffsets^[i]);
       if tok.Normalize(text) <> expected then
         inc(normBad);
-      // lembed: equal without a special literal; with one, lembed reads a
-      // control token (parse_special=true) and we must not
-      j := loffsets^[i];
-      if literal^[i] = 0 then
-      begin
-        if Same(lids, j, loffsets^[i + 1] - j) then
-          inc(lembedSame)
-        else
-          CheckUtf8(false, 'case %: other ids than lembed', [_Safe(cases^.Values[i])^.U['id']]);
-      end
-      else if not Same(lids, j, loffsets^[i + 1] - j) then
-        inc(lembedOther);
-    end;
-    // pieces of other types (UNUSED [PAD250000]) as text: like lembed
-    texts := lem.U8('extra/texts', n);
-    textOffsets := lem.I32('extra/text_offsets', n);
-    lids := lem.I32('extra/ids', n);
-    loffsets := lem.I32('extra/offsets', n);
-    for i := 0 to n - 2 do
-    begin
-      FastSetString(text, @texts^[textOffsets^[i]], textOffsets^[i + 1] - textOffsets^[i]);
-      mine := tok.Encode(text);
-      CheckUtf8(Same(lids, loffsets^[i], loffsets^[i + 1] - loffsets^[i]),
-        'extra case "%" like lembed (unused piece never matched)', [text]);
+      if IdemPChar(pointer(_Safe(cases^.Values[i])^.U['id']), 'UNUSED_PIECE') then
+        inc(unused);
+      if IdemPChar(pointer(_Safe(cases^.Values[i])^.U['id']), 'LIT_') then
+        inc(literal);
     end;
     CheckEqual(refBad, 0, 'ids like SentencePiece on every case');
     CheckEqual(normBad, 0, 'normalized like SentencePiece on every case');
-    CheckUtf8(lembedSame >= 1000, '% cases like lembed (gate: 1000)', [lembedSame]);
-    CheckUtf8(lembedOther > 0, 'special literals: % cases where lembed reads control ' +
-      'tokens and we read text', [lembedOther]);
-    AddConsole(FormatString('GGUF tokenizer: % cases like lembed, % special-literal ' +
-      'cases read as text', [lembedSame, lembedOther]));
+    // what only some cases show: control tokens as text, and the piece the
+    // GGUF vocabulary has more, of type UNUSED with a score of -10000
+    CheckEqual(literal, 30, 'cases with a special-token literal');
+    CheckEqual(unused, 3, 'cases with the unused piece');
+    AddConsole(FormatString('GGUF tokenizer: % cases like SentencePiece',
+      [cases^.Count]));
   finally
-    lem.Free;
     ref.Free;
     tok.Free;
     g.Free;
@@ -1442,17 +1420,79 @@ begin
   result := n > 0;
 end;
 
-/// raw float32 little-endian rows of aDim
-function ReadF32(const aFileName: TFileName; aRows, aDim: PtrInt): TSingleDynArray;
+/// the vectors of transformers for the corpus (bge-m3-embed-de), nil if they
+// are not aCount values
+function ReadFp32(const aName: RawUtf8; aCount: PtrInt): TSingleDynArray;
 var
-  raw: RawByteString;
+  ref: TInferRefSet;
+  p: PSingleArray;
+  n: PtrInt;
 begin
   result := nil;
-  raw := StringFromFile(aFileName);
-  if length(raw) <> aRows * aDim * SizeOf(single) then
-    exit;
-  SetLength(result, aRows * aDim);
-  MoveFast(pointer(raw)^, pointer(result)^, length(raw));
+  ref := TInferRefSet.CreateFromFolder(FindInferRefDir('bge-m3-embed-de'));
+  try
+    p := ref.F32(aName, n);
+    if n <> aCount then
+      exit;
+    SetLength(result, n);
+    MoveFast(p^, pointer(result)^, n * SizeOf(single));
+  finally
+    ref.Free;
+  end;
+end;
+
+/// graded nDCG@10 of the corpus: gain 2^g - 1, log2(rank + 1), equal scores in
+// corpus order
+function Ndcg10(const aDocs, aQueries: TJsonRows; const aDocVec,
+  aQueryVec: TSingleDynArray; aDim: PtrInt): double;
+var
+  i, j, k, d, best: PtrInt;
+  sc, dcg, idcg, a: double;
+  scores: array of double;
+  used: array of boolean;
+  grades: TIntegerDynArray;
+begin
+  SetLength(scores, length(aDocs));
+  SetLength(used, length(aDocs));
+  SetLength(grades, length(aDocs));
+  result := 0;
+  for i := 0 to high(aQueries) do
+  begin
+    for j := 0 to high(aDocs) do
+    begin
+      sc := 0;
+      for k := 0 to aDim - 1 do
+      begin
+        a := aQueryVec[i * aDim + k]; // widened before multiplying
+        sc := sc + a * aDocVec[j * aDim + k];
+      end;
+      scores[j] := sc;
+      used[j] := false;
+      grades[j] := aQueries[i].O['rel']^.I[aDocs[j].U['id']];
+    end;
+    dcg := 0;
+    for k := 1 to 10 do
+    begin
+      best := -1;
+      for j := 0 to high(aDocs) do
+        if not used[j] and ((best < 0) or (scores[j] > scores[best])) then
+          best := j;
+      used[best] := true;
+      dcg := dcg + ((1 shl grades[best]) - 1) * Ln(2) / Ln(k + 1);
+    end;
+    idcg := 0;
+    k := 0;
+    for d := 2 downto 1 do
+      for j := 0 to high(aDocs) do
+        if (grades[j] = d) and (k < 10) then
+        begin
+          inc(k);
+          idcg := idcg + ((1 shl d) - 1) * Ln(2) / Ln(k + 1);
+        end;
+    if idcg > 0 then
+      result := result + dcg / idcg;
+  end;
+  result := result / length(aQueries);
 end;
 
 procedure TTestInferGguf.CheckCorpus(aAll: boolean; aShort: PtrInt;
@@ -1465,10 +1505,7 @@ var
   pick: TIntegerDynArray;
   i, j, k, d, h, best, below: PtrInt;
   cmp: TInferCompare;
-  minCos, sc, dcg, idcg, ndcg, a: double;
-  scores: array of double;
-  used: array of boolean;
-  grades: TIntegerDynArray;
+  minCos, ndcg: double;
   timer: TPrecisionTimer;
 
   procedure EmbedOne(const aText: RawUtf8; const aRef: TSingleDynArray;
@@ -1482,7 +1519,7 @@ var
     if (cmp.Cosine < GATE_COSINE) or (Abs(InferL2Norm(pointer(v), h) - 1) > 1e-5) then
     begin
       inc(below);
-      CheckUtf8(false, '% row %: cosine % against lembed',
+      CheckUtf8(false, '% row %: cosine % against FP32',
         [aWhat, aRow, cmp.Cosine]);
     end;
   end;
@@ -1498,9 +1535,9 @@ begin
      ReadJsonl(data + 'queries.jsonl', queries), 'corpus read') then
     exit;
   h := 1024;
-  docRef := ReadF32(data + MakePath(['reference', 'docs.f32']), length(docs), h);
-  queryRef := ReadF32(data + MakePath(['reference', 'queries.f32']), length(queries), h);
-  if CheckFailed((docRef <> nil) and (queryRef <> nil), 'lembed vectors read') then
+  docRef := ReadFp32('docs', length(docs) * h);
+  queryRef := ReadFp32('queries', length(queries) * h);
+  if CheckFailed((docRef <> nil) and (queryRef <> nil), 'FP32 vectors read') then
     exit;
   timer.Start;
   emb := TInferEmbedder.CreateFromGguf(fn, aBackend);
@@ -1550,58 +1587,37 @@ begin
   finally
     emb.Free;
   end;
-  CheckEqual(below, 0, 'every vector with cosine >= 0.999 against lembed');
-  AddConsole(FormatString('BGE-M3 Q8 (%): min cosine against lembed %, %',
+  CheckEqual(below, 0, 'every vector close to FP32');
+  AddConsole(FormatString('BGE-M3 Q8 (%): min cosine against FP32 %, %',
     [aName, minCos, timer.Stop]));
   if not aAll then
     exit;
-  // graded nDCG@10 exactly as the oracle's generator: gain 2^g - 1, log2(rank+1),
-  // equal scores in corpus order
-  SetLength(scores, length(docs));
-  SetLength(used, length(docs));
-  SetLength(grades, length(docs));
-  ndcg := 0;
-  for i := 0 to high(queries) do
-  begin
-    for j := 0 to high(docs) do
-    begin
-      sc := 0;
-      for k := 0 to h - 1 do
-      begin
-        a := queryVec[i * h + k]; // widened before multiplying
-        sc := sc + a * docVec[j * h + k];
-      end;
-      scores[j] := sc;
-      used[j] := false;
-      grades[j] := queries[i].O['rel']^.I[docs[j].U['id']];
-    end;
-    dcg := 0;
-    for k := 1 to 10 do
-    begin
-      best := -1;
-      for j := 0 to high(docs) do
-        if not used[j] and ((best < 0) or (scores[j] > scores[best])) then
-          best := j;
-      used[best] := true;
-      dcg := dcg + ((1 shl grades[best]) - 1) * Ln(2) / Ln(k + 1);
-    end;
-    idcg := 0;
-    k := 0;
-    for d := 2 downto 1 do
-      for j := 0 to high(docs) do
-        if (grades[j] = d) and (k < 10) then
-        begin
-          inc(k);
-          idcg := idcg + ((1 shl d) - 1) * Ln(2) / Ln(k + 1);
-        end;
-    if idcg > 0 then
-      ndcg := ndcg + dcg / idcg;
-  end;
-  ndcg := ndcg / length(queries);
-  CheckUtf8(ndcg >= GATE_NDCG10, '% nDCG@10 % >= % (lembed %)',
-    [aName, ndcg, GATE_NDCG10, LEMBED_NDCG10]);
-  AddConsole(FormatString('BGE-M3 Q8 gate (%): nDCG@10 % (lembed %, gate %), ' +
-    'min cosine %', [aName, ndcg, LEMBED_NDCG10, GATE_NDCG10, minCos]));
+  ndcg := Ndcg10(docs, queries, docVec, queryVec, h);
+  CheckUtf8(ndcg >= GATE_NDCG10, '% nDCG@10 % >= % (FP32 %)',
+    [aName, ndcg, GATE_NDCG10, FP32_NDCG10]);
+  AddConsole(FormatString('BGE-M3 Q8 gate (%): nDCG@10 % (FP32 %, gate %), ' +
+    'min cosine %', [aName, ndcg, FP32_NDCG10, GATE_NDCG10, minCos]));
+end;
+
+procedure TTestInferGguf.Fp32VectorsRankCorpus;
+var
+  data: TFileName;
+  docs, queries: TJsonRows;
+  docRef, queryRef: TSingleDynArray;
+  ndcg: double;
+begin
+  data := FindEmbedDe;
+  if CheckFailed(data <> '', 'tests/data/embed-de found') then
+    exit;
+  if CheckFailed(ReadJsonl(data + 'corpus.jsonl', docs) and
+     ReadJsonl(data + 'queries.jsonl', queries), 'corpus read') then
+    exit;
+  docRef := ReadFp32('docs', length(docs) * 1024);
+  queryRef := ReadFp32('queries', length(queries) * 1024);
+  if CheckFailed((docRef <> nil) and (queryRef <> nil), 'FP32 vectors read') then
+    exit;
+  ndcg := Ndcg10(docs, queries, docRef, queryRef, 1024);
+  CheckUtf8(Abs(ndcg - FP32_NDCG10) < 1e-9, 'nDCG@10 of the FP32 vectors: %', [ndcg]);
 end;
 
 procedure TTestInferGguf.BgeM3Q8ShortTexts;
@@ -1615,7 +1631,7 @@ begin
   if GetEnvironmentVariable('LAI_INFER_GATE') <> '1' then
   begin
     AddConsole('SKIP BGE-M3 Q8 corpus gate: set LAI_INFER_GATE=1 (fast backend, ' +
-      'a few minutes; LAI_INFER_GATE_REF=1 adds the scalar reference, an hour)');
+      '15 s on an i9-14900K; LAI_INFER_GATE_REF=1 adds the scalar reference, an hour)');
     exit;
   end;
   // what ships: the fast backend; LAI_INFER_GATE_REF=1 adds the scalar reference

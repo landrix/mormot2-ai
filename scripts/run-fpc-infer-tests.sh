@@ -12,7 +12,7 @@ set -euo pipefail
 #   LAI_TESTS=TTestInferAudio run-fpc-infer-tests.sh  # only these test classes or
 #                                    # class.method names (comma-separated)
 #   LAI_INFER_GATE=1 run-fpc-infer-tests.sh  # + corpus gate BGE-M3 Q8 (nDCG@10,
-#                                    # scalar about 1 h; needs the lembed GGUF)
+#                                    # seconds to minutes; needs the GGUF)
 #
 # With models present (vendor/models/bge-m3/, vendor/models/bge-m3-q8_0.gguf)
 # the tests against the real BGE-M3 run as well, otherwise SKIP;

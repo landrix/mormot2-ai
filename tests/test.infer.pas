@@ -35,6 +35,8 @@ type
     /// batch ids, mask and positions: [rows, width], mask = ids <> pad,
     // positions per row as in CheckRun
     procedure CheckBatchInputs(aSet: TInferRefSet; aPad: PtrInt);
+    /// aRows vectors of 1024 finite values and unit length
+    procedure CheckUnitRows(aSet: TInferRefSet; const aName: RawUtf8; aRows: PtrInt);
     /// row aRow of a batch tensor against the single-run tensor
     procedure CheckBatchRow(aSet: TInferRefSet; const aBatch, aSingle: RawUtf8;
       aRow, aDim: PtrInt; aAtol, aRtol: double);
@@ -47,7 +49,7 @@ type
     procedure CompareCatchesErrors;
     /// the tiny XLM-R fixture is internally consistent
     procedure TinyFixtureIsConsistent;
-    /// the BGE-M3 reference is internally consistent and matches the lembed oracle
+    /// the BGE-M3 reference is internally consistent
     procedure BgeM3ReferenceIsConsistent;
     /// the operator fixtures satisfy the properties of their operator
     procedure OperatorFixturesAreSound;
@@ -57,9 +59,9 @@ type
 implementation
 
 const
-  DATASETS: array[0..11] of RawUtf8 = (
+  DATASETS: array[0..10] of RawUtf8 = (
     'ops', 'tiny-xlmr', 'bge-m3', 'bge-m3-embed-de', 'bge-m3-tokens',
-    'q8', 'q4', 'q5', 'mxfp4', 'qk', 'tiny-gguf', 'lembed-tokens');
+    'q8', 'q4', 'q5', 'mxfp4', 'qk', 'tiny-gguf');
 
 /// v / ||v|| in double, stored as single
 procedure Normalized(aValues: PSingleArray; aCount: PtrInt;
@@ -113,6 +115,27 @@ begin
   if dir = '' then
     EInferRef.RaiseUtf8('dataset tests/data/infer-ref/% not found', [aDataset]);
   result := TInferRefSet.CreateFromFolder(dir);
+end;
+
+procedure TTestInferReference.CheckUnitRows(aSet: TInferRefSet;
+  const aName: RawUtf8; aRows: PtrInt);
+var
+  v: PSingleArray;
+  n, i, bad: PtrInt;
+begin
+  v := aSet.F32(aName, n);
+  if CheckFailed(n = aRows * 1024, 'FP32 corpus vectors') then
+    exit;
+  bad := 0;
+  for i := 0 to n - 1 do
+    if PCardinalArray(v)^[i] and $7f800000 = $7f800000 then
+      inc(bad);
+  CheckEqual(bad, 0, 'no NaN/Inf in the FP32 vectors');
+  if bad = 0 then
+    for i := 0 to aRows - 1 do
+      if not (Abs(InferL2Norm(@v^[i * 1024], 1024) - 1) < 1e-5) then
+        inc(bad);
+  CheckEqual(bad, 0, 'FP32 corpus vectors have unit norm');
 end;
 
 procedure TTestInferReference.CheckRun(aSet: TInferRefSet;
@@ -406,14 +429,7 @@ procedure TTestInferReference.BgeM3ReferenceIsConsistent;
 var
   s, de: TInferRefSet;
   cfg, cases: PDocVariantData;
-  dim, layers, pad, i, n, rows: PtrInt;
-  fp32: PSingleArray;
-  q8: RawByteString;
-  refdir: TFileName;
-  cmp: TInferCompare;
-  cosMin, cosSum: double;
-  normOk: boolean;
-  nonFinite: PtrInt;
+  dim, layers, pad, i: PtrInt;
 begin
   s := LoadSet('bge-m3');
   try
@@ -437,36 +453,12 @@ begin
   finally
     s.Free;
   end;
-  // FP32 corpus vectors: unit length, and close to the lembed Q8 oracle
+  // FP32 corpus vectors: unit length, finite (TTestInferGguf compares the Q8_0
+  // file with them)
   de := LoadSet('bge-m3-embed-de');
   try
-    fp32 := de.F32('docs', n);
-    rows := n div 1024;
-    refdir := FindInferRefDir('bge-m3-embed-de');
-    refdir := ExtractFileDir(ExtractFileDir(ExcludeTrailingPathDelimiter(refdir)));
-    q8 := StringFromFile(MakePath([refdir, 'embed-de', 'reference', 'docs.f32']));
-    if CheckFailed(length(q8) = n * SizeOf(single),
-       'lembed oracle docs.f32 has the same rows') then
-      exit;
-    normOk := true;
-    nonFinite := 0;
-    cosMin := 1;
-    cosSum := 0;
-    for i := 0 to rows - 1 do
-    begin
-      normOk := normOk and (Abs(InferL2Norm(@fp32^[i * 1024], 1024) - 1) < 1e-5);
-      cmp := InferCompare(@fp32^[i * 1024], @PSingleArray(q8)^[i * 1024], 1024, 1, 0);
-      inc(nonFinite, cmp.NonFinite); // a NaN would be skipped by the cosine
-      if cmp.Cosine < cosMin then
-        cosMin := cmp.Cosine;
-      cosSum := cosSum + cmp.Cosine;
-    end;
-    CheckUtf8(normOk, 'FP32 corpus vectors have unit norm');
-    CheckEqual(nonFinite, 0, 'no NaN/Inf in the FP32 vectors or the Q8 oracle');
-    // Q8_0 weights cost a little precision, never the direction (measured
-    // 2026-10-14: min 0.99868, mean 0.99929)
-    CheckUtf8(cosMin > 0.998, 'FP32 vs lembed Q8: min cosine % (mean %) over % docs',
-      [cosMin, cosSum / rows, rows]);
+    CheckUnitRows(de, 'docs', 262);
+    CheckUnitRows(de, 'queries', 58);
   finally
     de.Free;
   end;

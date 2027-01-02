@@ -137,11 +137,11 @@ Streamed, and on Vulkan or CUDA: [`demos/llm/llm-quickstart.lpr`](demos/llm/llm-
 (`llm-quickstart <folder | file.gguf> [question] [cpu | vulkan | cuda]`).
 
 **How it is checked.** Every layer is compared against a fixed Python reference
-(`tools/infer-ref/`, data under `tests/data/infer-ref/`); token ids match lembed on all
-1318 cases without special-token literals (those are deliberately treated as text and
-checked against SentencePiece instead); on a German retrieval corpus the embeddings reach
-nDCG@10 **0.9004** on the NEON path and **0.8994** on the AVX2 path (lembed 0.8963,
-gate 0.8863), with a cosine of at least 0.9991 against lembed's vectors. The backend has two arithmetic contracts: `Exact = true` is bit-identical to the
+(`tools/infer-ref/`, data under `tests/data/infer-ref/`); token ids match SentencePiece
+on all 1351 cases, special-token literals included (they are text here); on a German retrieval
+corpus the Q8_0 embeddings reach nDCG@10 **0.9004** on the NEON path (2026-10-14) and
+**0.9018** on the AVX2 path (2027-01-02; the FP32 vectors of `transformers` 0.8939, gate
+0.8863), with a cosine of at least 0.9985 against those FP32 vectors. The backend has two arithmetic contracts: `Exact = true` is bit-identical to the
 scalar double reference on all cores; the default computes in float lanes like ggml and
 is tested against the reference with stated tolerances.
 
@@ -665,7 +665,7 @@ what makes the lingua-franca seam a claim you can check rather than one you have
 bash scripts/run-fpc-tests.sh        # MCP suite
 bash scripts/run-fpc-llm-tests.sh    # LLM suite
 bash scripts/run-fpc-infer-tests.sh  # native inference suite (reference data, no model needed)
-LAI_INFER_GATE=1 bash scripts/run-fpc-infer-tests.sh  # + BGE-M3 Q8 corpus gate (nDCG@10, ~1 h scalar)
+LAI_INFER_GATE=1 bash scripts/run-fpc-infer-tests.sh  # + BGE-M3 Q8 corpus gate (nDCG@10; 15 s on an i9-14900K)
 bash scripts/build-demo.sh           # all demos (or pass one, e.g. llm/llm-agent.lpr)
 # VERBOSE=1 for the full compiler/test log; logs land in bin/fpc/
 ```
@@ -811,7 +811,7 @@ provider or runtime, not only against tests.
 | GPU backends (`mormot.ai.infer.vulkan`, `.cuda`, `.model.qwen3.vulkan`, `.model.qwen3.cuda`) | **works** | the whole forward pass, experts included, checked against the CPU on every run (logits cosine, argmax, for MoE the expert choice separately); Vulkan on an RTX 5090, an Adreno X1-85 and an M2 Pro (MoltenVK), CUDA on the RTX 5090 - mixture of experts with Qwen3-30B-A3B on the RTX 5090, on the other GPUs with the tiny MoE model; flash attention, F16 KV cache, the experts of a decode step chosen on the device, a decode step as one CUDA graph; every GGUF weight type the CPU reads (Q8_0, Q4_0, Q5_0, Q5_1, Q4_K, Q6_K, MXFP4); gpt-oss on Vulkan and CUDA (attention sinks, the output, router and expert biases, the clamped SwiGLU, MXFP4 weights) |
 | Load governor (`mormot.ai.governor`) | **works** | tested on a fake clock and a fake sysfs tree; the CPU temperature path needs a Linux CPU sensor, which WSL2 does not expose - not yet seen on real sensor hardware; the GPU temperature threshold reads NVML (one latch per source, one shared wait budget) |
 | Telemetry (`mormot.ai.telemetry`) | **works** | NVML values equal to `nvidia-smi` in the same seconds under steady load on an RTX 5090 (Windows; during a load change readings a fraction of a second apart differ), NVML under WSL too; CPU load against a known load on Windows, WSL (equal to `vmstat`) and macOS (beside `top`); `llm-bench` with `LAI_TELEMETRY=1` prints energy and tokens per joule per phase (CUDA and Vulkan find their board by its PCI address). Not yet: CPU clock and temperature on Windows and macOS, the Linux clock and temperature on real hardware, AMD and Apple GPUs (backlog B12) |
-| Embeddings via `lembed` (local GGUF) | **works, needs a native library** | shared per model name; calls are serialised (its context is not re-entrant); kept as fallback and as the oracle of the native engine until independent quality and speed checks replace it (backlog B34) |
+| Embeddings via `lembed` (local GGUF) | **works, needs a native library** | shared per model name; calls are serialised (its context is not re-entrant); kept as fallback and for the speed comparison until an independent one replaces it (backlog B34) |
 | Vector store `sqlite-vec` | **works, needs a native library** | superseded by the native store; real-extension test is env-gated (`SQLITE_EXT_DIR`) |
 | pgvector backend, Ollama embedder | **not built** | the `IVectorStore` / `IEmbedder` seams exist; built when a deployment needs them |
 

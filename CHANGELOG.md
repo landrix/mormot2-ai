@@ -149,6 +149,10 @@ the full reports of the inference engine are in
   results. Qwen3-0.6B Q4_K_M on an M5 Pro decodes at 184 instead of 153 tokens/s with 6 threads and
   at 186 instead of 137 with 12; on an i9-14900K 5 % faster with 8 threads, unchanged with 16 and 22.
 
+- **The quality gate of BGE-M3 no longer depends on lembed** (B34): the Q8_0 file is compared with the
+  FP32 vectors of `transformers` (cosine at least 0.998, nDCG@10 at least 0.8863 as before), its token
+  ids with SentencePiece alone.
+
 ### Fixed
 
 - **The K-quant quantizer stores zeros up to the exact limit**: activation blocks whose largest

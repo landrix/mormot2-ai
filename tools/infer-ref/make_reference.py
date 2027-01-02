@@ -418,8 +418,8 @@ def embed_de(tok, model, bge_manifest):
                        "max_tokens": maxtok}
     manifest = {
         "dataset": "bge-m3-embed-de",
-        "note": "FP32 reference vectors of tests/data/embed-de. They do NOT replace the "
-                "lembed Q8 oracle in embed-de/reference nor the nDCG gate of phase 1b.",
+        "note": "FP32 reference vectors of tests/data/embed-de, for the quality gate of the "
+                "Q8_0 file (cosine, nDCG@10).",
         "model": {"id": MODEL_ID, "revision": REVISION,
                   "converted_sha256": bge_manifest["model"]["converted"]["sha256"]},
         "pipeline": bge_manifest["pipeline"],
@@ -545,6 +545,11 @@ def tokens(snapshot):
                     texts.append((f"{name}_{r['id']}", r["text"]))
     texts += designed_cases()
     texts += generated_cases(900, TINY_SEED)
+    # the GGUF vocabulary has a piece of type UNUSED more than SentencePiece,
+    # [PAD250000]: as text it is no piece (after the older cases, whose order and
+    # offsets stay)
+    texts += [("unused_piece", "[PAD250000]"), ("unused_piece_glued", "x[PAD250000]y"),
+              ("unused_piece_spaced", "a [PAD250000] b")]
     if len({cid for cid, _ in texts}) != len(texts):
         raise ValueError("duplicated case id")
     flat, offsets, cases = [], [], []

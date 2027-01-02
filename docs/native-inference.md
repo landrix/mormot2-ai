@@ -314,6 +314,14 @@ block type in `tensor`; `Linear` takes typed weights (`TInferWeight`). Result:
 - **Vectors and gate** (whole corpus, `LAI_INFER_GATE=1`): cosine against lembed
   at least 0.99953 (all 320 texts above 0.999), **nDCG@10 0.8989**
   (gate 0.8863, lembed 0.8963).
+- **Gate without lembed (2027-01-02):** the test now compares with the FP32 vectors of
+  `transformers` (`bge-m3-embed-de`) and with SentencePiece only. Measured with AVX2 on the i9-14900K,
+  whole corpus in 15 s: cosine against FP32 at least 0.99850 (gate 0.998), nDCG@10 0.9018, the FP32
+  vectors 0.8939, gate still 0.8863. The three texts with `[PAD250000]` moved to `bge-m3-tokens`;
+  SentencePiece 0.2.2 gives the ids lembed gave. They cannot show whether the tokenizer leaves UNUSED
+  pieces out: with its score of -10000 the piece loses to its characters either way (tried).
+  Counterproofs: positions counted from 2 instead of 0 (cosine 0.967, nDCG@10 still 0.8992) and control
+  pieces matched in text both fail.
 - **Corrupted files:** about 30 targeted defects (counts, types, NUL, nesting,
   alignment, overlap, gaps, order), every truncation of the tiny file and 4096
   flipped header bytes end in `EInferError`, never in another error.

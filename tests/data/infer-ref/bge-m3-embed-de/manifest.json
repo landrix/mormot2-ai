@@ -1,6 +1,6 @@
 {
  "dataset": "bge-m3-embed-de",
- "note": "FP32 reference vectors of tests/data/embed-de. They do NOT replace the lembed Q8 oracle in embed-de/reference nor the nDCG gate of phase 1b.",
+ "note": "FP32 reference vectors of tests/data/embed-de, for the quality gate of the Q8_0 file (cosine, nDCG@10).",
  "model": {
   "id": "BAAI/bge-m3",
   "revision": "5617a9f61b028005a4858fdac845db406aefb181",
